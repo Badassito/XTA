@@ -160,3 +160,55 @@ def test_actual_encoded_block_keeps_int64_global_z_without_full_destination():
         assert tuple(record.z for record in block.records) == (first_z, first_z+1, first_z+2)
         RadialCudaProjector._validate_encoded_preflight(expected.reshape(3,7,9), block)
         assert block.stats['dense_d2h_bytes'] == 0
+
+
+
+@_gpu
+def test_actual_cropped_encoded_reports_same_bytes_as_dense_output():
+    view = _views()[0]
+    shape = (5, 19, 23)
+    source = np.zeros((view.num_slices, 5, 5), np.uint8)
+    source[::2, 1:4, 2:4] = 1
+    boxes = np.zeros((view.num_slices, 4), np.int64)
+    boxes[::2] = [1, 4, 2, 4]
+    plan = prepare_native_pull_plan(view, source.shape, shape, max_plan_bytes=1024**2)
+    size = 2 * shape[1] * shape[2]
+    credit = estimate_native_pull_encoded_output(plan, block_depth=2)
+    with NativePullCudaSession(source, plan, device_index=0, max_device_bytes=64*1024**2,
+            max_output_voxels=size, encoded_output_block_depth=2, packed_input=False,
+            source_boxes=boxes, max_host_bytes=credit['host_bytes']) as session:
+        output = np.empty(size, np.uint8)
+        dense = session.pull_flat_into(output, first_flat=0)
+        encoded = session.project_encoded(0, 2)
+        assert dense['indexed_input_byte_reads'] < dense['contribution_addresses']
+        assert encoded.stats['indexed_input_byte_reads'] == dense['indexed_input_byte_reads']
+        RadialCudaProjector._validate_encoded_preflight(output.reshape(2, *shape[1:]), encoded)
+
+
+def test_cropped_encoded_telemetry_counts_indexed_bytes():
+    from contextlib import nullcontext
+    from threading import Lock
+
+    session = NativePullCudaSession.__new__(NativePullCudaSession)
+    session.encoded_input, session.cropped_input = False, True
+    session.max_encoded_block_depth = 1
+    session.plan = SimpleNamespace(output_shape=(1, 2, 3), source_shape=(1, 2, 3),
+        integers=np.zeros(11, np.int64), invalid_key=0, persistent_bytes=0, temporary_strip_bytes=0)
+    session._lock, session._closed, session.device_index = Lock(), False, 0
+    session.cp = SimpleNamespace(cuda=SimpleNamespace(Device=lambda _device: nullcontext(),
+        using_allocator=lambda _allocator: nullcontext()))
+    session._pool, session.stream = SimpleNamespace(malloc=None), nullcontext()
+    session._bbox = session._source = session._integer = session._coefficient = None
+    session._keys, session._keys_are_plane, session._rows = None, False, None
+    session.packed_input = session.scalar_max = False
+    session._records = None
+    session._totals = np.zeros(3, np.uint64)
+    session._output = np.zeros(6, np.uint8)
+    session.max_output_voxels = session.device_bytes = session.encoded_host_bytes = 6
+    session._kernel = lambda *_args, **_kwargs: None
+    session._staging = SimpleNamespace(upload=lambda *_args: None,
+        encode=lambda *_args: (SimpleNamespace(first_z=0, records=(), payload=np.empty(0, np.uint8)), 0),
+        download_totals=lambda _totals: (6, 6, 2))
+    report = session.project_encoded(0, 1).stats
+    assert report['contribution_addresses'] == 6
+    assert report['indexed_input_byte_reads'] == 2

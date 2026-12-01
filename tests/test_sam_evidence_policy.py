@@ -9,7 +9,7 @@ import pytest
 
 from XTA.sam_evidence import (SamEvidenceBundle, SamEvidenceWriter, export_sam_evidence, iter_selected_planes,
                               iter_selected_native_crops)
-from XTA.sam_policy import SamRegenerationRequired, measure_family_agreement, select_sam_proposals
+from XTA.sam_policy import SamRegenerationRequired, measure_family_agreement, select_sam_proposals as _select_sam_proposals
 from XTA.sam_filtering import effective_candidate_mask, effective_raw_mask
 from XTA.reconciliation_policy import validate_policy
 
@@ -28,6 +28,15 @@ def test_boolean_evidence_validation_keeps_numeric_boundary_checks_and_crop_shap
         _mask(raw[None])
     with pytest.raises(ValueError,match='fixed context crop'):
         _mask(raw,(2,3))
+
+
+def select_sam_proposals(bundle, policy=None, **kwargs):
+    """The minimal fixture groups here exercise explicit whole-family containment."""
+    source = dict(policy or {})
+    declared = source.get("sam_bridge_policy")
+    if source.get("select_proposals") is None and (declared is None or isinstance(declared, dict)):
+        source["sam_bridge_policy"] = {"version": 2, **(declared or {})}
+    return _select_sam_proposals(bundle, source, **kwargs)
 
 
 def fixture_group(group_id="family", x=5, *, min_radius=0., missing_terminal=False):
@@ -85,7 +94,6 @@ def test_same_direction_overlap_rejects_whole_leaking_run_preserves_shared_owner
                                      (fixture_run("F2", group), good)], group=group, masks=masks)
     receipt = select_sam_proposals(bundle)
     assert receipt["selected_run_ids"] == ["F2"]
-    assert receipt["legacy_contract_fallback"]["resolved_quality_version"] == 4
     assert receipt["run_receipts"]["F1"]["measurements"]["first_observed_violation"] == 2
     assert receipt["run_receipts"]["F1"]["measurements"]["containment"][2]["outside"] == 1
     selected = {frame: plane for _, frame, plane in iter_selected_planes(bundle, receipt, direction="forward")}
@@ -107,11 +115,10 @@ def test_modern_default_replays_two_seed_rooted_tracks_that_meet_without_termina
         (_run('R', source='B', target_ids=('A',), direction=-1), backward)],
         scope={'shape_tyx':[5,32,48], 'sam_crop_mode':'whole',
                'crop_contract_version':'xta.sam_fixed_family_swept_context/2'})
-    receipt = select_sam_proposals(bundle)
+    receipt = _select_sam_proposals(bundle)
     assert receipt['resolved_policy']['version'] == 6
     assert receipt['resolved_policy']['branch_write_domain'] == 'fixed_context'
     assert receipt['resolved_policy']['strict_containment'] is False
-    assert 'legacy_contract_fallback' not in receipt
     assert receipt['selected_run_ids'] == ['F', 'R']
     assert set(receipt['branch_selection']['edges']) == {'E'}
     planes = dict((frame, plane) for _,frame,plane in iter_selected_planes(bundle, receipt))
@@ -442,8 +449,8 @@ def test_small_outside_component_is_removed_before_containment_without_rejecting
     raw[2][1, 13] = True  # Detached acceptance-boundary contact also removed.
     bundle = build_bundle(tmp_path, [(fixture_run("F", group), raw)], group=group, masks=masks)
     receipt = select_sam_proposals(bundle)
-    assert receipt["policy_name"] == "sam_conservative_guarded_rescue_v4"
-    assert receipt["resolved_policy"]["version"] == 4
+    assert receipt["policy_name"] == "sam_conservative_v2"
+    assert receipt["resolved_policy"]["version"] == 2
     assert receipt["selected_run_ids"] == ["F"]
     row = receipt["run_receipts"]["F"]["measurements"]["containment"][2]
     raw_row = receipt["run_receipts"]["F"]["measurements"]["raw_containment"][2]

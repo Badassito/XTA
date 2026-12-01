@@ -657,9 +657,10 @@ and other CPU routes retain canonical overlap reuse.
 Live matching source/grid/frame-address proofs permit a
 sampler change between cohorts or retries; portable per-input sampler records
 retain the actual identities while evidence import keeps its pinned scope ID.
-The CPU route's eligible lazy Transverse requests batch OpenCV temporal resize
-over bounded spatial slabs and scatter only requested frames. Native planes,
-outputs and exact remap intermediates share admitted workspace. Materialized,
+Eligible lazy Transverse requests read the two native time taps for each
+requested processing frame and crop. CPU materialization and SAM demand use
+the same center-aligned float32 interpolation followed by gray8 rounding.
+Native planes, outputs and affine remap intermediates share admitted workspace. Materialized,
 cached and unsupported routes use their own registered sampler.
 
 Independent image-cache builds run as private transactions on their admitting

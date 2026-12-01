@@ -34,21 +34,38 @@ def _difference(a, b):
     return int(np.abs(np.asarray(a, dtype=np.int16) - np.asarray(b, dtype=np.int16)).max())
 
 
-@pytest.mark.parametrize('in_t,out_t', [(5, 28), (7, 9), (30, 31), (12, 40)])
-def test_streaming_t_only_cube_matches_the_slab_and_native_renderer(in_t, out_t):
-    source = np.random.default_rng(in_t * 101 + out_t).integers(0, 256, (in_t, 6, 7), dtype=np.uint8)
-    out_shape = (out_t, 6, 7)
+@pytest.mark.parametrize('in_t,out_t', [(1, 19), (7, 1), (4, 8), (5, 5), (7, 9), (12, 40), (1930, 3072)])
+@pytest.mark.parametrize('strided', [False, True])
+def test_streaming_t_only_cube_matches_materialized_float32_renderer(in_t, out_t, strided):
+    source = np.random.default_rng(in_t * 101 + out_t).integers(0, 256, (in_t, 5, 33), dtype=np.uint8)
+    if strided:
+        source = source[::-1, ::2, ::-2]
+    out_shape = (out_t, *source.shape[1:])
+    destination = np.empty(out_shape, np.uint8)
     with mock.patch.object(media, 'allocate_workspace_array', side_effect=_in_memory):
-        slab = np.array(media.resize_volume_to_processing_cube_gray8(
-            source, out_shape, Path('slab.uint8'), workers=1))
+        materialized = media.resize_volume_to_processing_cube_gray8(
+            source, out_shape, Path('cube.uint8'), workers=3, destination=destination)
         streamed = media.resize_volume_to_processing_cube_gray8_streaming(
-            source, out_shape, Path('streamed.uint8'), workers=1)
+            source, out_shape, Path('streamed.uint8'), workers=3)
         media.wait_for_volume_ready(streamed)
-    streamed = np.array(streamed)
-    # OpenCV's fixed-point slab and the producer's addWeighted round differently by
-    # at most one level; an endpoint T grid differs by tens of levels on these inputs.
-    assert _difference(streamed, slab) <= 1
-    assert _difference(streamed, _native_renderer_reference(source, out_t)) <= 1
+    assert materialized is destination
+    np.testing.assert_array_equal(materialized, _native_renderer_reference(source, out_t))
+    np.testing.assert_array_equal(streamed, materialized)
+
+
+def test_t_only_resize_rounds_ties_to_even_without_touching_opencv(tmp_path, monkeypatch):
+    source = np.array([[[0, 1, 254, 255]], [[1, 2, 255, 254]]], dtype=np.uint8)
+
+    def unexpected_cv2_call(*args, **kwargs):
+        pytest.fail('T-only gray8 resize must use the native Cartesian sampler')
+
+    monkeypatch.setattr(media.cv2, 'resize', unexpected_cv2_call)
+    monkeypatch.setattr(media.cv2, 'setNumThreads', unexpected_cv2_call)
+    cube = media.resize_volume_to_processing_cube_gray8(
+        source, (3, 1, 4), tmp_path/'cube.dat', destination=np.empty((3, 1, 4), np.uint8))
+    np.testing.assert_array_equal(cube[0], source[0])
+    np.testing.assert_array_equal(cube[1, 0], [0, 2, 254, 254])
+    np.testing.assert_array_equal(cube[2], source[-1])
 
 
 @pytest.mark.parametrize('streaming', [False, True])

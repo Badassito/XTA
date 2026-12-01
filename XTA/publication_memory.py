@@ -279,7 +279,8 @@ def policy_parent_memory_plan(tasks, *, requested_dense_limit, available_ram_byt
 
 
 def retained_payload_plan(shapes, available, worker_count, publication_pending, unpack_bytes, *, cap=0,
-                          output_reserve_bytes=0, native_dense_reserve_bytes=0, worker_buffer_reserve_bytes=0):
+                          output_reserve_bytes=0, native_dense_reserve_bytes=0, worker_buffer_reserve_bytes=0,
+                          host_reserve_floor=0):
     """Reserve future topology/union and all admitted host publication bitsets.
 
     Each selected layer is charged its *worst-case* packed payload for its whole
@@ -294,12 +295,16 @@ def retained_payload_plan(shapes, available, worker_count, publication_pending, 
     # Five uint8-volume equivalents reserve the final union and worst-case uint32
     # local label raster. Host bitsets cover every publication credit, plus the
     # currently computing owner on each worker. Other work keeps a fixed margin.
-    reserve = 32 * GIB + 5 * dense + max(0, int(worker_count)) * (
+    safety = 32 * GIB
+    reserve = safety + 5 * dense + max(0, int(worker_count)) * (
         (max(0, int(publication_pending)) + 1) * words
         + 2 * max(1, int(publication_pending)) * max(0, int(unpack_bytes)))
     reserve += max(0, int(output_reserve_bytes))
     reserve += max(0, int(native_dense_reserve_bytes))
     reserve += max(0, int(worker_buffer_reserve_bytes))
+    # Policy preflight describes the same shared host space, with a separate
+    # file-result partition and coverage. Its envelope is a floor, not another sum.
+    reserve = max(reserve, int(host_reserve_floor))
     budget = max(0, int(available) - reserve) // 2
     if int(cap) > 0:
         budget = min(budget, int(cap))
@@ -310,7 +315,7 @@ def retained_payload_plan(shapes, available, worker_count, publication_pending, 
         grant = need if need <= remaining else 0
         grants.append(grant)
         remaining -= grant
-    return dict(reserve_bytes=reserve, budget_bytes=budget,
+    return dict(reserve_bytes=reserve, budget_bytes=budget, safety_reserve_bytes=safety,
                 worker_buffer_reserve_bytes=max(0, int(worker_buffer_reserve_bytes)),
                 reserved_bytes=budget - remaining, grants=grants)
 
@@ -365,7 +370,7 @@ def terminal_parent_output_specs(tasks, *, temp_dir, source_shape, retire_dense,
 
 def plan_native_publication_memory(tasks, *, worker_count, publication_pending, unpack_bytes,
                                    output_reserve_bytes=0, native_dense_reserve_bytes=0, worker_buffer_reserve_bytes=0,
-                                   projected_parent_outputs=()):
+                                   projected_parent_outputs=(), host_reserve_floor=0):
     """Create parent-owned empty memfds; immutable task grants bound their growth."""
     if (not memfd_workspace_enabled() or scratch_dir_is_memory_backed()
             or not _env_flag('YOLO_TTA_PUBLICATION_RAM', True)
@@ -418,7 +423,8 @@ def plan_native_publication_memory(tasks, *, worker_count, publication_pending, 
     plan = retained_payload_plan(shapes, headroom, worker_count, publication_pending, unpack_bytes,
                                  cap=cap, output_reserve_bytes=output_reserve_bytes,
                                  native_dense_reserve_bytes=native_dense_reserve_bytes,
-                                 worker_buffer_reserve_bytes=worker_buffer_reserve_bytes)
+                                 worker_buffer_reserve_bytes=worker_buffer_reserve_bytes,
+                                 host_reserve_floor=host_reserve_floor)
     # Small volumes can admit many more layers than a process can hold open.
     # Leave descriptors for inference IPC, readers, codecs and final output.
     try:

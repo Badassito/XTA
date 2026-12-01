@@ -37,19 +37,32 @@ def _probe(responses, monkeypatch, *, full_scan=False):
 def test_constant_rate_stream_uses_last_packet_timestamp(monkeypatch):
     # Matches the cluster input: 32.184 s container, last packet at 32.167 s.
     tail = SimpleNamespace(stdout='32.150000\n32.167000\n')
+    trace = mock.Mock()
+    monkeypatch.setattr(media, 'runtime_trace_event', trace)
     info, commands = _probe([_metadata(), tail], monkeypatch)
+    trace.assert_any_call('startup_source_probe_done', phase='tail_timestamp',
+                          failed=False, frames=1931, reason='accepted')
     assert info == dict(width=3024, height=3064, fps=60., num_frames=1931)
     assert len(commands) == 2 and '-read_intervals' in commands[1]
     assert not any('-count_packets' in command for command in commands)
 
 
-@pytest.mark.parametrize('case', ['duration_disagrees', 'off_grid_timestamp', 'empty_tail', 'tail_fails'])
-def test_inconsistent_or_failed_tail_probe_falls_back_to_exact_packet_count(monkeypatch, case):
+@pytest.mark.parametrize(('case', 'reason'), [
+    ('duration_disagrees', 'container_duration_disagrees'),
+    ('off_grid_timestamp', 'timestamp_off_frame_grid'),
+    ('empty_tail', 'no_packet_timestamps'),
+    ('tail_fails', 'probe_error'),
+])
+def test_inconsistent_or_failed_tail_probe_falls_back_to_exact_packet_count(monkeypatch, case, reason):
     tail = {'duration_disagrees': SimpleNamespace(stdout='32.000000\n'),
             'off_grid_timestamp': SimpleNamespace(stdout='32.158000\n'),
             'empty_tail': SimpleNamespace(stdout=''),
             'tail_fails': media.subprocess.CalledProcessError(1, 'ffprobe')}[case]
+    trace = mock.Mock()
+    monkeypatch.setattr(media, 'runtime_trace_event', trace)
     info, commands = _probe([_metadata(), tail, _packets(1931)], monkeypatch)
+    trace.assert_any_call('startup_source_probe_done', phase='tail_timestamp',
+                          failed=case == 'tail_fails', frames=-1, reason=reason)
     assert info['num_frames'] == 1931
     assert len(commands) == 3 and '-count_packets' in commands[2]
 

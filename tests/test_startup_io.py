@@ -179,7 +179,7 @@ def test_source_stat_failure_still_invalidates_previous_complete_manifest(tmp_pa
 
 
 @pytest.mark.parametrize('probe_fails', [False, True])
-def test_pipeline_invalidates_manifest_and_joins_before_processing(tmp_path, probe_fails):
+def test_pipeline_invalidates_manifest_and_overlaps_decode_with_hashing(tmp_path, probe_fails):
     from XTA import pipeline
 
     tree = ast.parse(Path(pipeline.__file__).read_text(encoding='utf-8'))
@@ -189,12 +189,12 @@ def test_pipeline_invalidates_manifest_and_joins_before_processing(tmp_path, pro
                  if isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name) and target.id == 'unified_launch_at_start'
                          for target in node.targets))
-    # Include the first setup step after both startup readers join.
+    # Include decode startup and its model identity barrier.
     stop = next(index for index, node in enumerate(main.body[start:], start=start)
-                if isinstance(node, ast.Assign)
-                and isinstance(node.value, ast.Call)
-                and isinstance(node.value.func, ast.Name)
-                and node.value.func.id == 'choose_scratch_dir')
+                if isinstance(node, ast.If)
+                and isinstance(node.test, ast.Compare)
+                and isinstance(node.test.left, ast.Name)
+                and node.test.left.id == 'startup_discovery')
     code = compile(ast.Module(body=main.body[start:stop+1], type_ignores=[]),
                    pipeline.__file__, 'exec')
     source = _source(tmp_path)
@@ -202,6 +202,7 @@ def test_pipeline_invalidates_manifest_and_joins_before_processing(tmp_path, pro
     probe_completed = threading.Event()
     release_capture = threading.Event()
     events, manifests = [], []
+    decode_started = threading.Event()
     probe_error = OSError('packet probe failed')
     info = dict(width=3064, height=3023, fps=30., num_frames=1930)
 
@@ -226,30 +227,69 @@ def test_pipeline_invalidates_manifest_and_joins_before_processing(tmp_path, pro
 
     def choose_scratch(temp, output, stem):
         assert (temp, output, stem) == (None, tmp_path, source.stem)
-        assert not _threads()
-        assert len(manifests) == 2 and manifests[-1]['inputs'] is not None
-        events.append('processing')
+        assert len(manifests) == 1 and manifests[0]['inputs'] is None
         return tmp_path / 'work'
+
+    def decode(**kwargs):
+        assert len(manifests) == 1 and manifests[0]['inputs'] is None
+        events.append('decode')
+        decode_started.set()
+        return object()
+
+    resources = pipeline._PipelineRunResources()
+
+    def create_executor(**kwargs):
+        return resources.track_executor(ThreadPoolExecutor(**kwargs))
+
+    def run_startup():
+        try:
+            exec(code, scope)
+        finally:
+            resources.close(failed=True)
 
     scope = dict(vars(pipeline))
     scope.update(
         current_unified_launch=lambda: SimpleNamespace(
             mode='tta', launcher='xta', version='development', command=('tta',)),
         input_path=source, gpu_model_path=None, cpu_model_path=None, out_dir=tmp_path,
-        args=SimpleNamespace(temp=None), choose_scratch_dir=choose_scratch,
+        args=SimpleNamespace(temp=None, reconciliation_retain_confidence=False,
+                             retain_observed_confidence=False, min_conf=0, task='segment', conf=.5),
+        choose_scratch_dir=choose_scratch,
         sweep_branch=None, scalar_run_id='fixture-run',
         capture_tta_artifact_identities=capture, ffprobe_info=probe,
+        _create_tracked_thread_pool=create_executor,
+        register_unique_run_scratch_cleanup=lambda *args: None,
+        configure_confidence_evidence=lambda *args, **kwargs: None,
+        expose_scratch_in_output=lambda *args: None,
+        scratch_dir_is_memory_backed=lambda: False,
+        path_is_memory_backed=lambda path: False,
+        _filesystem_free_bytes=lambda path: 0,
+        resolve_save_grids=lambda *args: ((), ()),
+        set_final_source_output_shape=lambda *args: None,
+        set_nrrd_layer_sink=lambda *args: None,
+        nrrd_sink_needed=False, save_request=object(),
+        gpu_worker_process_active=False, gpu_feeder_reserved_cpus=(),
+        streaming_preprocess_enabled=lambda: True,
+        compute_cube_resize_shape=lambda *args, **kwargs: (1930, 3023, 3064),
+        should_resize_to_processing_cube=lambda *args: False,
+        decode_video_to_memmap_gray8_streaming=decode,
+        sweep_heatmap_root=None, reconciliation_policy={},
+        confidence_floor_by_backend={}, defer_score_projection=False,
+        sweep_score_projection=None,
+
         runtime_trace_event=lambda *args, **kwargs: None,
         runtime_telemetry=lambda: SimpleNamespace(span=lambda *args: nullcontext()),
         write_json_manifest=lambda path, manifest: manifests.append(dict(manifest)),
     )
 
     with ThreadPoolExecutor(max_workers=1) as caller:
-        future = caller.submit(exec, code, scope)
+        future = caller.submit(run_startup)
         try:
             assert probe_completed.wait(5)
+            if not probe_fails:
+                assert decode_started.wait(5)
             assert not future.done()
-            assert events == []
+            assert events == ([] if probe_fails else ['decode'])
         finally:
             release_capture.set()
         if probe_fails:
@@ -262,9 +302,9 @@ def test_pipeline_invalidates_manifest_and_joins_before_processing(tmp_path, pro
         assert events == ['identity_done']
         assert len(manifests) == 1
     else:
-        assert events == ['identity_done', 'processing']
+        assert events == ['decode', 'identity_done']
         assert len(manifests) == 2
         assert manifests[1]['inputs'] == scope['tta_artifact_identities']
-        assert scope['startup_source_info'] is info
+        assert scope['startup_discovery'].source_info is info
     assert all(manifest['status'] == 'in_progress' for manifest in manifests)
     assert not _threads()

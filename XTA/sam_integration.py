@@ -294,7 +294,7 @@ class SamInterpolationContext:
             self.tight_crop_guard = bool(resolved_policy['strict_containment'])
             bridge_policy['strict_containment'] = self.tight_crop_guard
             if not self.tight_crop_guard:
-                bridge_policy.update(guarded_rescue=False, name=resolved_policy['name'])
+                bridge_policy['name'] = resolved_policy['name']
             self.policy['sam_bridge_policy'] = bridge_policy
         self._ready = threading.Event()
         self._cancel = threading.Event()
@@ -1922,8 +1922,6 @@ class SamInterpolationContext:
                 max(0,profile.physical_headroom_bytes-profile.other_promised_bytes-int(payload_bytes)))
         if cap <= 0:
             return None
-        from .media import wait_for_volume_ready
-        wait_for_volume_ready(source.source)
         from .sam_transverse_cache_rendering import iter_transverse_crop_batches
         runtime_telemetry().add('sam.transverse_cache.eligible_scopes', 1)
         return iter_transverse_crop_batches(source.source, source.shape,
@@ -2104,7 +2102,8 @@ class SamInterpolationContext:
         from .geometry import physical_view_name
         from .sam_canvas_rendering import (render_canonical_crop, cartesian_source_view,
                                            prepare_cartesian_native_crop)
-        from .media import (_center_aligned_source_position, _resize_gray_slice_nearest_or_linear,
+        from .media import (GRAY8_T_CROP_CONTROL_BYTES, _center_aligned_source_position, _render_gray8_t_crop,
+                             _resize_gray_slice_nearest_or_linear,
                             wait_for_volume_ready, wait_for_volume_slice_ready)
         source = self.source_volume
         frames = None
@@ -2157,44 +2156,30 @@ class SamInterpolationContext:
             decoded = source.source
             in_t, in_h, in_w = (int(value) for value in decoded.shape)
             out_t, out_h, out_w = (int(value) for value in source.shape)
-            if (in_h, in_w) == (out_h, out_w) and not source.streaming_backend:
-                # Match the production OpenCV slab resize exactly. Restrict the
-                # spatial slab to the native pixels sampled by this tracker crop.
-                cy0, cx0, cy1, cx1 = native_preparation_bbox or (output_origin_yx[0],
-                    output_origin_yx[1], output_origin_yx[0]+output_height, output_origin_yx[1]+output_width)
-                corners = np.array([[cx0, cy0], [cx1-1., cy0], [cx0, cy1-1.], [cx1-1., cy1-1.]])
-                mapped = corners @ np.asarray(inverse)[:, :2].T + np.asarray(inverse)[:, 2]
-                x0 = max(0, int(np.floor(mapped[:, 0].min()))-2)
-                x1 = min(out_w, int(np.ceil(mapped[:, 0].max()))+3)
-                y0 = max(0, int(np.floor(mapped[:, 1].min()))-2)
-                y1 = min(out_h, int(np.ceil(mapped[:, 1].max()))+3)
-                if x1 <= x0 or y1 <= y0:
-                    return np.zeros((output_height, output_width), np.uint8)
-                wait_for_volume_ready(decoded)
+            if (in_h, in_w) == (out_h, out_w):
+                from .sam_transverse_cache_rendering import native_crop_bbox
                 from .workspace import _env_int
+
+                canvas_bbox = native_preparation_bbox or (output_origin_yx[0],
+                    output_origin_yx[1], output_origin_yx[0]+output_height, output_origin_yx[1]+output_width)
+                native_bbox = native_crop_bbox(canvas_bbox, inverse, (out_h, out_w))
+                if native_bbox is None:
+                    return np.zeros((output_height, output_width), np.uint8)
+                y0, x0, y1, x1 = native_bbox
                 render_budget = max(1, _env_int('YOLO_TTA_SAM_RENDER_MAX_BYTES', 256*1024**2))
                 native_bytes = (y1-y0)*(x1-x0)
-                if native_bytes >= render_budget:
+                if native_bytes + GRAY8_T_CROP_CONTROL_BYTES > render_budget:
                     raise RuntimeError('SAM native crop exceeds the bounded rendering memory budget')
                 native = np.empty((y1-y0, x1-x0), np.uint8)
-                columns = max(1, min(32760, (render_budget-native_bytes)//max(1, in_t+out_t)))
-                for column in range(x0, x1, columns):
-                    column_stop = min(x1, column+columns)
-                    rows = max(1, columns//(column_stop-column))
-                    for row in range(y0, y1, rows):
-                        stop = min(y1, row+rows)
-                        slab = np.ascontiguousarray(decoded[:, row:stop, column:column_stop], dtype=np.uint8)
-                        resized = cv2.resize(slab.reshape(in_t, -1), (slab.shape[1]*slab.shape[2], out_t),
-                            interpolation=cv2.INTER_LINEAR)
-                        native[row-y0:stop-y0, column-x0:column_stop-x0] = resized[index].reshape(stop-row, column_stop-column)
-                del slab, resized
+                self._check_image_lifetime()
+                _render_gray8_t_crop(decoded, out_t, int(index), native, bounds_yx=native_bbox)
                 native_origin_xy = (x0, y0)
             else:
                 from .workspace import _env_int
                 render_budget = max(1, _env_int('YOLO_TTA_SAM_RENDER_MAX_BYTES', 256*1024**2))
                 if 3*out_h*out_w > render_budget:
                     raise RuntimeError('SAM exact XY resize exceeds the bounded rendering memory budget')
-                # Streaming T-only and XY-resizing cubes share the center-aligned T grid.
+                # Match the established intensity arithmetic for cubes that also resize XY.
                 z = _center_aligned_source_position(index, out_t, in_t)
                 z0, z1 = int(np.floor(z)), min(in_t-1, int(np.floor(z))+1)
                 alpha = z-z0

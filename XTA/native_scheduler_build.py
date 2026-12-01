@@ -13,9 +13,11 @@ import tempfile
 
 
 CACHE_ENV = "XTA_NATIVE_SCHEDULER_CACHE"
+BINARY_ENV = "XTA_NATIVE_SCHEDULER_BINARY"
 _MODULE = "XTA._prepared_scheduler"
 _RECEIPT = "native_scheduler_build.json"
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
+_BUNDLED_CACHE = Path("build/native")
 _BUILD_INPUTS = (
     "setup.py", "pyproject.toml", "native/prepared_scheduler.cpp", "native/prepared_scheduler.hpp",
     "native/device_stage.hpp", "native/prepared_scheduler_handles.hpp",
@@ -24,6 +26,10 @@ _BUILD_INPUTS = (
 
 class NativeSchedulerBuildError(RuntimeError):
     """The mandatory native scheduler could not be supplied for a source launch."""
+
+
+def is_source_checkout() -> bool:
+    return (_SOURCE_ROOT / "setup.py").is_file() and (_SOURCE_ROOT / "native/prepared_scheduler.cpp").is_file()
 
 
 def _sha256(path: Path) -> str:
@@ -39,7 +45,12 @@ def _build_identity() -> dict:
     if sys.implementation.name != "cpython" or not suffix:
         raise NativeSchedulerBuildError("The native TTA scheduler requires a CPython extension ABI.")
     try:
-        sources = {name: _sha256(_SOURCE_ROOT / name) for name in _BUILD_INPUTS}
+        sources = {
+            name: hashlib.sha256(
+                (_SOURCE_ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+            ).hexdigest()
+            for name in _BUILD_INPUTS
+        }
     except OSError as error:
         raise NativeSchedulerBuildError(
             "The native TTA scheduler is missing. Install a platform XTA wheel or use a complete source checkout "
@@ -55,38 +66,73 @@ def _build_identity() -> dict:
     }
 
 
-def _cache_root(cache_dir) -> Path:
+def _checked_cache_path(path: Path) -> Path:
+    requested = path.expanduser().absolute()
+    resolved = requested.resolve()
+    bundled = _SOURCE_ROOT / _BUNDLED_CACHE
+    if not resolved.is_relative_to(bundled) and (
+        requested.is_relative_to(bundled) or resolved.is_relative_to(_SOURCE_ROOT)
+    ):
+        raise ValueError(f"Cache paths must stay in build/native or outside the XTA checkout: {requested}")
+    return resolved
+
+
+def _user_cache_root() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "XTA" / "native-scheduler"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "xta" / "native-scheduler"
+
+
+def _cache_root(cache_dir: str | Path | None = None) -> Path:
     configured = cache_dir if cache_dir is not None else os.environ.get(CACHE_ENV)
-    if configured:
-        root = Path(configured)
-    elif os.name == "nt":
-        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "XTA" / "native-scheduler"
-    else:
-        root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "xta" / "native-scheduler"
-    root = root.expanduser().resolve()
-    if root.is_relative_to(_SOURCE_ROOT):
-        raise NativeSchedulerBuildError(f"{CACHE_ENV} must be outside the XTA source checkout: {root}")
-    return root
+    path = Path(configured) if configured else _SOURCE_ROOT / _BUNDLED_CACHE / "native-scheduler"
+    try:
+        return _checked_cache_path(path)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise NativeSchedulerBuildError(f"Invalid {CACHE_ENV} directory: {error}") from error
+
+
+def _destination(root: Path, identity: dict) -> Path:
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
+    return root / key
 
 
 def validate_native_scheduler_binary(path: str | Path) -> Path:
     """Check an explicit source-built artifact against this checkout and interpreter."""
-    return _validate_binary(Path(path).expanduser().resolve(), _build_identity())
+    return _validate_binary(Path(path), _build_identity())
 
 
 def _validate_binary(path: Path, identity: dict) -> Path:
     try:
-        if path.is_relative_to(_SOURCE_ROOT) or path.name != identity["filename"] or path.parent.name != "XTA":
-            raise ValueError("unexpected location or CPython extension filename")
-        receipt = json.loads((path.parent.parent / _RECEIPT).read_text(encoding="utf-8"))
+        path = _checked_cache_path(path)
+        if path.name != identity["filename"] or path.parent.name != "XTA":
+            raise ValueError("unexpected CPython extension filename or package directory")
+        receipt_path = _checked_cache_path(path.parent.parent / _RECEIPT)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         if receipt != {**identity, "binary_sha256": _sha256(path)}:
             raise ValueError("source, ABI or binary digest differs")
-    except (OSError, UnicodeError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise NativeSchedulerBuildError(
             f"Invalid native TTA scheduler artifact {path}: {error}. "
-            "Build a fresh cache with tools/build_native_scheduler.py --cache-dir OUTSIDE_CHECKOUT."
+            "Build a fresh cache with tools/build_native_scheduler.py."
         ) from error
     return path
+
+
+def find_native_scheduler_binary() -> Path | None:
+    """Find and verify an existing scheduler without starting a compiler."""
+    identity = _build_identity()
+    explicit = os.environ.get(BINARY_ENV)
+    if explicit:
+        return _validate_binary(Path(explicit), identity)
+    roots = [_cache_root()]
+    if not os.environ.get(CACHE_ENV):
+        roots.append(_user_cache_root())
+    for root in roots:
+        destination = _destination(root, identity)
+        if os.path.lexists(destination):
+            return _validate_binary(destination / "XTA" / identity["filename"], identity)
+    return None
 
 
 def _compile_extension(directory: Path, identity: dict) -> Path:
@@ -132,13 +178,12 @@ def _compile_extension(directory: Path, identity: dict) -> Path:
 
 
 def build_native_scheduler(*, cache_dir: str | Path | None = None) -> Path:
-    """Reuse or build the source scheduler in a private external cache."""
+    """Reuse or build the source scheduler in the selected cache."""
     identity = _build_identity()
     root = _cache_root(cache_dir)
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode("utf-8")).hexdigest()
-    destination = root / key
+    destination = _destination(root, identity)
     binary = destination / "XTA" / identity["filename"]
-    if destination.exists():
+    if os.path.lexists(destination):
         return _validate_binary(binary, identity)
     try:
         root.mkdir(parents=True, exist_ok=True)

@@ -165,6 +165,7 @@ def _write_archive(destination, metadata, emit, expected_layer_keys):
         stage = Path(work) / "review.sqlite"
         with closing(sqlite3.connect(stage)) as db:
             # Only the private, rebuildable staging database is unsynchronized.
+            db.execute("PRAGMA page_size=16384")
             db.execute("PRAGMA journal_mode=OFF")
             db.execute("PRAGMA synchronous=OFF")
             db.execute("CREATE TABLE review(document TEXT NOT NULL)")

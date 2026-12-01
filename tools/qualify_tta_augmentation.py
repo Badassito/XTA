@@ -89,14 +89,20 @@ def main() -> int:
     parser.add_argument('--augmentation_profile', choices=('light', 'baseline', 'heavy', 'superheavy'), default='light')
     parser.add_argument('--augmentation_granularity', choices=('slice', 'slab', 'lease', 'view'), default='slice')
     parser.add_argument('--augmentation_coverage', choices=('packed', 'none'), default='packed')
+    parser.add_argument('--angle', nargs='+', default=['0'], metavar='DEG',
+                        help='TTA rotations, comma- or space-separated (default: 0).')
     parser.add_argument('--enable_spherical', nargs='+', default=[])
     parser.add_argument('--enable_tilted', nargs='+', default=[])
     parser.add_argument('--enable_radial', nargs='+', default=[])
     parser.add_argument('--enable_azimuthal', nargs='+', default=['transverse:30'])
     parser.add_argument('--no-tiles', action='store_true')
     args = parser.parse_args()
-    from XTA.config import resolve_channel_format
+    from XTA.config import resolve_channel_format, resolve_tta_angles
     layout = resolve_channel_format(args.channel_format)
+    try:
+        angles = resolve_tta_angles(args.angle)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.device < 0 or args.imgsz < 32 or args.batch < 1 or args.augmentation_ratio < 2:
         parser.error('Require device >= 0, imgsz >= 32, batch >= 1, augmentation_ratio >= 2')
     if not args.model.is_file():
@@ -128,7 +134,7 @@ def main() -> int:
             '--output', str(output), '--temp', str(case / 'runtime'), '--device', str(args.device),
             '--channel_format', layout.token, '--imgsz', str(args.imgsz), '--batch', str(args.batch),
             '--quantize', 'gpu:fp32', '--conf', '0.00001', '--min_conf', '0', '--min_radius', '0',
-            '--angle', '0', '--enable_cartesian', 'transverse',
+            '--angle', *(str(angle) for angle in angles), '--enable_cartesian', 'transverse',
             '--interpolation_distance', '2', '--interpolation_walk_back', '1', '--interpolation_candidates', '1',
             '--interpolation_passes', '1', '--interpolation_min_radius', '0',
             '--augmentation', str(ROOT / 'XTA/examples/external_augmentations' / f'GPU_{args.augmentation_profile}.py'),

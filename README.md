@@ -99,6 +99,8 @@ any forced label resizing.
 
 - [Native CPU kernels](docs/native_cpu.md)
 - [Native TTA scheduler](docs/native_scheduler.md)
+- [TensorRT batches and confidence sharing](docs/tensorrt_batches.md)
+- [Optional FFV1 range decoding](docs/ffv1_ranges.md)
 - [Topology options, 2D hole filling and centerline views](docs/topology_and_cpr.md)
 - [SAM interpolation and extrapolation](docs/sam_interpolation.md)
 - [Dynamic LTA crops](docs/lta_dynamic_crops.md)

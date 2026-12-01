@@ -44,28 +44,14 @@ PERMISSIVE_SAM_POLICY = {**STOCK_SAM_POLICY, "name": "sam_permissive_raw_candida
                          "enforce_interpolation_min_radius": False}
 TILED_SAM_POLICY = {**STOCK_SAM_POLICY, "name": "sam_conservative_tiled_v3", "version": 3}
 PERMISSIVE_TILED_SAM_POLICY = {**PERMISSIVE_SAM_POLICY, "name": "sam_permissive_tiled_raw_candidates_v3", "version": 3}
-RESCUE_SETTINGS = dict(guarded_rescue=True, rescue_min_endpoint_recall=.90,
-    rescue_max_endpoint_excess=.10, rescue_max_full_context_endpoint_excess=.10,
-    rescue_min_family_iou=.95, rescue_min_family_slice_iou=.90,
-    rescue_max_outside_inside_ratio=.05, rescue_max_outside_distance_px=64.,
-    rescue_censor_clearance_px=16, rescue_max_boundary_occupancy=.25,
-    rescue_max_components_per_plane=256, rescue_max_plane_bytes=128 * 1024**2,
-    rescue_allow_nonwriting_satellites=True,rescue_max_satellite_component_pixels=512,
-    rescue_max_satellite_total_pixels=1024,rescue_max_satellite_inside_ratio=.002,
-    rescue_max_satellite_components_per_plane=8)
-GUARDED_SAM_POLICY = {**STOCK_SAM_POLICY, **RESCUE_SETTINGS,
-    "name": "sam_conservative_guarded_rescue_v4", "version": 4}
-GUARDED_TILED_SAM_POLICY = {**TILED_SAM_POLICY, **RESCUE_SETTINGS,
-    "name": "sam_conservative_tiled_guarded_rescue_v5", "version": 5}
-BRANCH_SAM_POLICY = {**GUARDED_SAM_POLICY, "name": "sam_conservative_connected_branches_v6",
-    "version": 6, "guarded_rescue": False, "branch_aware_selection": True,
+BRANCH_SAM_POLICY = {**STOCK_SAM_POLICY, "name": "sam_conservative_connected_branches_v6",
+    "version": 6, "branch_aware_selection": True,
     "allow_paired_seed_tracks": True, "strict_containment": False, "min_endpoint_recall": 0.,
     "branch_write_domain": "fixed_context", "branch_crop_boundary_policy": "retain_censored"}
-BRANCH_TILED_SAM_POLICY = {**GUARDED_TILED_SAM_POLICY, "name": "sam_conservative_tiled_connected_branches_v7",
-    "version": 7, "guarded_rescue": False, "branch_aware_selection": True,
+BRANCH_TILED_SAM_POLICY = {**TILED_SAM_POLICY, "name": "sam_conservative_tiled_connected_branches_v7",
+    "version": 7, "branch_aware_selection": True,
     "allow_paired_seed_tracks": True, "strict_containment": False, "min_endpoint_recall": 0.,
     "branch_write_domain": "fixed_context", "branch_crop_boundary_policy": "retain_censored"}
-RESCUE_SCHEMA = "xta.sam_guarded_rescue/1"
 _BRANCH_SPATIAL_COVERAGE_ERRORS = frozenset({"tiled_required_write_coverage_incomplete",
     "tiled_required_endpoint_coverage_incomplete", "tiled_required_evaluation_coverage_incomplete"})
 
@@ -78,7 +64,7 @@ def resolve_sam_bridge_policy(source_policy=None, *, overrides=None, generation_
     source_policy = source_policy or {}
     if generation_mode not in {None,"whole","tiled"}:
         raise ValueError("SAM proposal generation mode must be whole or tiled")
-    conservative = ((GUARDED_TILED_SAM_POLICY if generation_mode == "tiled" else GUARDED_SAM_POLICY)
+    conservative = ((TILED_SAM_POLICY if generation_mode == "tiled" else STOCK_SAM_POLICY)
         if source_policy.get("select_proposals") is not None else
         (BRANCH_TILED_SAM_POLICY if generation_mode == "tiled" else BRANCH_SAM_POLICY))
     permissive=PERMISSIVE_TILED_SAM_POLICY if generation_mode=="tiled" else PERMISSIVE_SAM_POLICY
@@ -98,8 +84,7 @@ def resolve_sam_bridge_policy(source_policy=None, *, overrides=None, generation_
             if isinstance(value, bool) or (isinstance(value, (float, np.floating)) and value != version):
                 raise ValueError("SAM bridge policy version must be a supported integer")
             explicit["version"] = version
-        base = {2: STOCK_SAM_POLICY, 3: TILED_SAM_POLICY, 4: GUARDED_SAM_POLICY,
-                5: GUARDED_TILED_SAM_POLICY, 6: BRANCH_SAM_POLICY,
+        base = {2: STOCK_SAM_POLICY, 3: TILED_SAM_POLICY, 6: BRANCH_SAM_POLICY,
                 7: BRANCH_TILED_SAM_POLICY}.get(explicit.get("version"), conservative)
         if explicit.get("kind")=="permissive" and "version" not in explicit:
             base=permissive
@@ -115,13 +100,17 @@ def resolve_sam_bridge_policy(source_policy=None, *, overrides=None, generation_
         raise ValueError("SAM bridge policy version must be a supported integer") from error
     if isinstance(value, bool) or (isinstance(value, (float, np.floating)) and value != result["version"]):
         raise ValueError("SAM bridge policy version must be a supported integer")
-    unknown = set(result) - (set(STOCK_SAM_POLICY) | set(RESCUE_SETTINGS))
+    if result.pop("guarded_rescue", False) is not False:
+        raise ValueError("SAM guarded rescue has been retired")
+    if result["version"] in {4, 5}:
+        raise ValueError("SAM proposal quality versions 4 and 5 have been retired")
+    unknown = set(result) - set(STOCK_SAM_POLICY)
     if unknown:
         raise ValueError(f"Unknown SAM bridge policy fields: {sorted(unknown)}")
-    if result["kind"] not in {"conservative", "permissive"} or int(result["version"]) not in {2,3,4,5,6,7}:
+    if result["kind"] not in {"conservative", "permissive"} or int(result["version"]) not in {2,3,6,7}:
         raise ValueError("Unsupported SAM bridge policy kind/version")
-    if generation_mode is not None and int(result["version"]) not in ({3,5,7} if generation_mode=="tiled" else {2,4,6}):
-        raise ValueError(f"SAM quality version {result['version']} is incompatible with {generation_mode} generation; tiled requires v3/v5/v7 and whole requires v2/v4/v6")
+    if generation_mode is not None and int(result["version"]) not in ({3,7} if generation_mode=="tiled" else {2,6}):
+        raise ValueError(f"SAM quality version {result['version']} is incompatible with {generation_mode} generation; tiled requires v3/v7 and whole requires v2/v6")
     for key in ("min_endpoint_recall", "max_endpoint_excess", "min_family_iou", "min_family_slice_iou"):
         value = float(result[key])
         if not np.isfinite(value) or not 0 <= value <= 1:
@@ -155,37 +144,10 @@ def resolve_sam_bridge_policy(source_policy=None, *, overrides=None, generation_
     if not branch_version and result["branch_crop_boundary_policy"] != "reject":
         raise ValueError("Extent-censored branch publication requires whole-v6 or tiled-v7 quality identity")
     if branch_version and (result["kind"] != "conservative" or not result["require_local_topology"]
-                          or not result["reject_unintended_contact"] or result.get("guarded_rescue", False)):
-        raise ValueError("Connected branch selection requires conservative topology/contact guards and guarded_rescue=False")
+                          or not result["reject_unintended_contact"]):
+        raise ValueError("Connected branch selection requires conservative topology/contact guards")
     if branch_version and source_policy.get("select_proposals") is not None:
-        raise ValueError("select_proposals v1 run-ID hooks require legacy SAM quality v2-v5; connected branch v6/v7 needs edge certificates")
-    rescue_version = int(result["version"]) in {4,5,6,7}
-    if not rescue_version and result.get("guarded_rescue", False):
-        raise ValueError("Guarded rescue requires explicit whole-v4 or tiled-v5 quality identity")
-    if rescue_version:
-        result = {**RESCUE_SETTINGS, **result}
-        for key in ("guarded_rescue","rescue_allow_nonwriting_satellites"):
-            if not isinstance(result[key], bool): raise ValueError(f"{key} must be a boolean")
-        for key in ("rescue_min_endpoint_recall", "rescue_max_endpoint_excess", "rescue_max_full_context_endpoint_excess",
-                    "rescue_min_family_iou", "rescue_min_family_slice_iou", "rescue_max_outside_inside_ratio",
-                    "rescue_max_boundary_occupancy","rescue_max_satellite_inside_ratio"):
-            value=float(result[key])
-            if not np.isfinite(value) or not 0 <= value <= 1:
-                raise ValueError(f"{key} must be in [0,1]")
-            result[key]=value
-        value=float(result["rescue_max_outside_distance_px"])
-        if not np.isfinite(value) or value < 0:
-            raise ValueError("rescue_max_outside_distance_px must be finite and nonnegative")
-        result["rescue_max_outside_distance_px"]=value
-        for key in ("rescue_censor_clearance_px", "rescue_max_components_per_plane", "rescue_max_plane_bytes",
-                    "rescue_max_satellite_component_pixels","rescue_max_satellite_total_pixels",
-                    "rescue_max_satellite_components_per_plane"):
-            if isinstance(result[key], bool) or not isinstance(result[key], (int,np.integer)) or int(result[key]) <= 0:
-                raise ValueError(f"{key} must be a positive integer")
-            result[key]=int(result[key])
-        if result["guarded_rescue"] and source_policy.get("select_proposals") is None and (result["kind"] != "conservative" or any(not result[key] for key in
-                ("strict_containment","require_local_topology","reject_unintended_contact","enforce_interpolation_min_radius"))):
-            raise ValueError("Guarded rescue requires the conservative containment, radius, topology and contact guards")
+        raise ValueError("select_proposals v1 run-ID hooks require whole-v2 or tiled-v3 quality; connected branch v6/v7 needs edge certificates")
     return result
 
 
@@ -201,13 +163,8 @@ def _saved_generation_mode(bundle):
     return declared or ("tiled" if tiled else "whole")
 
 
-def _branch_contract_fallback(bundle, source_policy, generation_mode):
-    """Choose legacy semantics only for unversioned historical inventories."""
-    declared = source_policy.get("sam_bridge_policy")
-    explicit_new = isinstance(declared, Mapping) and (
-        "version" in declared or declared.get("branch_aware_selection") is True
-        or declared.get("branch_write_domain") == "fixed_context"
-        or declared.get("branch_crop_boundary_policy") == "retain_censored")
+def _validate_branch_contract(bundle):
+    """Require edge ownership and write contracts for branch selection."""
     missing = []
     active_groups = {run["group_id"] for run in bundle.runs.values() if run.get("complete", False)}
     for group_id in sorted(active_groups):
@@ -226,24 +183,9 @@ def _branch_contract_fallback(bundle, source_policy, generation_mode):
                 for name in ("edge_write", "edge_contract"):
                     if f"{name}:{edge['edge_id']}:{frame}" not in keys:
                         missing.append(f"{group_id}:{name}:{edge['edge_id']}:{frame}")
-    if not missing:
-        return source_policy, None
-    planning = bundle.scope.get("crop_contract_version") or bundle.scope.get("planning_contract")
-    legacy_planning = planning is None or (isinstance(planning, str) and planning.startswith("xta.sam_")
-                                           and planning.endswith("/1"))
-    modern = (not legacy_planning
-              or any(group.get("crop_contract", {}).get("schema", "").endswith("/2") for group in bundle.groups.values()))
-    if explicit_new or modern:
+    if missing:
         raise ValueError("SAM branch-aware evidence is missing declared edge ownership/write/attachment contracts: "
                          + ", ".join(missing[:4]))
-    version = 5 if generation_mode == "tiled" else 4
-    legacy = dict(declared) if isinstance(declared, Mapping) else {}
-    legacy.update(version=version)
-    result = dict(source_policy, sam_bridge_policy=legacy)
-    audit = dict(status="legacy_contract_fallback", resolved_quality_version=version,
-        reason="Historical unversioned evidence lacks per-edge ownership/attachment contracts",
-        missing_contract_count=len(missing), missing_contract_examples=missing[:16])
-    return result, audit
 
 
 def _dependencies(bundle, current, frozen):
@@ -498,14 +440,8 @@ def measure_sam_run(bundle, run_id, *, mask_filter=None, _group_endpoints=None):
         raw = bundle.raw_mask(run_id, frame)
         effective, filtering = measure_effective_raw_mask(bundle, run_id, frame, mask_filter)
         acceptance = bundle.group_mask(group["group_id"], f"acceptance:{frame}")
-        if tiled:
-            # Halo diagnostics below still need the complete boundary plane.
-            boundary = acceptance & ~ndimage.binary_erosion(acceptance, structure=np.ones((3, 3), bool), border_value=0)
-            raw_outside, raw_touch = int(np.count_nonzero(raw & ~acceptance)), int(np.count_nonzero(raw & boundary))
-            outside, touch = int(np.count_nonzero(effective & ~acceptance)), int(np.count_nonzero(effective & boundary))
-            raw_foreground, foreground = int(np.count_nonzero(raw)), int(np.count_nonzero(effective))
-        else:
-            raw_foreground, foreground, raw_outside, outside, raw_touch, touch = _containment_counts(raw, effective, acceptance)
+        raw_foreground, foreground, raw_outside, outside, raw_touch, touch = _containment_counts(
+            raw, effective, acceptance)
         raw_containment.append(dict(frame_index=int(frame), foreground=raw_foreground,
                                    outside=raw_outside, boundary_touch=raw_touch,
                                    injected=frame in run.get("injected_frames", ())))
@@ -532,11 +468,11 @@ def measure_sam_run(bundle, run_id, *, mask_filter=None, _group_endpoints=None):
                 unknown_write_pixels=int(np.count_nonzero(required_write & ~availability))))
             halo_raw=bundle.halo_union_mask(run_id,frame)
             halo_effective,halo_filter=bundle.measure_effective_halo_union(run_id,frame,mask_filter)
-            halo_outside=int(np.count_nonzero(halo_effective & ~acceptance))
-            halo_touch=int(np.count_nonzero(halo_effective & boundary))
-            halo_containment.append(dict(frame_index=int(frame),raw_foreground=int(halo_raw.sum()),
-                effective_foreground=int(halo_effective.sum()),raw_outside=int(np.count_nonzero(halo_raw & ~acceptance)),
-                raw_boundary_touch=int(np.count_nonzero(halo_raw & boundary)),outside=halo_outside,boundary_touch=halo_touch,
+            (halo_raw_foreground, halo_foreground, halo_raw_outside, halo_outside,
+             halo_raw_touch, halo_touch) = _containment_counts(halo_raw, halo_effective, acceptance)
+            halo_containment.append(dict(frame_index=int(frame),raw_foreground=halo_raw_foreground,
+                effective_foreground=halo_foreground,raw_outside=halo_raw_outside,
+                raw_boundary_touch=halo_raw_touch,outside=halo_outside,boundary_touch=halo_touch,
                 component_filter=halo_filter,domain="Full native union of all original-seed tile halos, quality-only; never output",
                 crop_contacts=_crop_contact_diagnostic(halo_raw,halo_effective,group,bundle.scope)))
             if (halo_outside or halo_touch) and first_halo_violation is None:
@@ -756,8 +692,11 @@ def measure_group_topology(bundle, group_id, selected_run_ids, *, connectivity=6
             source_labels = endpoint_labels(source_plane, source_mask)
             target_labels = endpoint_labels(target_plane, target_mask)
         common = source_labels & target_labels
-        path_additions = (additions[z0+lower[0]:z0+upper[0], lower[1]:upper[1], lower[2]:upper[2]]
-                          & np.isin(labels, list(common))) if common else None
+        path_additions = None
+        if common:
+            from .sam_branch_selection import _positive_label_membership
+            path_additions = _positive_label_membership(labels, common)
+            path_additions &= additions[z0+lower[0]:z0+upper[0], lower[1]:upper[1], lower[2]:upper[2]]
         path_voxels = int(np.count_nonzero(path_additions)) if path_additions is not None else 0
         connected = bool(common) and bool(path_voxels)
         supporting_runs = []
@@ -862,279 +801,6 @@ def measure_family_agreement(bundle, group_id, selected_run_ids, *, mask_filter=
                 missing_independent_edges=missing, slices=slices,
                 iou=intersection_total / union_total if union_total else None,
                 minimum_slice_iou=min((v["iou"] for v in slices if v["iou"] is not None), default=None))
-
-
-def _rescue_edge_agreement(bundle, group, run_ids, policy, mask_filter):
-    """Every requested edge needs its own nonempty independent native support."""
-    endpoints={row["observation_id"]:row for row in group["endpoints"]}
-    # Check every independent original owner before any effective-mask access
-    # can trigger a radius EDT on an uncached plane.
-    missing=[]
-    addressing=_cyclic_group_geometry(bundle,group)
-    for edge in group.get("edges",()):
-        source,target=endpoints[edge["source_id"]],endpoints[edge["target_id"]]
-        lo,hi=sorted((int(source["frame_index"]),int(target["frame_index"])))
-        independent=_original_endpoint_root(source)!=_original_endpoint_root(target) and _original_endpoint_frame(source,addressing)!=_original_endpoint_frame(target,addressing)
-        for seed,terminal in ((source,target),(target,source)):
-            direction="forward" if seed["frame_index"]<terminal["frame_index"] else "backward"
-            found=any(seed["observation_id"] in bundle.runs[key].get("seed_ids",())
-                and terminal["observation_id"] in bundle.runs[key].get("held_out_ids",())
-                and bundle.runs[key]["direction"]==direction
-                and int(bundle.runs[key]["expected_frames"][0])==int(seed["frame_index"])
-                and (not bundle.runs[key].get("edge_ids") or edge["edge_id"] in bundle.runs[key]["edge_ids"])
-                and set(range(lo,hi+1)).issubset(bundle.runs[key]["observed_frames"]) for key in run_ids)
-            independent &= found
-        if not independent: missing.append(edge["edge_id"])
-    if missing:
-        return dict(complete=False,passed=False,edges=[],iou=None,missing_independent_edges=missing,
-            status="unknown_missing_independent_original_owners")
-    edges=[]
-    total_intersection=total_union=0
-    for edge in group.get("edges",()):
-        source,target=endpoints[edge["source_id"]],endpoints[edge["target_id"]]
-        addressing=_cyclic_group_geometry(bundle,group)
-        native_source=_original_endpoint_frame(source,addressing)
-        native_target=_original_endpoint_frame(target,addressing)
-        if _original_endpoint_root(source)==_original_endpoint_root(target) or native_source==native_target:
-            edges.append(dict(edge_id=edge["edge_id"],complete=False,passed=False,
-                status="nonindependent_original_endpoints",iou=None,minimum_slice_iou=None,slices=[]))
-            continue
-        lo,hi=sorted((int(endpoints[edge["source_id"]]["frame_index"]),int(endpoints[edge["target_id"]]["frame_index"])))
-        collections=[]
-        for seed,target in ((edge["source_id"],edge["target_id"]),(edge["target_id"],edge["source_id"])):
-            expected_direction="forward" if endpoints[seed]["frame_index"]<endpoints[target]["frame_index"] else "backward"
-            collections.append([key for key in run_ids if seed in bundle.runs[key].get("seed_ids",())
-                and target in bundle.runs[key].get("held_out_ids",())
-                and bundle.runs[key]["direction"]==expected_direction
-                and int(bundle.runs[key]["expected_frames"][0])==int(endpoints[seed]["frame_index"])
-                and (not bundle.runs[key].get("edge_ids") or edge["edge_id"] in bundle.runs[key]["edge_ids"])
-                and set(range(lo,hi+1)).issubset(bundle.runs[key]["observed_frames"])])
-        slices=[]
-        intersection_total=union_total=0
-        for frame in range(lo+1,hi):
-            name=f"edge_write:{edge['edge_id']}:{frame}"
-            if name not in group["mask_keys"] and len(group.get("edges",())) != 1:
-                slices.append(dict(frame_index=frame,status="unknown_edge_write_contract")); continue
-            domain=bundle.group_mask(group["group_id"],name if name in group["mask_keys"] else f"write:{frame}")
-            planes=[]
-            missing=False
-            for keys in collections:
-                plane=np.zeros(domain.shape,bool)
-                coverage=np.zeros(domain.shape,bool)
-                for key in keys:
-                    run=bundle.runs[key]
-                    if frame in run.get("injected_frames",()): continue
-                    plane |= effective_candidate_mask(bundle,key,frame,mask_filter) & domain
-                    if run.get("generation_mode")=="tiled": coverage |= bundle.availability_mask(key,frame)
-                    else: coverage[:]=True
-                missing |= not bool(keys) or np.any(domain & ~coverage) or not plane.any()
-                planes.append(plane)
-            intersection=int(np.count_nonzero(planes[0] & planes[1])); union=int(np.count_nonzero(planes[0] | planes[1]))
-            intersection_total+=intersection; union_total+=union
-            slices.append(dict(frame_index=frame,status="unknown_or_empty_independent_support" if missing else "measured",
-                intersection=intersection,union=union,iou=intersection/union if union else None))
-        complete=bool(slices) and all(row["status"]=="measured" for row in slices)
-        iou=intersection_total/union_total if union_total else None
-        minimum=min((row["iou"] for row in slices if row.get("iou") is not None),default=None)
-        passed=complete and iou>=policy["rescue_min_family_iou"] and minimum>=policy["rescue_min_family_slice_iou"]
-        edges.append(dict(edge_id=edge["edge_id"],forward_run_ids=collections[0],backward_run_ids=collections[1],
-            complete=complete,passed=bool(passed),iou=iou,minimum_slice_iou=minimum,slices=slices))
-        total_intersection+=intersection_total; total_union+=union_total
-    return dict(complete=bool(edges) and all(row["complete"] for row in edges),
-        passed=bool(edges) and all(row["passed"] for row in edges),edges=edges,
-        iou=total_intersection/total_union if total_union else None)
-
-
-def _observed_family_plane(bundle,group,frame):
-    key=f"known_foreground:{frame}"
-    if key in group["mask_keys"]:
-        return bundle.group_mask(group["group_id"],key)
-    plane=np.zeros(_group_shape(group),bool)
-    for endpoint in group["endpoints"]:
-        if int(endpoint["frame_index"])==frame:
-            plane |= bundle.group_mask(group["group_id"],f"endpoint:{endpoint['observation_id']}")
-    return plane
-
-
-def _rescue_endpoint_gate(bundle,group,run_id,measurement,policy,mask_filter,*,full_context=True):
-    rows=[]; failures=[]
-    for endpoint in measurement["endpoint_agreement"]:
-        if endpoint["status"]!="measured" or endpoint["recall"]<policy["rescue_min_endpoint_recall"] or endpoint["excess_fraction"]>policy["rescue_max_endpoint_excess"]:
-            failures.append("rescue_held_out_endpoint_quality")
-    if not measurement["endpoint_agreement"]: failures.append("rescue_held_out_endpoint_missing")
-    if failures or not full_context:
-        return dict(passed=not failures,reasons=sorted(set(failures)),full_context=[],
-            full_context_status="not_assessed_failed_endpoint_gate" if failures else "deferred_until_independent_support")
-    for endpoint in measurement["endpoint_agreement"]:
-        frame=int(endpoint["frame_index"])
-        reference=_observed_family_plane(bundle,group,frame)
-        domains=[("core",effective_raw_mask(bundle,run_id,frame,mask_filter))]
-        if bundle.runs[run_id].get("generation_mode")=="tiled":
-            domains.append(("full_halo",bundle.measure_effective_halo_union(run_id,frame,mask_filter)[0]))
-        for name,support in domains:
-            count=int(np.count_nonzero(support)); excess=int(np.count_nonzero(support & ~reference))
-            ratio=excess/count if count else None
-            passed=bool(reference.any()) and bool(count) and ratio<=policy["rescue_max_full_context_endpoint_excess"]
-            rows.append(dict(observation_id=endpoint["observation_id"],frame_index=frame,domain=name,
-                foreground=count,original_family_foreground=int(np.count_nonzero(reference)),
-                excess_foreground=excess,excess_fraction=ratio,passed=bool(passed)))
-            if not passed: failures.append("rescue_full_context_endpoint_excess")
-    return dict(passed=not failures,reasons=sorted(set(failures)),full_context=rows)
-
-
-def _rescue_clearance(bundle,group,policy):
-    margin=policy["rescue_censor_clearance_px"]
-    violations=[]
-    for name in group["mask_keys"]:
-        if not (name.startswith("write:") or name.startswith("evaluation:") or name.startswith("endpoint:")): continue
-        mask=bundle.group_mask(group["group_id"],name)
-        if (mask[:margin].any() or mask[-margin:].any() or mask[:,:margin].any() or mask[:,-margin:].any()):
-            violations.append(name)
-    # Only predeclared/original observations establish the long axis, never a
-    # model's predicted bounding box or semantic annotations.
-    bbox=group.get("crop_contract",{}).get("observed_family_bbox_yx")
-    if not bbox or len(bbox)!=4:
-        bounds=[]
-        for endpoint in group["endpoints"]:
-            mask=bundle.group_mask(group["group_id"],f"endpoint:{endpoint['observation_id']}")
-            ys=np.flatnonzero(mask.any(axis=1)); xs=np.flatnonzero(mask.any(axis=0))
-            if len(ys) and len(xs): bounds.append((ys[0],xs[0],ys[-1]+1,xs[-1]+1))
-        bbox=(min(v[0] for v in bounds),min(v[1] for v in bounds),max(v[2] for v in bounds),max(v[3] for v in bounds)) if bounds else None
-    axis=None if bbox is None or bbox[2]-bbox[0]==bbox[3]-bbox[1] else "y" if bbox[2]-bbox[0]>bbox[3]-bbox[1] else "x"
-    return dict(clearance_px=margin,passed=not violations,violating_masks=violations,long_axis=axis,
-        edge_semantics="Declared image context; working-canvas contacts are not proof of physical source edges")
-
-
-def _rescue_anchor(bundle,group,run,frame):
-    anchor=np.array(_observed_family_plane(bundle,group,frame),copy=True)
-    edge_ids=run.get("edge_ids") or [edge["edge_id"] for edge in group.get("edges",())]
-    for edge_id in edge_ids:
-        name=f"edge_contract:{edge_id}:{frame}"
-        if name in group["mask_keys"]: anchor |= bundle.group_mask(group["group_id"],name)
-        elif len(group.get("edges",()))==1: anchor |= bundle.group_mask(group["group_id"],f"write:{frame}")
-    return anchor
-
-
-def _rescue_spill_plane(support,acceptance,anchor,clearance,policy,*,acceptance_margin=16,protected=None):
-    """Bounded full-plane inspection; support has already undergone radius filtering."""
-    pixels=int(support.size); charged=pixels*64
-    result=dict(foreground=int(np.count_nonzero(support)),workspace_bytes=charged,components=[],reasons=[])
-    if charged>min(policy["max_group_bytes"],policy["rescue_max_plane_bytes"]):
-        result.update(status="resource_refused",reasons=["rescue_plane_workspace_limit"],passed=False); return result
-    labels,count=ndimage.label(support,structure=np.ones((3,3),bool))
-    result["component_count"]=int(count)
-    if count>policy["rescue_max_components_per_plane"]:
-        result.update(status="resource_refused",reasons=["rescue_component_count_limit"],passed=False); return result
-    a_labels,a_count=ndimage.label(acceptance,structure=np.ones((3,3),bool))
-    if a_count>policy["rescue_max_components_per_plane"]:
-        result.update(status="resource_refused",reasons=["rescue_acceptance_component_count_limit"],passed=False); return result
-    objects=ndimage.find_objects(labels,max_label=count)
-    if sum((v[0].stop-v[0].start)*(v[1].stop-v[1].start) for v in objects if v)>pixels*4:
-        result.update(status="resource_refused",reasons=["rescue_component_scan_limit"],passed=False); return result
-    boundary=acceptance & ~ndimage.binary_erosion(acceptance,structure=np.ones((3,3),bool),border_value=0)
-    # A remote sibling/unused acceptance island, even joined by an A corridor,
-    # cannot inflate the denominator for this run's owned branch. The local
-    # neighborhood is predeclared geometry, never a predicted permissive area.
-    anchor_distance=ndimage.distance_transform_edt(~anchor) if anchor.any() else None
-    relevant_boundary=boundary & (anchor_distance<=acceptance_margin) if anchor_distance is not None else np.zeros(boundary.shape,bool)
-    del anchor_distance
-    boundary_sizes=np.asarray(ndimage.sum(relevant_boundary,a_labels,np.arange(1,a_count+1)),dtype=np.int64)
-    distance=ndimage.distance_transform_edt(~acceptance) if np.any(support & ~acceptance) else None
-    satellite_rows=[]; anchored_inside=0; fragment_count=fragment_pixels=0
-    for identity,region in enumerate(objects,1):
-        if region is None: continue
-        component=labels[region]==identity
-        inside=int(np.count_nonzero(component & acceptance[region])); outside=int(component.sum())-inside
-        anchored=bool(np.any(component & anchor[region]))
-        maximum=float(distance[region][component & ~acceptance[region]].max()) if outside else 0.
-        touches=dict(top=bool(region[0].start==0 and component[0].any()),
-            bottom=bool(region[0].stop==support.shape[0] and component[-1].any()),
-            left=bool(region[1].start==0 and component[:,0].any()),
-            right=bool(region[1].stop==support.shape[1] and component[:,-1].any()))
-        crop_sides=[name for name,yes in touches.items() if yes]
-        relevant=set(map(int,np.unique(a_labels[region][component & anchor[region]])))-{0}
-        local_boundary=relevant_boundary[region] & np.isin(a_labels[region],list(relevant))
-        # The denominator is fixed local owned geometry, not the prediction's
-        # tight box: a narrow valid contour touch must not manufacture ratio1.
-        boundary_count=sum(int(boundary_sizes[key-1]) for key in relevant)
-        occupied=int(np.count_nonzero(component & local_boundary))
-        occupancy=occupied/boundary_count if boundary_count else 0.
-        reasons=[]
-        protected_contact=bool(protected is None or np.any(component & protected[region]))
-        satellite=(policy["rescue_allow_nonwriting_satellites"] and not inside and not anchored
-            and not protected_contact and not crop_sides and maximum<=policy["rescue_max_outside_distance_px"]
-            and int(component.sum())<=policy["rescue_max_satellite_component_pixels"])
-        satellite_ineligibility=[]
-        if not inside and not anchored:
-            fragment_count+=1; fragment_pixels+=int(component.sum())
-            if not policy["rescue_allow_nonwriting_satellites"]: satellite_ineligibility.append("satellite_allowance_disabled")
-            if protected_contact: satellite_ineligibility.append("satellite_protected_domain_contact")
-            if crop_sides: satellite_ineligibility.append("satellite_crop_censored")
-            if maximum>policy["rescue_max_outside_distance_px"]: satellite_ineligibility.append("satellite_distance_limit")
-            if int(component.sum())>policy["rescue_max_satellite_component_pixels"]: satellite_ineligibility.append("satellite_component_area_limit")
-        if anchored: anchored_inside+=inside
-        if not anchored or not inside: reasons.append("rescue_detached_or_unaccepted_component")
-        if outside>policy["rescue_max_outside_inside_ratio"]*inside: reasons.append("rescue_component_spill_area")
-        if maximum>policy["rescue_max_outside_distance_px"]: reasons.append("rescue_component_spill_distance")
-        if occupancy>policy["rescue_max_boundary_occupancy"]: reasons.append("rescue_acceptance_boundary_occupancy")
-        if crop_sides:
-            allowed={"left","right"} if clearance["long_axis"]=="x" else {"top","bottom"} if clearance["long_axis"]=="y" else set()
-            if not set(crop_sides).issubset(allowed): reasons.append("rescue_short_axis_or_ambiguous_crop_censor")
-            if not clearance["passed"]: reasons.append("rescue_protected_domain_crop_clearance")
-        row=dict(component_id=identity,foreground=int(component.sum()),inside_acceptance=inside,outside_acceptance=outside,
-            outside_inside_ratio=outside/inside if inside else None,maximum_outside_distance_px=maximum,
-            attached_to_owned_contract_or_original_family=anchored,crop_contact_sides=crop_sides,
-            relevant_local_acceptance_boundary=boundary_count,occupied_boundary=occupied,boundary_occupancy=occupancy,
-            protected_domain_contact=protected_contact,nonwriting_satellite_candidate=bool(satellite),
-            satellite_ineligibility=satellite_ineligibility,
-            reasons=reasons,passed=not reasons)
-        if satellite:
-            row.update(reasons=[],passed=True,decision="bounded_nonwriting_satellite_pending_plane_budget")
-            satellite_rows.append(row)
-            reasons=[]
-        if len(result["components"])<64: result["components"].append(row)
-        result["reasons"].extend(reasons)
-    satellite_pixels=sum(row["foreground"] for row in satellite_rows)
-    satellite_pass=(len(satellite_rows)<=policy["rescue_max_satellite_components_per_plane"]
-        and satellite_pixels<=policy["rescue_max_satellite_total_pixels"]
-        and satellite_pixels<=policy["rescue_max_satellite_inside_ratio"]*anchored_inside)
-    for row in satellite_rows:
-        row.update(passed=bool(satellite_pass),decision="bounded_nonwriting_satellite_allowed" if satellite_pass else "nonwriting_satellite_plane_budget_rejected",
-                   reasons=[] if satellite_pass else ["rescue_nonwriting_satellite_plane_budget"])
-    if not satellite_pass: result["reasons"].append("rescue_nonwriting_satellite_plane_budget")
-    result["nonwriting_satellites"]=dict(component_count=len(satellite_rows),foreground=satellite_pixels,
-        total_wholly_outside_unanchored_components=fragment_count,total_wholly_outside_unanchored_foreground=fragment_pixels,
-        anchored_inside_acceptance=anchored_inside,inside_ratio=satellite_pixels/anchored_inside if anchored_inside else None,
-        passed=bool(satellite_pass),raw_support_preserved=True,output_contribution="none; disjoint from protected write/evaluation/references")
-    if not count: result["reasons"].append("rescue_empty_support")
-    result.update(status="measured",reasons=sorted(set(result["reasons"])),passed=not result["reasons"],
-        omitted_component_records=max(0,int(count)-64),boundary_neighborhood_px=float(acceptance_margin))
-    return result
-
-
-def _rescue_run_spill(bundle,group,run_id,clearance,policy,mask_filter):
-    rows=[]; reasons=[]; run=bundle.runs[run_id]
-    for frame in run["expected_frames"]:
-        acceptance=bundle.group_mask(group["group_id"],f"acceptance:{frame}")
-        anchor=_rescue_anchor(bundle,group,run,frame)
-        protected=np.array(bundle.group_mask(group["group_id"],f"write:{frame}"),copy=True)
-        protected |= _observed_family_plane(bundle,group,frame)
-        for endpoint in group["endpoints"]:
-            if int(endpoint["frame_index"])==frame:
-                protected |= bundle.group_mask(group["group_id"],f"evaluation:{endpoint['observation_id']}")
-                protected |= bundle.group_mask(group["group_id"],f"endpoint:{endpoint['observation_id']}")
-        protected=ndimage.binary_dilation(protected,structure=np.ones((3,3),bool))
-        domains=[("core",effective_raw_mask(bundle,run_id,frame,mask_filter))]
-        if run.get("generation_mode")=="tiled": domains.append(("full_halo",bundle.measure_effective_halo_union(run_id,frame,mask_filter)[0]))
-        for name,support in domains:
-            margin=group.get("crop_contract",{}).get("acceptance_margin_px",16)
-            margin=max(0,min(float(margin),policy["rescue_max_outside_distance_px"]))
-            row=_rescue_spill_plane(support,acceptance,anchor,clearance,policy,acceptance_margin=margin,protected=protected)
-            row.update(frame_index=int(frame),domain=name,injected=frame in run.get("injected_frames",()))
-            rows.append(row); reasons.extend(row["reasons"])
-        # Each plane's label/EDT workspaces expire before the next plane and
-        # before topology; receipts contain only bounded scalar diagnostics.
-    return dict(passed=not reasons,reasons=sorted(set(reasons)),planes=rows)
 
 
 def _quality_reasons(measurement, group, policy):
@@ -1423,115 +1089,6 @@ def _group_selection_key(group_id, group):
     return priority[0], str(group_id)
 
 
-def _apply_guarded_rescue(bundle,resolved,mask_filter,receipts,group_receipts,selected,*,enabled):
-    """Stock owners are immutable priorities before any rescue is considered."""
-    stock_run_ids=sorted(selected)
-    stock_group_ids=sorted(key for key,row in group_receipts.items() if row["selected_run_ids"])
-    summary=dict(schema=RESCUE_SCHEMA,quality_version=int(resolved["version"]),enabled=bool(enabled),
-        attempted_group_count=0,rescued_group_ids=[],rescued_run_ids=[],rejected_group_count=0,
-        stock_selected_group_ids=stock_group_ids,stock_selected_run_ids=stock_run_ids)
-    if not enabled: return summary
-    containment_reasons={"effective_acceptance_violation_whole_run","effective_full_halo_acceptance_violation_whole_original_run"}
-    for group_id in sorted(group_receipts, key=lambda key: _group_selection_key(key, bundle.groups[key])):
-        group=bundle.groups[group_id]; original=group_receipts[group_id]
-        audit=dict(schema=RESCUE_SCHEMA,status="not_eligible",stock_status=original["status"],
-            stock_reasons=list(original["reasons"]),stock_selected_run_ids=list(original["selected_run_ids"]),
-            stock_topology=_plain(original["topology"]),stock_candidate_topology=_plain(original.get("candidate_topology",{})),
-            stock_family_agreement=_plain(original.get("family_agreement",{})),reasons=[])
-        original["guarded_rescue"]=audit
-        if original["selected_run_ids"]:
-            audit.update(status="stock_selected_unchanged",reasons=["stock_selection_has_priority"]); continue
-        if original["status"]=="not_assessed_resource_refused":
-            audit["reasons"]=["selection_group_workspace_limit"]; continue
-        if len(group.get("edges",()))!=1:
-            audit["reasons"]=["rescue_multibranch_attribution_not_supported"]; continue
-        run_ids=sorted(key for key,run in bundle.runs.items() if run["group_id"]==group_id)
-        if not group.get("complete",True) or group.get("status") in {"unresolved","incomplete","invalid"}:
-            audit["reasons"]=["rescue_family_inventory_incomplete"]; continue
-        if not run_ids or any(key not in receipts or receipts[key]["measurements"]["infrastructure_errors"] for key in run_ids):
-            audit["reasons"]=["rescue_infrastructure_or_required_coverage"]; continue
-        quality={key:set(_quality_reasons(receipts[key]["measurements"],group,resolved)) for key in run_ids}
-        candidates=[key for key in run_ids if quality[key].issubset(containment_reasons)]
-        if not any(quality[key].intersection(containment_reasons) for key in candidates):
-            audit["reasons"]=["rescue_requires_containment_only_rejection"]; continue
-        if set(original["reasons"])-{"all_requested_local_connections_required","independent_family_agreement"}:
-            audit["reasons"]=["rescue_existing_group_safety_rejection"]; continue
-        summary["attempted_group_count"]+=1
-        audit["status"]="rejected"
-        for key in run_ids:
-            receipts[key]["guarded_rescue"]=dict(schema=RESCUE_SCHEMA,stock_status=receipts[key]["status"],
-                stock_reasons=list(receipts[key]["reasons"]),selected=False)
-        endpoint_guards={key:_rescue_endpoint_gate(bundle,group,key,receipts[key]["measurements"],resolved,mask_filter,full_context=False)
-            for key in candidates}
-        audit["endpoint_guards"]=endpoint_guards
-        candidates=[key for key in candidates if endpoint_guards[key]["passed"]]
-        agreement=_rescue_edge_agreement(bundle,group,candidates,resolved,mask_filter)
-        audit["edge_agreement_before_spill"]=agreement
-        if not agreement["passed"]:
-            audit["reasons"]=["rescue_complete_independent_edge_agreement"]
-            summary["rejected_group_count"]+=1; continue
-        endpoint_guards={key:_rescue_endpoint_gate(bundle,group,key,receipts[key]["measurements"],resolved,mask_filter)
-            for key in candidates}
-        audit["endpoint_guards"]=endpoint_guards
-        candidates=[key for key in candidates if endpoint_guards[key]["passed"]]
-        agreement=_rescue_edge_agreement(bundle,group,candidates,resolved,mask_filter)
-        audit["edge_agreement_after_full_context_endpoints"]=agreement
-        if not agreement["passed"]:
-            audit["reasons"]=sorted({"rescue_complete_independent_edge_agreement",*[reason for row in endpoint_guards.values() for reason in row["reasons"]]})
-            summary["rejected_group_count"]+=1; continue
-        clearance=_rescue_clearance(bundle,group,resolved)
-        audit["protected_crop_geometry"]=clearance
-        spill_guards={key:_rescue_run_spill(bundle,group,key,clearance,resolved,mask_filter) for key in candidates}
-        audit["spill_guards"]=spill_guards
-        candidates=[key for key in candidates if spill_guards[key]["passed"]]
-        agreement=_rescue_edge_agreement(bundle,group,candidates,resolved,mask_filter)
-        audit["edge_agreement"]=agreement
-        if not agreement["passed"]:
-            audit["reasons"]=sorted({"rescue_complete_independent_edge_agreement",*[reason for row in spill_guards.values() for reason in row["reasons"]]})
-            summary["rejected_group_count"]+=1; continue
-        direction_topology={}
-        for direction in ("forward","backward"):
-            owners=[key for key in candidates if bundle.runs[key]["direction"]==direction]
-            direction_topology[direction]=measure_group_topology(bundle,group_id,owners,connectivity=resolved["connectivity"],
-                max_group_bytes=resolved["max_group_bytes"],mask_filter=mask_filter)
-        audit["independent_direction_topology"]=direction_topology
-        if any(not row["all_requested_edges_connected"] or row["unintended_contact_voxels"] for row in direction_topology.values()):
-            audit["reasons"]=["rescue_independent_direction_local_connection"]
-            summary["rejected_group_count"]+=1; continue
-        # Spill workspaces are local per-plane temporaries and are gone before
-        # this original topology computation allocates its native 3D workspace.
-        topology=measure_group_topology(bundle,group_id,candidates,connectivity=resolved["connectivity"],
-            max_group_bytes=resolved["max_group_bytes"],mask_filter=mask_filter)
-        audit["topology"]=topology
-        reasons=[]
-        if not topology["all_requested_edges_connected"]: reasons.append("rescue_all_requested_local_connections_required")
-        if topology["unintended_contact_voxels"]: reasons.append("rescue_unintended_observed_attachment")
-        conflicts=set(group.get("conflicting_group_ids",()))
-        for previous_id,previous in group_receipts.items():
-            previous_runs=previous["selected_run_ids"]
-            if not previous_runs or previous_id==group_id: continue
-            if previous_id in conflicts or group_id in set(bundle.groups[previous_id].get("conflicting_group_ids",())) or (
-                    _pair_contact(bundle,group,candidates,bundle.groups[previous_id],previous_runs,resolved["connectivity"],mask_filter)
-                    or _pair_contact(bundle,bundle.groups[previous_id],previous_runs,group,candidates,resolved["connectivity"],mask_filter)):
-                reasons.append("rescue_conflict_with_prior_selected_group"); break
-        if reasons:
-            audit["reasons"]=sorted(set(reasons)); summary["rejected_group_count"]+=1; continue
-        family=measure_family_agreement(bundle,group_id,candidates,mask_filter=mask_filter)
-        original.update(status="policy_selected",selected_run_ids=sorted(candidates),reasons=["guarded_rescue_selected"],
-            topology=topology,candidate_topology=topology,family_agreement=family,
-            raw_family_agreement=measure_family_agreement(bundle,group_id,candidates))
-        audit.update(status="rescued",reasons=["guarded_rescue_selected"])
-        for key in candidates:
-            receipts[key].update(status="policy_selected",selected=True,reasons=["guarded_rescue_selected"])
-            receipts[key]["guarded_rescue"].update(selected=True,endpoint_guard=endpoint_guards[key],spill_guard=spill_guards[key])
-        selected.extend(candidates)
-        summary["rescued_group_ids"].append(group_id); summary["rescued_run_ids"].extend(candidates)
-    summary["rescued_run_ids"]=sorted(summary["rescued_run_ids"])
-    if not set(stock_run_ids).issubset(selected):
-        raise AssertionError("Guarded rescue displaced original stock owners")
-    return summary
-
-
 def _measurement_charge(bundle, group, run_id, cache_bytes):
     """Conservative additional numeric/diagnostic charge for one pending run."""
     run = bundle.runs[run_id]
@@ -1671,7 +1228,7 @@ def _selection_resources(source_policy,resolved,resource_profile):
     """Quality thresholds stay separate from authenticated live CPU credit."""
     operative=dict(resolved)
     defaults=dict(topology_bytes=int(resolved["max_group_bytes"]),
-                  plane_bytes=int(resolved.get("rescue_max_plane_bytes",128*1024**2)))
+                  plane_bytes=128*1024**2)
     audit=dict(schema="xta.sam_selection_resources/1",status="declared_policy_bounds",
         defaults=defaults,effective_budgets=dict(defaults),live_profile=None,saved_profile_is_allocation_permission=False)
     if resource_profile is not None:
@@ -1685,12 +1242,10 @@ def _selection_resources(source_policy,resolved,resource_profile):
         # An intentional policy cap remains a cap. Only inherited production
         # defaults may grow with actual reserved parent credit.
         if "max_group_bytes" in declared: topology=min(topology,defaults["topology_bytes"])
-        if "rescue_max_plane_bytes" in declared: plane=min(plane,defaults["plane_bytes"])
         operative["max_group_bytes"]=topology
-        if "rescue_max_plane_bytes" in operative: operative["rescue_max_plane_bytes"]=plane
         audit.update(status="live_parent_credit" if credited else "live_base_credit_legacy_bounds",live_profile=live,
             effective_budgets=dict(topology_bytes=topology,plane_bytes=plane),
-            explicit_topology_cap="max_group_bytes" in declared,explicit_plane_cap="rescue_max_plane_bytes" in declared)
+            explicit_topology_cap="max_group_bytes" in declared)
     audit["effective_resource_identity"]=fingerprint(dict(schema=audit["schema"],effective_budgets=audit["effective_budgets"],
         live_profile_id=(audit["live_profile"] or {}).get("profile_id"),
         resource_implementation_sha256=(audit["live_profile"] or {}).get("resource_implementation_sha256")))
@@ -1713,11 +1268,8 @@ def _select_sam_proposals(bundle, policy=None, *, upstream_fingerprints=None, fr
         source_policy = {"sam_bridge_policy": source_policy}
     generation_mode=_saved_generation_mode(bundle)
     resolved = resolve_sam_bridge_policy(source_policy,generation_mode=generation_mode)
-    legacy_contract_fallback = None
     if resolved["branch_aware_selection"]:
-        source_policy, legacy_contract_fallback = _branch_contract_fallback(bundle, source_policy, generation_mode)
-        if legacy_contract_fallback is not None:
-            resolved = resolve_sam_bridge_policy(source_policy, generation_mode=generation_mode)
+        _validate_branch_contract(bundle)
     operative,selection_resources=_selection_resources(source_policy,resolved,resource_profile)
     mask_filter = build_mask_filter(bundle, enabled=resolved["enforce_interpolation_min_radius"],
                                    min_radius=resolved["component_min_radius"])
@@ -1785,13 +1337,9 @@ def _select_sam_proposals(bundle, policy=None, *, upstream_fingerprints=None, fr
             evidence_schema=TILE_EVIDENCE_SCHEMA,output_domain="Fixed native owned-core assembly per original seed",
             output_filter="Component radius on assembled full native core plane, then original write-domain subset",
             containment_domain="Separately retained full native union of all raw tile halos for this original seed",
-            containment_filter=("Same component radius settings on full halo union; stock containment first, then separately audited guarded exceptions; never output"
-                if resolved.get("guarded_rescue",False) and hook is None else
-                "Same component radius settings on full halo union; additional containment veto when strict_containment is enabled, never output"),
+            containment_filter="Same component radius settings on full halo union; additional containment veto when strict_containment is enabled, never output",
             unavailable_domain="Unseeded owner cores unknown; required write/endpoint/evaluation coverage cannot be waived",
-            internal_tile_boundary=("Diagnostic only; original global acceptance receives stock containment first, then separately audited guarded rescue"
-                if resolved.get("guarded_rescue",False) and hook is None else
-                "Diagnostic only; original global acceptance is measured before declared proposal-policy selection"),
+            internal_tile_boundary="Diagnostic only; original global acceptance is measured before declared proposal-policy selection",
             aggregate_tracker_probability="Undefined; every child probability and status retained independently")
         policy_hash=fingerprint(dict(base_policy_hash=policy_hash,tiled_quality_contract=tiled_contract))
     receipts, group_receipts, selected = {}, {}, []
@@ -2015,8 +1563,6 @@ def _select_sam_proposals(bundle, policy=None, *, upstream_fingerprints=None, fr
                 if key not in chosen:
                     receipts[key]["reasons"] = sorted(set(receipts[key]["reasons"]) |
                         (set(measurements[key]["infrastructure_errors"]) & _BRANCH_SPATIAL_COVERAGE_ERRORS))
-    rescue_summary=_apply_guarded_rescue(bundle,operative,mask_filter,receipts,group_receipts,selected,
-        enabled=bool(resolved.get("guarded_rescue",False)) and hook is None and resolved["kind"]=="conservative")
     if resource_profile is not None:
         from .sam_resources import validate_live_sam_resource_profile
         if validate_live_sam_resource_profile(resource_profile)!=selection_resources["live_profile"]:
@@ -2030,9 +1576,7 @@ def _select_sam_proposals(bundle, policy=None, *, upstream_fingerprints=None, fr
                 resolved_policy=resolved, mask_filter=_plain(mask_filter), selected_run_ids=sorted(selected), run_receipts=receipts,
                 group_receipts=group_receipts, dependencies=dependencies,
                 bridge_role="bridge", final_connection_survival="not_assessed_before_source_voting",
-                guarded_rescue=rescue_summary,selection_resources=selection_resources)
-    if legacy_contract_fallback is not None:
-        result["legacy_contract_fallback"] = legacy_contract_fallback
+                selection_resources=selection_resources)
     if branch_mode:
         result["branch_selection"] = merge_branch_selections(bundle, mask_filter,
             [] if branch_prefix.branch_selection is None else [branch_prefix.branch_selection],

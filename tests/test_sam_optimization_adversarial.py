@@ -85,7 +85,7 @@ def test_reader_cache_eviction_preserves_borrowed_masks_and_shared_budget(tmp_pa
     raw = _raw()
     raw[2][45, 60] = True
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     with bundle.reader(max_cache_bytes=12_288) as reader:
         first = reader.raw_mask('F', 2)
         filtered, diagnostic = measure_effective_raw_mask(reader, 'F', 2, receipt)
@@ -110,7 +110,7 @@ def test_reader_cache_eviction_preserves_borrowed_masks_and_shared_budget(tmp_pa
 
 def test_mutable_receipt_is_revalidated_even_after_effective_cache_hit(tmp_path):
     bundle = _bundle(tmp_path, [('F', _raw(), 'forward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     with bundle.reader(max_cache_bytes=128_000) as reader:
         effective_candidate_mask(reader, 'F', 2, receipt)
         effective_candidate_mask(reader, 'F', 2, receipt)
@@ -121,7 +121,7 @@ def test_mutable_receipt_is_revalidated_even_after_effective_cache_hit(tmp_path)
 
 def test_reader_snapshot_is_transaction_bound_and_payload_corruption_fails_exit(tmp_path):
     bundle = _bundle(tmp_path, [('F', _raw(), 'forward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     with bundle.reader() as first:
         token = first.filter_snapshot(receipt)
         with bundle.reader() as second:

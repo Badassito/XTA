@@ -103,13 +103,23 @@ class PackageMetadataTests(unittest.TestCase):
 
         namespace = recipe["_cpu_kernels"].__globals__
         isa_prefixes = ("-march=", "-mavx", "-mfma", "-mbmi", "-mpopcnt", "/arch:")
-        for platform in ("linux", "win32"):
+        hygiene_flags = {"-g0", "-fvisibility=hidden"}
+        strip_debug = "-Wl,--strip-debug"
+        for platform in ("linux", "win32", "darwin"):
             with self.subTest(platform=platform), patch.dict(namespace, sys=SimpleNamespace(platform=platform)):
-                cpu_flags = recipe["_cpu_kernels"]().extra_compile_args
-                scheduler_flags = recipe["_prepared_scheduler"]().extra_compile_args
+                cpu = recipe["_cpu_kernels"]()
+                scheduler = recipe["_prepared_scheduler"]()
+                cpu_flags, scheduler_flags = cpu.extra_compile_args, scheduler.extra_compile_args
+                for extension in (cpu, scheduler):
+                    if platform == "linux":
+                        self.assertTrue(hygiene_flags <= set(extension.extra_compile_args))
+                        self.assertIn(strip_debug, extension.extra_link_args)
+                    else:
+                        self.assertTrue(hygiene_flags.isdisjoint(extension.extra_compile_args))
+                        self.assertNotIn(strip_debug, extension.extra_link_args)
                 self.assertFalse(any(flag.startswith(isa_prefixes) for flag in (*cpu_flags, *scheduler_flags)))
                 self.assertNotIn("-O3", scheduler_flags)
-                if platform == "linux":
+                if platform != "win32":
                     self.assertTrue({"-O3", "-fno-fast-math", "-ffp-contract=off"} <= set(cpu_flags))
                 else:
                     self.assertIn("/fp:strict", cpu_flags)

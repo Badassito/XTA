@@ -23,12 +23,19 @@ class CvolSource {
         return load_little_endian<T>(records.ptr(frame, offset));
     }
 
+    bool has_payload(I frame) const {
+        const auto kind = field<std::uint8_t>(frame, 0);
+        if (kind > 1)
+            throw std::invalid_argument("Invalid CVOL record kind");
+        return kind == 1;
+    }
+
     std::uint8_t read(I frame, I row, I column, Stats &stats) const {
         if (frame < 0)
             frame += records.shape(0);
         if (frame < 0 || frame >= records.shape(0))
             throw std::invalid_argument("CVOL frame exceeds its index");
-        if (field<std::uint8_t>(frame, 0) == 0)
+        if (!has_payload(frame))
             return 0;
         const U y0 = field<std::uint32_t>(frame, 24), x0 = field<std::uint32_t>(frame, 28);
         const U y1 = field<std::uint32_t>(frame, 32), x1 = field<std::uint32_t>(frame, 36);

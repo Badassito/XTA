@@ -83,7 +83,7 @@ def test_native_zlib_uses_public_positional_api_and_existing_decoder(monkeypatch
     info = gray_cache.gray_encoder_info()
     assert actual == 'zlib' and info['backend'] == 'libdeflate' and info['version'] == '0.9.0'
     assert calls == [1,1]
-    assert gray_cache.SCHEMA == 'xta.gray_view_cache/1'
+    assert gray_cache.SCHEMA == 'xta.gray_view_cache/2'
 
 
 @pytest.mark.parametrize('version',['0.8.9','unknown',None,'0.9.0rc1'])

@@ -217,6 +217,12 @@ int qzCompressExt(
         *destination_length = 0;
         return QZ_FAIL;
     }
+    if (mode_is("failure_unchanged_lengths")) {
+        /* A failed provider may leave both lengths unchanged. A deliberate
+           invalid prefix makes an incorrect framing check deterministic. */
+        destination[0] = 0;
+        return QZ_FAIL;
+    }
     consumed = mode_is("partial") ? *source_length / 2U : *source_length;
     rc = emit_stored_gzip(source, consumed, destination, destination_length);
     if (rc != QZ_OK) {

@@ -1,9 +1,12 @@
 #include "cpu_kernels.hpp"
+#include "cpu_simd.hpp"
 
 #include <algorithm>
 #include <optional>
 
-#if defined(_M_X64) || defined(__SSE2__)
+#if XTA_SIMD_X86
+#include <immintrin.h>
+#elif defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
@@ -68,6 +71,101 @@ Index reduce_contiguous_row(const char* scores, const char* direct, const char* 
 }
 #endif
 
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2 Index reduce_avx2_row(const char* scores, const char* direct, const char* extrapolated,
+                                 char* support, char* direct_support, char* total, char* extra_support,
+                                 Index count) noexcept {
+    const auto zero = _mm256_setzero_ps();
+    const auto one = _mm_set1_epi8(1);
+    Index x = 0;
+    for (; x <= count - 16; x += 16) {
+        auto* sum = reinterpret_cast<float*>(total + x * sizeof(float));
+        const auto* source = reinterpret_cast<const float*>(scores + x * sizeof(float));
+        const auto first = _mm256_loadu_ps(source);
+        const auto last = _mm256_loadu_ps(source + 8);
+        const auto current_first = _mm256_loadu_ps(sum);
+        const auto current_last = _mm256_loadu_ps(sum + 8);
+        // Compilers can commute floating add operands. Retain the baseline's
+        // payload selection for NaNs, including an earlier accumulated NaN.
+        if (_mm256_movemask_ps(_mm256_or_ps(_mm256_cmp_ps(first, current_first, _CMP_UNORD_Q),
+                                          _mm256_cmp_ps(last, current_last, _CMP_UNORD_Q)))) break;
+        const auto packed = _mm256_packs_epi32(_mm256_castps_si256(_mm256_cmp_ps(first, zero, _CMP_GT_OQ)),
+                                             _mm256_castps_si256(_mm256_cmp_ps(last, zero, _CMP_GT_OQ)));
+        // packs_epi32 packs independently within each 128-bit lane.
+        const auto members = _mm256_permute4x64_epi64(packed, 0xd8);
+        auto* support_lanes = reinterpret_cast<__m256i*>(support + x * sizeof(Count));
+        _mm256_storeu_si256(support_lanes, _mm256_sub_epi16(_mm256_loadu_si256(support_lanes), members));
+        auto* direct_lanes = reinterpret_cast<__m256i*>(direct_support + x * sizeof(Count));
+        const auto direct_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(direct + x));
+        const auto direct_units = _mm256_cvtepu8_epi16(_mm_min_epu8(direct_bytes, one));
+        _mm256_storeu_si256(direct_lanes, _mm256_add_epi16(_mm256_loadu_si256(direct_lanes), direct_units));
+        _mm256_storeu_ps(sum, _mm256_add_ps(current_first, first));
+        _mm256_storeu_ps(sum + 8, _mm256_add_ps(current_last, last));
+        if (extrapolated) {
+            auto* extra_lanes = reinterpret_cast<__m256i*>(extra_support + x * sizeof(Count));
+            const auto extra_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(extrapolated + x));
+            const auto extra_units = _mm256_cvtepu8_epi16(_mm_min_epu8(extra_bytes, one));
+            _mm256_storeu_si256(extra_lanes, _mm256_add_epi16(_mm256_loadu_si256(extra_lanes), extra_units));
+        }
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512 Index reduce_avx512_row(const char* scores, const char* direct, const char* extrapolated,
+                                     char* support, char* direct_support, char* total, char* extra_support,
+                                     Index count) noexcept {
+    const auto zero = _mm512_setzero_ps();
+    const auto one_byte = _mm256_set1_epi8(1);
+    const auto one_count = _mm512_set1_epi16(1);
+    Index x = 0;
+    for (; x <= count - 32; x += 32) {
+        auto* sum = reinterpret_cast<float*>(total + x * sizeof(float));
+        const auto* source = reinterpret_cast<const float*>(scores + x * sizeof(float));
+        const auto first = _mm512_loadu_ps(source);
+        const auto last = _mm512_loadu_ps(source + 16);
+        const auto current_first = _mm512_loadu_ps(sum);
+        const auto current_last = _mm512_loadu_ps(sum + 16);
+        if (_mm512_cmp_ps_mask(first, current_first, _CMP_UNORD_Q)
+            | _mm512_cmp_ps_mask(last, current_last, _CMP_UNORD_Q)) break;
+        const auto members = static_cast<__mmask32>(_mm512_cmp_ps_mask(first, zero, _CMP_GT_OQ))
+            | (static_cast<__mmask32>(_mm512_cmp_ps_mask(last, zero, _CMP_GT_OQ)) << 16);
+        auto* support_lanes = support + x * sizeof(Count);
+        const auto counts = _mm512_loadu_si512(support_lanes);
+        _mm512_storeu_si512(support_lanes, _mm512_mask_add_epi16(counts, members, counts, one_count));
+        auto* direct_lanes = direct_support + x * sizeof(Count);
+        const auto direct_bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(direct + x));
+        const auto direct_units = _mm512_cvtepu8_epi16(_mm256_min_epu8(direct_bytes, one_byte));
+        _mm512_storeu_si512(direct_lanes, _mm512_add_epi16(_mm512_loadu_si512(direct_lanes), direct_units));
+        _mm512_storeu_ps(sum, _mm512_add_ps(current_first, first));
+        _mm512_storeu_ps(sum + 16, _mm512_add_ps(current_last, last));
+        if (extrapolated) {
+            auto* extra_lanes = extra_support + x * sizeof(Count);
+            const auto extra_bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(extrapolated + x));
+            const auto extra_units = _mm512_cvtepu8_epi16(_mm256_min_epu8(extra_bytes, one_byte));
+            _mm512_storeu_si512(extra_lanes, _mm512_add_epi16(_mm512_loadu_si512(extra_lanes), extra_units));
+        }
+    }
+    return x;
+}
+
+Index reduce_simd_row(const char* scores, const char* direct, const char* extrapolated,
+                      char* support, char* direct_support, char* total, char* extra_support,
+                      Index count, simd::Tier tier) noexcept {
+    Index x = 0;
+    if (tier == simd::Tier::avx512 && count >= 32)
+        x = reduce_avx512_row(scores, direct, extrapolated, support, direct_support, total, extra_support, count);
+    else if (tier != simd::Tier::baseline && count >= 16)
+        x = reduce_avx2_row(scores, direct, extrapolated, support, direct_support, total, extra_support, count);
+    if (x == count) return x;
+    // Both wide widths are multiples of the baseline lane count. A tail or
+    // unordered operand therefore resumes at the original baseline boundary.
+    return x + reduce_contiguous_row(scores + x * sizeof(float), direct + x,
+        extrapolated ? extrapolated + x : nullptr, support + x * sizeof(Count),
+        direct_support + x * sizeof(Count), total + x * sizeof(float),
+        extra_support ? extra_support + x * sizeof(Count) : nullptr, count - x);
+}
+#endif
+
 void reduce_tiles(const Buffer& scores, const Buffer& direct, const Buffer& tiles,
                   const Buffer* extrapolated, Index tile_size, const Buffer& support,
                   const Buffer& direct_support, const Buffer& total, const Buffer* extra_support) {
@@ -77,6 +175,9 @@ void reduce_tiles(const Buffer& scores, const Buffer& direct, const Buffer& tile
         && support.stride(2) == sizeof(Count) && direct_support.stride(2) == sizeof(Count)
         && total.stride(2) == sizeof(float)
         && (!extrapolated || (extrapolated->stride(3) == 1 && extra_support->stride(2) == sizeof(Count)));
+#endif
+#if XTA_SIMD_X86
+    const auto tier = contiguous && width >= 16 ? simd::selected() : simd::Tier::baseline;
 #endif
     // Group order is the same as the strided-axis float32 summation. Keep
     // this order for edge tiles as well, even when just one voxel is covered.
@@ -100,12 +201,21 @@ void reduce_tiles(const Buffer& scores, const Buffer& direct, const Buffer& tile
                         Index start = left;
 #if defined(_M_X64) || defined(__SSE2__)
                         if (contiguous) {
+#if XTA_SIMD_X86
+                            start += reduce_simd_row(scores.ptr(group, z, y, left),
+                                direct.ptr(group, z, y, left),
+                                extrapolated ? extrapolated->ptr(group, z, y, left) : nullptr,
+                                support.ptr(z, y, left), direct_support.ptr(z, y, left),
+                                total.ptr(z, y, left), extra_support ? extra_support->ptr(z, y, left) : nullptr,
+                                right - left, tier);
+#else
                             start += reduce_contiguous_row(scores.ptr(group, z, y, left),
                                 direct.ptr(group, z, y, left),
                                 extrapolated ? extrapolated->ptr(group, z, y, left) : nullptr,
                                 support.ptr(z, y, left), direct_support.ptr(z, y, left),
                                 total.ptr(z, y, left), extra_support ? extra_support->ptr(z, y, left) : nullptr,
                                 right - left);
+#endif
                         }
 #endif
                         for (Index x = start; x < right; ++x) {

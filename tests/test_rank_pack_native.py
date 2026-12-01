@@ -167,3 +167,27 @@ def test_rank_commit_uses_local_offsets_and_releases_full_owner_before_refill(tm
         assert all(ref() is None for ref in payload_owners)
     assert reader_budgets == [request - lane - shared]
     assert read_calls == [0, 1, 2]
+
+
+
+def test_rank_plateaus_keep_independent_view_memberships_and_distinct_wire_slices():
+    # Both views induce the same global max, but different individual seam
+    # shapes. Equal populations at nested thresholds within one view prove
+    # equality of those masks; counts in different views do not.
+    a = np.zeros((7, 27), np.uint8)
+    a[0:5, 1:10] = 81
+    a[3:7, 5:17] = 210
+    a[4:7, 18:24] = 255
+    b = a[:, ::-1].copy()
+    assert not np.array_equal(a >= 210, b >= 210)
+    levels = np.array([1, 16, 19, 80, 81, 82, 120, 209, 210, 211, 254, 255], np.int64)
+    for region in (a, b, a[:, ::-1], a.T):
+        fields, offsets, payload = kernels.pack_rank_levels(
+            region, 1, 2, 3, 255, levels, len(levels) * region.shape[0] * ((region.shape[1] + 7) // 8))
+        expected = _rank_reference(region, 1, 2, 3, levels)
+        for actual, wanted in zip((fields, offsets, payload), expected):
+            np.testing.assert_array_equal(actual, wanted)
+        assert np.all(np.diff(offsets) > 0)
+    table = kernels.cutoff_extents(a, 330)
+    assert table[0].tolist() == [7, 0, 27, 0, 0]
+    np.testing.assert_array_equal(table[256:], np.tile(table[0], (75, 1)))

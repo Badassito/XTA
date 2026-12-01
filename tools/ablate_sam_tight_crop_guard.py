@@ -31,10 +31,10 @@ from XTA.sam_policy import select_sam_proposals
 
 
 def run_ablation(evidence, selection, output, *, max_group_mib=256,
-                 max_rescue_plane_mib=128, reader_cache_mib=32,
+                 reader_cache_mib=32,
                  reuse_original_measurements=False):
     """Write two diagnostic receipts and an attributed, bounded comparison."""
-    if max_group_mib <= 0 or max_rescue_plane_mib <= 0 or reader_cache_mib < 0:
+    if max_group_mib <= 0 or reader_cache_mib < 0:
         raise ValueError('Workspace bounds must be positive; reader cache must be nonnegative')
     evidence, selection, output = Path(evidence).resolve(), Path(selection).resolve(), Path(output).resolve()
     original_bytes = read_artifact(selection)
@@ -47,8 +47,6 @@ def run_ablation(evidence, selection, output, *, max_group_mib=256,
     if policy['kind'] != 'conservative' or not policy['strict_containment']:
         raise ValueError('The original receipt must use conservative guard-on selection')
     policy.update(max_group_bytes=int(max_group_mib*1024**2))
-    if 'rescue_max_plane_bytes' in policy:
-        policy['rescue_max_plane_bytes'] = int(max_rescue_plane_mib*1024**2)
     def topology_bytes(group):
         shape = (len(group['frame_indices']), group['context_bbox_yx'][2]-group['context_bbox_yx'][0],
                  group['context_bbox_yx'][3]-group['context_bbox_yx'][1])
@@ -107,7 +105,6 @@ def run_ablation(evidence, selection, output, *, max_group_mib=256,
     with raw_bundle.reader(max_cache_bytes=int(reader_cache_mib*1024**2)) as bundle:
         for arm, enabled in [('guard_on', True), ('guard_off', False)]:
             selected_policy = {**policy, 'strict_containment': enabled,
-                'guarded_rescue': policy.get('guarded_rescue', False) if enabled else False,
                 'name': policy['name'] if enabled else policy['name']+'_tight_crop_guard_off'}
             start = time.perf_counter()
             shortcut = (mock.patch('XTA.sam_policy._measure_group_intrinsic', frozen_measurements)
@@ -141,7 +138,6 @@ def main():
     parser.add_argument('--selection', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path, help='Fresh diagnostic output directory')
     parser.add_argument('--max-group-mib', type=int, default=256)
-    parser.add_argument('--max-rescue-plane-mib', type=int, default=128)
     parser.add_argument('--reader-cache-mib', type=int, default=32)
     parser.add_argument('--reuse-original-measurements', action='store_true',
         help='Reuse matching original receipt intrinsic measurements; topology/contact decisions are recomputed. '

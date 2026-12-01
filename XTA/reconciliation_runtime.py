@@ -283,8 +283,11 @@ def _reuse_assembled_union(assembled_union, records, *, shape, settings, policy,
     plan = _union_reuse_count_plan(shape, settings.memory_mib)
     if packed_union is not None and packed_union.volume is assembled_union:
         total = packed_union.foreground_voxels
-        counting = dict(count_source='packed_union_expansion', count_windows=0,
-                        logical_union_count_bytes=0, binary_validation='packed_binary_expansion',
+        counting = dict(count_source=packed_union.count_source, count_windows=0,
+                        logical_union_count_bytes=0,
+                        binary_validation=('packed_binary_expansion'
+                                           if packed_union.count_source == 'packed_union_expansion'
+                                           else 'assembled_binary_count'),
                         count_window_rows=0, count_workers=0)
     else:
         # Windows are bounded even when a native XY plane exceeds the budget.

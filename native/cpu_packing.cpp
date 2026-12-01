@@ -1,4 +1,5 @@
 #include "cpu_kernels.hpp"
+#include "cpu_simd.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -6,9 +7,8 @@
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#if XTA_SIMD_X86
 #include <immintrin.h>
-#define XTA_PACKING_TARGETS 1
 #endif
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -135,6 +135,12 @@ struct RowBounds {
     Size first, stop, count;
 };
 
+bool ranges_overlap(const void* first, Size first_size, const void* second, Size second_size) noexcept {
+    const auto a = reinterpret_cast<std::uintptr_t>(first);
+    const auto b = reinterpret_cast<std::uintptr_t>(second);
+    return a <= b ? b - a < std::uintmax_t(first_size) : a - b < std::uintmax_t(second_size);
+}
+
 template<class Row>
 RowBounds scan_groups(const Row& row, Size width) noexcept {
     RowBounds bounds{width, 0, 0};
@@ -151,7 +157,7 @@ RowBounds scan_groups(const Row& row, Size width) noexcept {
     return bounds;
 }
 
-RowBounds scan_row(const BitsetRow& row, Size width) noexcept {
+RowBounds scan_row(const BitsetRow& row, Size width, simd::Tier) noexcept {
     RowBounds bounds{width, 0, 0};
     for (Size x = 0; x < width;) {
         const Size at = row.start_bit + x;
@@ -180,11 +186,6 @@ RowBounds scan_row(const BitsetRow& row, Size width) noexcept {
     return bounds;
 }
 
-template<class Row>
-RowBounds scan_row(const Row& row, Size width) noexcept {
-    return scan_groups(row, width);
-}
-
 #if defined(_M_X64) || defined(__SSE2__)
 __m128i load_16_pixels(const char* data) noexcept {
     __m128i values;
@@ -197,59 +198,13 @@ Word nonzero_bits_16(const char* data) noexcept {
     return static_cast<Word>(_mm_movemask_epi8(zeros)) ^ 0xffffu;
 }
 
-#if defined(XTA_PACKING_TARGETS)
-__attribute__((target("avx2,popcnt")))
-RowBounds scan_dense_avx2(const char* row, Size width) noexcept {
-    RowBounds bounds{width, 0, 0};
-    Size x = 0;
-    for (; x <= width - 32; x += 32) {
-        __m256i pixels;
-        std::memcpy(&pixels, row + x, sizeof(pixels));
-        const auto zero = _mm256_cmpeq_epi8(pixels, _mm256_setzero_si256());
-        const Word mask = ~static_cast<Word>(_mm256_movemask_epi8(zero));
-        if (mask) {
-            bounds.count += __builtin_popcount(mask);
-            if (bounds.first == width) bounds.first = x + trailing(mask);
-            bounds.stop = x + (32 - leading(mask));
-        }
-    }
-    for (; x < width; ++x) {
-        if (row[x]) {
-            ++bounds.count;
-            if (bounds.first == width) bounds.first = x;
-            bounds.stop = x + 1;
-        }
-    }
-    return bounds;
-}
-#endif
-
-RowBounds scan_row(const DenseRow& row, Size width) noexcept {
-    if (row.stride != 1 || width < 16) return scan_groups(row, width);
-#if defined(XTA_PACKING_TARGETS)
-    // GCC and Clang's feature check includes OS support for YMM state.
-    if (width >= 64 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("popcnt")) {
-        return scan_dense_avx2(row.data, width);
-    }
-#endif
-    // Sum 0/1 bytes in two independent 64-bit lanes. Bound searches then
-    // inspect only the empty margins and one occupied group at each edge.
-    __m128i counts = _mm_setzero_si128();
-    const auto ones = _mm_set1_epi8(1);
-    const Size vector_stop = width - width % 16;
-    for (Size x = 0; x < vector_stop; x += 16) {
-        const auto membership = _mm_min_epu8(load_16_pixels(row.data + x), ones);
-        counts = _mm_add_epi64(counts, _mm_sad_epu8(membership, _mm_setzero_si128()));
-    }
-    std::uint64_t lanes[2];
-    std::memcpy(lanes, &counts, sizeof(lanes));
-    Size count = static_cast<Size>(lanes[0] + lanes[1]);
-    for (Size x = vector_stop; x < width; ++x) count += row.data[x] != 0;
+RowBounds dense_row_bounds(const char* row, Size width, Size count) noexcept {
     if (!count) return {width, 0, 0};
 
+    // Inspect only the empty margins and one occupied group at each edge.
     Size first = 0;
     while (first <= width - 16) {
-        const Word bits = nonzero_bits_16(row.data + first);
+        const Word bits = nonzero_bits_16(row + first);
         if (bits) {
             first += trailing(bits);
             break;
@@ -257,25 +212,135 @@ RowBounds scan_row(const DenseRow& row, Size width) noexcept {
         first += 16;
     }
     // If all full groups were empty, count guarantees an occupied tail byte.
-    if (first >= vector_stop) {
-        while (row.data[first] == 0) ++first;
+    if (first >= width - width % 16) {
+        while (row[first] == 0) ++first;
     }
     Size stop = width;
     while (stop >= 16) {
-        const Word bits = nonzero_bits_16(row.data + stop - 16);
+        const Word bits = nonzero_bits_16(row + stop - 16);
         if (bits) return {first, stop - 16 + (32 - leading(bits)), count};
         stop -= 16;
     }
-    while (row.data[stop - 1] == 0) --stop;
+    while (row[stop - 1] == 0) --stop;
     return {first, stop, count};
+}
+
+RowBounds scan_dense_sse2(const char* row, Size width) noexcept {
+    auto counts = _mm_setzero_si128();
+    const auto ones = _mm_set1_epi8(1);
+    const Size vector_stop = width - width % 16;
+    for (Size x = 0; x < vector_stop; x += 16) {
+        const auto membership = _mm_min_epu8(load_16_pixels(row + x), ones);
+        counts = _mm_add_epi64(counts, _mm_sad_epu8(membership, _mm_setzero_si128()));
+    }
+    std::uint64_t lanes[2];
+    std::memcpy(lanes, &counts, sizeof(lanes));
+    Size count = static_cast<Size>(lanes[0] + lanes[1]);
+    for (Size x = vector_stop; x < width; ++x) count += row[x] != 0;
+    return dense_row_bounds(row, width, count);
 }
 #endif
 
+RowBounds scan_dense_baseline(const DenseRow& row, Size width) noexcept {
+#if defined(_M_X64) || defined(__SSE2__)
+    if (row.stride == 1 && width >= 16) return scan_dense_sse2(row.data, width);
+#endif
+    return scan_groups(row, width);
+}
+
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2
+RowBounds scan_dense_avx2(const char* row, Size width) noexcept {
+    const auto ones = _mm256_set1_epi8(1);
+    const auto zero = _mm256_setzero_si256();
+    auto counts = zero;
+    const Size vector_stop = width - width % 32;
+    for (Size x = 0; x < vector_stop; x += 32) {
+        const auto pixels = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + x));
+        const auto membership = _mm256_min_epu8(pixels, ones);
+        counts = _mm256_add_epi64(counts, _mm256_sad_epu8(membership, zero));
+    }
+    std::uint64_t lanes[4];
+    std::memcpy(lanes, &counts, sizeof(lanes));
+    Size count = static_cast<Size>(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
+    for (Size x = vector_stop; x < width; ++x) count += row[x] != 0;
+    return dense_row_bounds(row, width, count);
+}
+
+XTA_SIMD_AVX512
+RowBounds scan_dense_avx512(const char* row, Size width) noexcept {
+    const auto ones = _mm512_set1_epi8(1);
+    const auto zero = _mm512_setzero_si512();
+    auto counts = zero;
+    const Size vector_stop = width - width % 64;
+    for (Size x = 0; x < vector_stop; x += 64) {
+        const auto membership = _mm512_min_epu8(_mm512_loadu_si512(row + x), ones);
+        counts = _mm512_add_epi64(counts, _mm512_sad_epu8(membership, zero));
+    }
+    if (const Size tail = width - vector_stop) {
+        const auto active = (std::uint64_t{1} << tail) - 1;
+        const auto membership = _mm512_min_epu8(_mm512_maskz_loadu_epi8(active, row + vector_stop), ones);
+        counts = _mm512_add_epi64(counts, _mm512_sad_epu8(membership, zero));
+    }
+    std::uint64_t lanes[8];
+    std::memcpy(lanes, &counts, sizeof(lanes));
+    Size count = 0;
+    for (const auto lane : lanes) count += static_cast<Size>(lane);
+    return dense_row_bounds(row, width, count);
+}
+
+XTA_SIMD_AVX2
+Size pack_dense_avx2(const char* row, Size width, std::uint8_t* out) noexcept {
+    Size x = 0;
+    for (; x <= width - 32; x += 32) {
+        const auto pixels = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + x));
+        const auto zeros = _mm256_cmpeq_epi8(pixels, _mm256_setzero_si256());
+        const Word bits = ~static_cast<Word>(_mm256_movemask_epi8(zeros));
+        std::memcpy(out + x / 8, &bits, sizeof(bits));
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512
+Size pack_dense_avx512(const char* row, Size width, std::uint8_t* out) noexcept {
+    Size x = 0;
+    for (; x <= width - 64; x += 64) {
+        const auto pixels = _mm512_loadu_si512(row + x);
+        const auto bits = _mm512_cmpneq_epi8_mask(pixels, _mm512_setzero_si512());
+        std::memcpy(out + x / 8, &bits, sizeof(bits));
+    }
+    return x;
+}
+#endif
+
+RowBounds scan_row(const DenseRow& row, Size width, [[maybe_unused]] simd::Tier tier) noexcept {
+#if XTA_SIMD_X86
+    if (row.stride == 1) {
+        if (tier == simd::Tier::avx512 && width >= 64) return scan_dense_avx512(row.data, width);
+        if (tier != simd::Tier::baseline && width >= 32) return scan_dense_avx2(row.data, width);
+    }
+#endif
+    return scan_dense_baseline(row, width);
+}
+
 template<class Row>
-void pack_row(const Row& row, Size first, Size stop, std::uint8_t* out) noexcept {
+void pack_row(const Row& row, Size first, Size stop, std::uint8_t* out,
+              [[maybe_unused]] simd::Tier tier) noexcept {
 #if defined(_M_X64) || defined(__SSE2__)
     if constexpr (std::is_same_v<Row, DenseRow>) {
         if (row.stride == 1) {
+#if XTA_SIMD_X86
+            const Size columns = stop - first;
+            const Size out_size = columns / 8 + (columns % 8 != 0);
+            if (tier != simd::Tier::baseline && columns >= 32
+                    && !ranges_overlap(row.data + first, columns, out, out_size)) {
+                const Size packed = tier == simd::Tier::avx512 && columns >= 64
+                    ? pack_dense_avx512(row.data + first, columns, out)
+                    : pack_dense_avx2(row.data + first, columns, out);
+                first += packed;
+                out += packed / 8;
+            }
+#endif
             for (; stop - first >= 16; first += 16, out += 2) {
                 const Word bits = nonzero_bits_16(row.data + first);
                 out[0] = static_cast<std::uint8_t>(bits);
@@ -299,12 +364,13 @@ PyObject* scan(const Source& source, Size height, Size width, Size count, Size o
     Size payload_size = 0;
     Object result = zeros({count, FullFields ? 8 : 5}, "int64");
     Buffer bounds(result.get(), "crop bounds", 2, true);
+    const auto tier = simd::selected();
     {
         GilRelease unlocked;
         for (Size z = 0; z < count; ++z) {
             Size top = height, bottom = 0, left = width, right = 0, foreground = 0;
             for (Size y = 0; y < height; ++y) {
-                const auto row = scan_row(source.row(z, y), width);
+                const auto row = scan_row(source.row(z, y), width, tier);
                 if (row.count) {
                     foreground += row.count;
                     top = std::min(top, y);
@@ -365,6 +431,7 @@ PyObject* encode(const Source& source, Size height, Size width, const Buffer& me
                          static_cast<Size>(x0), static_cast<Size>(x1)});
     }
     if (required != payload.shape(0)) value_error("Packed payload size differs from its metadata");
+    const auto tier = simd::selected();
     {
         GilRelease unlocked;
         Size cursor = 0;
@@ -375,7 +442,7 @@ PyObject* encode(const Source& source, Size height, Size width, const Buffer& me
             for (Size y = crop.y0; y < crop.y1 && row_bytes; ++y) {
                 const auto row = source.row(z, y);
                 auto* out = reinterpret_cast<std::uint8_t*>(payload.data()) + cursor;
-                pack_row(row, crop.x0, crop.x1, out);
+                pack_row(row, crop.x0, crop.x1, out, tier);
                 cursor += row_bytes;
             }
         }
@@ -454,6 +521,40 @@ constexpr auto unpacked_bytes() {
     return values;
 }
 
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2
+Size unpack_bytes_avx2(const std::uint8_t* input, char* output, Size count) noexcept {
+    const auto byte_order = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    const auto bit_order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128));
+    const auto one = _mm256_set1_epi8(1);
+    Size foreground = 0;
+    for (Size x = 0; x < count; x += 4, output += 32) {
+        std::int32_t bits;
+        std::memcpy(&bits, input + x, sizeof(bits));
+        const auto bytes = _mm256_shuffle_epi8(_mm256_set1_epi32(bits), byte_order);
+        const auto occupied = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit_order), bit_order);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(output), _mm256_and_si256(occupied, one));
+        foreground += _mm_popcnt_u32(static_cast<Word>(bits));
+    }
+    return foreground;
+}
+
+XTA_SIMD_AVX512
+Size unpack_bytes_avx512(const std::uint8_t* input, char* output, Size count) noexcept {
+    Size foreground = 0;
+    for (Size x = 0; x < count; x += 8, output += 64) {
+        std::uint64_t bits;
+        std::memcpy(&bits, input + x, sizeof(bits));
+        _mm512_storeu_si512(output, _mm512_maskz_set1_epi8(bits, 1));
+        foreground += _mm_popcnt_u64(bits);
+    }
+    return foreground;
+}
+#endif
+
 PyObject* unpack_plane_and_count(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject *packed_object, *destination_object;
@@ -469,19 +570,36 @@ PyObject* unpack_plane_and_count(PyObject*, PyObject* args) {
         if (packed.shape(0) != height || packed.shape(1) != full + (tail != 0))
             value_error("Packed union plane differs from its destination shape");
         if (!height || !width) return PyLong_FromLong(0);
-        const auto from = reinterpret_cast<std::uintptr_t>(packed.data());
-        const auto to = reinterpret_cast<std::uintptr_t>(destination.data());
-        if ((from <= to && to - from < std::uintmax_t(packed.nbytes()))
-            || (to < from && from - to < std::uintmax_t(destination.nbytes())))
+        if (ranges_overlap(packed.data(), packed.nbytes(), destination.data(), destination.nbytes()))
             value_error("Packed union input and output must be disjoint");
         static constexpr auto lut = unpacked_bytes();
+#if XTA_SIMD_X86
+        const auto tier = simd::selected();
+        Size (*unpack)(const std::uint8_t*, char*, Size) noexcept = nullptr;
+        Size vector_bytes = 0;
+        if (tier == simd::Tier::avx512 && full >= 8) {
+            unpack = unpack_bytes_avx512;
+            vector_bytes = full - full % 8;
+        } else if (tier != simd::Tier::baseline && full >= 4) {
+            unpack = unpack_bytes_avx2;
+            vector_bytes = full - full % 4;
+        }
+#endif
         Size foreground = 0;
         {
             GilRelease release;
             for (Size y = 0; y < height; ++y) {
                 const auto* input = reinterpret_cast<const std::uint8_t*>(packed.ptr(y, 0));
                 auto* output = destination.ptr(y, 0);
-                for (Size x = 0; x < full; ++x, output += 8) {
+                Size x = 0;
+#if XTA_SIMD_X86
+                if (unpack) {
+                    foreground += unpack(input, output, vector_bytes);
+                    x = vector_bytes;
+                    output += vector_bytes * 8;
+                }
+#endif
+                for (; x < full; ++x, output += 8) {
                     const auto& entry = lut[input[x]];
                     std::memcpy(output, entry.pixels.data(), entry.pixels.size());
                     foreground += entry.foreground;

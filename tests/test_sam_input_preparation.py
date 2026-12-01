@@ -56,6 +56,37 @@ def test_cpu_preallocated_loader_is_exact_for_all_levels_rgb_resize_and_custom_n
             assert actual.is_contiguous() and torch.equal(actual, expected)
 
 
+def test_prepared_clip_at_model_size_skips_pillow_resize(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("YOLO_TTA_SAM_GPU_IMAGES", "0")
+    owner = model(16)
+    values = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    rgb = np.stack((values, values[::-1], values[:, ::-1]), axis=-1)
+    frames = Frames([Image.fromarray(rgb)])
+    expected = oracle(frames, owner)
+
+    def unexpected_resize(*_args, **_kwargs):
+        pytest.fail("a model-sized frame must not go through Pillow resize")
+
+    monkeypatch.setattr(Image.Image, "resize", unexpected_resize)
+    prepare_sam_video_frames(SimpleNamespace(model=owner), frames)
+    assert torch.equal(frames._xta_prepared_video_frames.images, expected)
+
+
+def test_torch_resize_at_model_size_keeps_rgb_bytes_without_interpolation(monkeypatch):
+    torch = pytest.importorskip("torch")
+    values = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    pixels = np.stack((values, values[::-1], values[:, ::-1]), axis=-1)
+
+    def unexpected_interpolation(*_args, **_kwargs):
+        pytest.fail("a model-sized frame must not go through Torch interpolation")
+
+    monkeypatch.setattr(torch.nn.functional, "interpolate", unexpected_interpolation)
+    result = _resize_sam_rgb_u8(pixels, 16, torch, "cpu")
+    assert result.dtype == torch.uint8 and result.is_contiguous()
+    np.testing.assert_array_equal(result.permute(1, 2, 0).numpy(), pixels)
+
+
 def test_unsupported_predictor_preserves_original_resource_without_cuda_touch():
     frames = Frames([Image.new("RGB", (5, 7))])
     receipt = prepare_sam_video_frames(SimpleNamespace(model=SimpleNamespace()), frames,

@@ -33,15 +33,21 @@ def _execution_runtime_provenance() -> Dict[str, object]:
     from .geometry_quality import geometry_quality_request_record
     from .cuda_backend import native_trt_ring_enabled, native_trt_ring_mode
 
-    result = radial_runtime_provenance()
     package = Path(__file__).resolve().parent
-    files = {}
+    package_sources = []
     for path in sorted(package.rglob('*.py')):
         if path.is_file():
             relative = path.relative_to(package).as_posix()
-            name = relative[:-3].replace('/', '.')
-            result['modules'][name] = entry = _source_record(package, name)
-            files[relative] = entry['sha256']
+            package_sources.append((relative, relative[:-3].replace('/', '.')))
+    # Package source records supersede the legacy Radial entries under the
+    # same names. Read each of those sources only once per receipt.
+    result = radial_runtime_provenance(excluded_source_modules={name for _, name in package_sources})
+    native = sys.modules.get('XTA.native_cpu')
+    result['native_cpu_simd'] = native.native_cpu_dispatch_info() if native is not None else None
+    files = {}
+    for relative, name in package_sources:
+        result['modules'][name] = entry = _source_record(package, name)
+        files[relative] = entry['sha256']
     result['package_python_sources'] = dict(scope=_SOURCE_FINGERPRINT_SCOPE,
         sha256=package_source_digest(files) if all(isinstance(value, str) for value in files.values()) else None,
         file_count=len(files))

@@ -50,6 +50,29 @@ def test_failed_second_mapping_releases_first_and_cleans_partial_files(tmp_path,
     assert not directory.exists()
 
 
+@pytest.mark.parametrize('dtype, invalid', [(np.bool_, False), (np.uint8, False), (np.uint8, True)])
+def test_tile_assembly_validates_binary_transfer_without_generic_membership(tmp_path, monkeypatch, dtype, invalid):
+    from contextlib import closing
+    from XTA.sam_crop_tiling import SamCropTile
+
+    tile = SamCropTile('tile', (0, 0, 3, 4), (0, 0, 3, 4), seed_foreground=1)
+    group = SimpleNamespace(context_bbox_yx=(0, 0, 3, 4))
+    run = SimpleNamespace(group_id='group', run_id='run', expected_frames=(0,), seed_ids=('seed',), direction=1)
+    mask = np.zeros((3, 4), dtype=dtype)
+    mask[1, 2] = 255 if invalid else 1
+    result = SimpleNamespace(frames={0: mask}, receipt={}, tracker_scores={}, observation_status={})
+    with closing(TiledRunAssembly(run, group, (tile,), tmp_path / 'assembly')) as assembly:
+        monkeypatch.setattr(np, 'isin', lambda *_: pytest.fail('generic membership is unnecessary'))
+        if invalid:
+            with pytest.raises(ValueError, match='binary support'):
+                assembly.consume(SimpleNamespace(tile=tile), result)
+            assert not assembly.available.any()
+        else:
+            assembly.consume(SimpleNamespace(tile=tile), result)
+            np.testing.assert_array_equal(assembly.raw[0], mask)
+            assert assembly.available.all()
+
+
 def test_geometry_matches_original_1008_128_recipe_exactly():
     from tools.sam_crop_strategy_geometry import axis_windows as reference_axis, tile_plan
     for start, length in [(0, 1008), (7, 1009), (5, 1500), (0, 2513)]:

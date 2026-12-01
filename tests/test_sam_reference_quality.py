@@ -91,7 +91,7 @@ def test_quality_binary_counts_distinguish_extra_reference_and_empty_domain():
 
 def test_evaluator_excludes_original_and_freezes_every_mask_before_labels(tmp_path,monkeypatch):
     bundle,original,raw = _fixture(tmp_path)
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     reference = np.stack(list(raw.values())) & ~original
     source_path,sdf_path = tmp_path/"original.npy",tmp_path/"sdf.npy"
     np.save(source_path,original)

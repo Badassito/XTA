@@ -17,7 +17,7 @@ import numpy as np
 from .reconciliation_io import ReferenceGeometry, write_seg_nrrd
 from .sam_evidence import SamEvidenceBundle, evidence_frame_geometry, native_output_shape_tyx, selected_native_plane
 from .sam_policy import (resolve_sam_bridge_policy, select_sam_proposals,
-                         _saved_generation_mode, _branch_contract_fallback)
+                         _saved_generation_mode, _validate_branch_contract)
 from .sam_mask_reader import effective_candidate_mask
 
 
@@ -60,9 +60,7 @@ def replay_sam_directional_nrrds(bundle, output, *, policy=None,
     generation_mode = _saved_generation_mode(bundle)
     resolved_policy = resolve_sam_bridge_policy(source_policy, generation_mode=generation_mode)
     if resolved_policy['branch_aware_selection']:
-        source_policy, fallback = _branch_contract_fallback(bundle, source_policy, generation_mode)
-        if fallback is not None:
-            resolved_policy = resolve_sam_bridge_policy(source_policy, generation_mode=generation_mode)
+        _validate_branch_contract(bundle)
     policy_group_bytes = int(resolved_policy['max_group_bytes'])
     for group in bundle.groups.values():
         y0, x0, y1, x1 = map(int, group['context_bbox_yx'])

@@ -267,7 +267,8 @@ def prepare_terminal_confidence_scores(mask, scores, *, known_slice_any=None,
             or plan.shape != tuple(scores.shape) or plan.consumer_bytes < 1):
         return None
     if plan != plan_confidence_capture(plan.shape, plan.requested_workers,
-            workspace_bytes=plan.workspace_limit_bytes, block_size=plan.block_size):
+            workspace_bytes=plan.workspace_limit_bytes, block_size=plan.block_size,
+            source_projection_workspace_bytes=plan.source_projection_workspace_bytes):
         return None
     score_identity = _terminal_confidence_backing_identity(scores, require_full=True)
     mask_identity = _terminal_confidence_backing_identity(mask)

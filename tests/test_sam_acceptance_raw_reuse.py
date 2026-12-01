@@ -98,7 +98,7 @@ def test_only_declared_acceptance_and_measurement_assignment_change(tmp_path, ti
     assert set(derived.groups) == set(source.groups)
     assert selection["dependencies"]["status"] == "frozen_evidence_diagnostic"
     assert selection["dependencies"]["fresh_pipeline_equivalent"] is False
-    assert selection["resolved_policy"]["version"] == (5 if tiled else 4)
+    assert selection["resolved_policy"]["version"] == (3 if tiled else 2)
     assert attribution["exact_raw_candidate_availability_halo_payload_reuse"]
     assert attribution["actual_runtime_receipts_and_scores_preserved"]
     assert derived.scope["acceptance_raw_reuse"]["generation_performed"] is False
@@ -135,7 +135,7 @@ def test_only_declared_acceptance_and_measurement_assignment_change(tmp_path, ti
 def test_changed_A_is_actually_evaluated_without_widening_candidates(tmp_path):
     source, _, a2, proof = _source(tmp_path, leak=True)
     stock = select_sam_proposals(source, policy={"sam_bridge_policy":{
-        "version":4,"strict_containment":True,"max_group_bytes":512*1024**2}})
+        "version":2,"strict_containment":True,"max_group_bytes":512*1024**2}})
     derived, selection, _ = derive_a2_bundle(source, a2, proof, tmp_path/"A2")
     assert not stock["selected_run_ids"]
     assert selection["selected_run_ids"]

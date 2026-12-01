@@ -39,7 +39,7 @@ def reference_fixture(tmp_path):
     raw = {key:np.pad(value, ((0, 4), (0, 0))) for key,value in raw.items()}
     bundle = build_bundle(tmp_path, [(fixture_run('forward', group), raw)], group=group, masks=masks,
         scope={'shape_tyx':[5, 16, 16], 'view_name':'transverse__tta_a0'})
-    receipt = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':4}})
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':2}})
     selection = tmp_path/'selection.json'
     selection.write_text(json.dumps(receipt), encoding='utf-8')
     native = np.stack([selected_native_plane(bundle, receipt, frame) for frame in range(5)])

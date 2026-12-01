@@ -187,6 +187,21 @@ def test_preparation_writes_final_shared_cubes_without_workspace_then_recopy(tmp
         for block in blocks:block.release()
 
 
+def test_pta_temporal_only_cube_resizes_gray8_and_preserves_nearest_labels(tmp_path):
+    source = np.empty((2, 9, 9), dtype=np.uint8)
+    source[0].fill(163)
+    source[1].fill(31)
+    labels = np.zeros_like(source)
+    labels[0, :, :4] = 1
+    labels[1, :, 5:] = 1
+    image, mask, shape = pta.resize_to_approximately_cube(
+        source, labels, warnings=pta.WarningLog(), work_dir=tmp_path, workers=2)
+    assert shape == (9, 9, 9)
+    gray_values = np.array([163, 163, 156, 126, 97, 68, 38, 31, 31], dtype=np.uint8)
+    np.testing.assert_array_equal(image, np.broadcast_to(gray_values[:, None, None], shape))
+    np.testing.assert_array_equal(mask, labels[[0, 0, 0, 0, 1, 1, 1, 1, 1]])
+
+
 def test_failed_cube_resize_releases_both_caller_owned_destinations(tmp_path):
     blocks=[]
     def allocate(shape):

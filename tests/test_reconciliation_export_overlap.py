@@ -70,6 +70,7 @@ def execute_pipeline_block(tmp_path, sink, array, ref, cfg, policy, *, packed=Fa
         reconciliation_policy=policy, nrrd_layer_sink=lambda: sink,
         runtime_telemetry=lambda: SimpleNamespace(gauge=lambda *args: None, span=lambda *args: nullcontext()),
         final_union_mm=array, streamed_final_union_mm=array, packed_final_union=receipt,
+        packed_union_empty=receipt is not None and receipt.foreground_voxels == 0,
         streaming_final_union_holder={'model': array}, model_name='model',
         nrrd_layer_refs=[ref], inference_views=[], source_output_shape_tyx=array.shape,
         T=array.shape[0], H=array.shape[1], W=array.shape[2], out_dir=tmp_path, temp_dir=tmp_path,

@@ -1,5 +1,6 @@
 #include "cpu_kernels.hpp"
 #include "cpu_coverage_pull.hpp"
+#include "cpu_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -7,11 +8,13 @@
 #include <cmath>
 #include <vector>
 
-#if defined(_M_X64) || defined(__SSE2__)
+#if XTA_SIMD_X86
+#include <immintrin.h>
+#elif defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
+#endif
 #if defined(_MSC_VER)
 #include <intrin.h>
-#endif
 #endif
 
 namespace xta::cpu {
@@ -194,6 +197,94 @@ PyObject* copy_masked_cells_batch(PyObject*, PyObject* args) {
     });
 }
 
+#if XTA_SIMD_X86
+bool independent_lanes(const Byte* source, const Byte* output, Index width) noexcept {
+    const auto a = reinterpret_cast<std::uintptr_t>(source);
+    const auto b = reinterpret_cast<std::uintptr_t>(output);
+    const auto separation = std::max(a, b) - std::min(a, b);
+    return separation == 0 || separation >= static_cast<std::uintptr_t>(width);
+}
+
+struct ScoreBounds {
+    Index first_block = 0, last_block = 0;
+    std::uint64_t first_bits = 0, last_bits = 0;
+
+    void record(Index at, std::uint64_t bits) noexcept {
+        if (bits) {
+            if (!first_bits) {
+                first_block = at;
+                first_bits = bits;
+            }
+            last_block = at;
+            last_bits = bits;
+        }
+    }
+
+    std::pair<Index, Index> bounds(Index width) const noexcept {
+        if (!first_bits) return {width, 0};
+#if defined(_MSC_VER)
+        unsigned long low, high;
+        _BitScanForward64(&low, first_bits);
+        _BitScanReverse64(&high, last_bits);
+        return {first_block + low, last_block + high + 1};
+#else
+        return {first_block + __builtin_ctzll(first_bits),
+                last_block + 64 - __builtin_clzll(last_bits)};
+#endif
+    }
+};
+
+template<bool Measure>
+XTA_SIMD_AVX2 Index mask_scores_avx2(const Byte* support, Byte* scores, Index width,
+                                   ScoreBounds& bounds) noexcept {
+    const auto zero = _mm256_setzero_si256();
+    Index x = 0;
+    for (; x <= width - 32; x += 32) {
+        const auto mask = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(support + x));
+        const auto values = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scores + x));
+        const auto kept = _mm256_andnot_si256(_mm256_cmpeq_epi8(mask, zero), values);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(scores + x), kept);
+        if constexpr (Measure)
+            bounds.record(x, static_cast<std::uint32_t>(~_mm256_movemask_epi8(_mm256_cmpeq_epi8(kept, zero))));
+    }
+    return x;
+}
+
+template<bool Measure>
+XTA_SIMD_AVX512 Index mask_scores_avx512(const Byte* support, Byte* scores, Index width,
+                                       ScoreBounds& bounds) noexcept {
+    const auto zero = _mm512_setzero_si512();
+    Index x = 0;
+    for (; x <= width - 64; x += 64) {
+        const auto mask = _mm512_loadu_si512(support + x);
+        const auto values = _mm512_loadu_si512(scores + x);
+        const auto kept = _mm512_maskz_mov_epi8(_mm512_cmpneq_epi8_mask(mask, zero), values);
+        _mm512_storeu_si512(scores + x, kept);
+        if constexpr (Measure) bounds.record(x, _mm512_cmpneq_epi8_mask(kept, zero));
+    }
+    return x;
+}
+
+template<bool Measure>
+Index mask_scores_wide(const Byte* support, Byte* scores, Index width, simd::Tier tier,
+                       ScoreBounds& bounds) noexcept {
+    if (tier == simd::Tier::avx512 && width >= 64)
+        return mask_scores_avx512<Measure>(support, scores, width, bounds);
+    if (tier != simd::Tier::baseline && width >= 32)
+        return mask_scores_avx2<Measure>(support, scores, width, bounds);
+    return 0;
+}
+
+void clear_unmasked_row(const Byte* support, Byte* scores, Index width, simd::Tier tier) noexcept {
+    Index x = 0;
+    ScoreBounds unused;
+    if (tier != simd::Tier::baseline && width >= 32 && independent_lanes(support, scores, width))
+        x = mask_scores_wide<false>(support, scores, width, tier, unused);
+    for (; x < width; ++x)
+        scores[x] &= static_cast<Byte>(0 - (support[x] != 0));
+}
+#endif
+
 PyObject* zero_unmasked_scores_flat(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject *mask_arg, *scores_arg;
@@ -213,8 +304,12 @@ PyObject* zero_unmasked_scores_flat(PyObject*, PyObject* args) {
             if (mask.stride(0) == 1 && scores.stride(0) == 1 && first < stop) {
                 const auto* support = reinterpret_cast<const Byte*>(mask.ptr(first));
                 auto* output = reinterpret_cast<Byte*>(scores.ptr(first));
+#if XTA_SIMD_X86
+                clear_unmasked_row(support, output, stop - first, simd::selected());
+#else
                 for (Index k = 0; k < stop - first; ++k)
                     output[k] &= static_cast<Byte>(0 - (support[k] != 0));
+#endif
             } else {
                 for (Index k = first; k < stop; ++k)
                     scores.store<Byte>(scores.load<Byte>(k) & static_cast<Byte>(0 - (mask.load<Byte>(k) != 0)), k);
@@ -244,6 +339,9 @@ PyObject* zero_unmasked_scores_boxes(PyObject*, PyObject* args) {
         }
         {
             GilRelease unlocked;
+#if XTA_SIMD_X86
+            const auto tier = simd::selected();
+#endif
             for (Index z = z0; z < z1; ++z) {
                 if (!active.load<Byte>(z)) continue;
                 const Index y0 = boxes.load<Word>(z, 0), y1 = boxes.load<Word>(z, 1);
@@ -255,8 +353,12 @@ PyObject* zero_unmasked_scores_boxes(PyObject*, PyObject* args) {
                     if (mask.stride(2) == 1 && scores.stride(2) == 1 && x0 < x1) {
                         const auto* support = reinterpret_cast<const Byte*>(mask.ptr(z, y, x0));
                         auto* output = reinterpret_cast<Byte*>(scores.ptr(z, y, x0));
+#if XTA_SIMD_X86
+                        clear_unmasked_row(support, output, x1 - x0, tier);
+#else
                         for (Index k = 0; k < x1 - x0; ++k)
                             output[k] &= static_cast<Byte>(0 - (support[k] != 0));
+#endif
                     } else {
                         for (Index x = x0; x < x1; ++x)
                             scores.store<Byte>(scores.load<Byte>(z, y, x)
@@ -313,6 +415,20 @@ std::pair<Index, Index> mask_eager_unit_stride_row(const Byte* support, Byte* sc
 }
 #endif
 
+#if XTA_SIMD_X86
+std::pair<Index, Index> mask_eager_row(const Byte* support, Byte* scores, Index width,
+                                      simd::Tier tier) noexcept {
+    if (tier == simd::Tier::baseline || width < 32)
+        return mask_eager_unit_stride_row(support, scores, width);
+    ScoreBounds bounds;
+    const Index x = mask_scores_wide<true>(support, scores, width, tier, bounds);
+    const auto head = bounds.bounds(width);
+    if (x == width) return head;
+    const auto tail = mask_eager_unit_stride_row(support + x, scores + x, width - x);
+    return {std::min(head.first, x + tail.first), tail.second ? x + tail.second : head.second};
+}
+#endif
+
 PyObject* mask_eager_scores_and_bound(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject *mask_arg, *scores_arg;
@@ -329,6 +445,9 @@ PyObject* mask_eager_scores_and_bound(PyObject*, PyObject* args) {
 #if defined(_M_X64) || defined(__SSE2__)
             const bool vector_rows = width >= 16 && mask.stride(2) == 1 && scores.stride(2) == 1;
 #endif
+#if XTA_SIMD_X86
+            const auto tier = vector_rows ? simd::selected() : simd::Tier::baseline;
+#endif
             for (Index z = 0; z < depth; ++z) {
                 Index top = height, bottom = 0, left = width, right = 0;
                 for (Index y = 0; y < height; ++y) {
@@ -338,6 +457,11 @@ PyObject* mask_eager_scores_and_bound(PyObject*, PyObject* args) {
                     if (vector_rows) {
                         const auto* support = reinterpret_cast<const Byte*>(mask.ptr(z, y, 0));
                         auto* output = reinterpret_cast<Byte*>(scores.ptr(z, y, 0));
+#if XTA_SIMD_X86
+                        vector_safe = independent_lanes(support, output, width);
+                        if (vector_safe) {
+                            const auto row = mask_eager_row(support, output, width, tier);
+#else
                         const auto a = reinterpret_cast<std::uintptr_t>(support);
                         const auto b = reinterpret_cast<std::uintptr_t>(output);
                         // A shifted alias inside this row can change a future read.
@@ -345,6 +469,7 @@ PyObject* mask_eager_scores_and_bound(PyObject*, PyObject* args) {
                         vector_safe = separation == 0 || separation >= static_cast<std::uintptr_t>(width);
                         if (vector_safe) {
                             const auto row = mask_eager_unit_stride_row(support, output, width);
+#endif
                             first = row.first;
                             stop = row.second;
                         }
@@ -414,32 +539,50 @@ PyObject* merge_rank_crop(PyObject*, PyObject* args) {
     });
 }
 
-void measure_rank_extents(const Buffer& region, Index levels, const Buffer& stats) {
-    const Index h = region.shape(0), w = region.shape(1);
-    for (Index i = 0; i <= levels; ++i) {
-        stats.store<Word>(h, i, 0);
-        stats.store<Word>(w, i, 2);
-    }
-    for (Index y = 0; y < h; ++y) {
-        for (Index x = 0; x < w; ++x) {
-            const Index rank = region.load<Byte>(y, x);
-            if (!rank) continue;
-            if (rank > levels) {
-                throw std::invalid_argument("Projected value exceeds its declared cutoff rank");
+struct RankExtent {
+    Word top, bottom, left, right, count;
+};
+
+void measure_rank_extents(const Buffer& region, Index levels, std::vector<RankExtent>& extents) {
+    const Index height = region.shape(0), width = region.shape(1);
+    const RankExtent empty{height, 0, width, 0, 0};
+    std::fill(extents.begin(), extents.end(), empty);
+    auto include = [&](Byte rank, Index y, Index x, Index length) {
+        if (!rank) return;
+        if (rank > levels) throw std::invalid_argument("Projected value exceeds its declared cutoff rank");
+        RankExtent& extent = extents[rank];
+        extent.top = std::min<Word>(extent.top, y);
+        extent.bottom = y + 1;
+        extent.left = std::min<Word>(extent.left, x);
+        extent.right = std::max<Word>(extent.right, x + length);
+        extent.count += length;
+    };
+    const Index stride = region.stride(1);
+    for (Index y = 0; y < height && width; ++y) {
+        const auto* row = reinterpret_cast<const Byte*>(region.ptr(y, 0));
+        Index x = 0;
+        if (stride == 1) {
+            for (; x <= width - 8; x += 8) {
+                std::uint64_t block;
+                std::memcpy(&block, row + x, sizeof(block));
+                if (!block) continue;
+                if (block == std::uint64_t(row[x]) * UINT64_C(0x0101010101010101)) {
+                    include(row[x], y, x, 8);
+                } else {
+                    for (Index k = 0; k < 8; ++k) include(row[x+k], y, x+k, 1);
+                }
             }
-            stats.store<Word>(std::min<Word>(stats.load<Word>(rank, 0), y), rank, 0);
-            stats.store<Word>(y + 1, rank, 1);
-            stats.store<Word>(std::min<Word>(stats.load<Word>(rank, 2), x), rank, 2);
-            stats.store<Word>(std::max<Word>(stats.load<Word>(rank, 3), x + 1), rank, 3);
-            stats.store<Word>(stats.load<Word>(rank, 4) + 1, rank, 4);
         }
+        for (; x < width; ++x) include(row[x*stride], y, x, 1);
     }
-    for (Index i = levels - 1; i > 0; --i) {
-        for (int field = 0; field < 4; ++field) {
-            const Word a = stats.load<Word>(i, field), b = stats.load<Word>(i + 1, field);
-            stats.store<Word>((field & 1) ? std::max(a, b) : std::min(a, b), i, field);
-        }
-        stats.store<Word>(stats.load<Word>(i, 4) + stats.load<Word>(i + 1, 4), i, 4);
+    for (Index level = static_cast<Index>(extents.size()) - 2; level > 0; --level) {
+        RankExtent& current = extents[level];
+        const RankExtent& higher = extents[level + 1];
+        current.top = std::min(current.top, higher.top);
+        current.bottom = std::max(current.bottom, higher.bottom);
+        current.left = std::min(current.left, higher.left);
+        current.right = std::max(current.right, higher.right);
+        current.count += higher.count;
     }
 }
 
@@ -453,9 +596,19 @@ PyObject* cutoff_extents(PyObject*, PyObject* args) {
         if (levels < 0) value_error("Negative cutoff rank count");
         Object result = zeros({checked_add(levels, 1), 5}, "int64");
         Buffer stats(result.get(), "cutoff extents", 2, true);
+        std::vector<RankExtent> extents(std::min<Index>(levels, 255) + 1);
+        const RankExtent empty{region.shape(0), 0, region.shape(1), 0, 0};
         {
             GilRelease unlocked;
-            measure_rank_extents(region, levels, stats);
+            measure_rank_extents(region, levels, extents);
+            for (Index i = 0; i <= levels; ++i) {
+                const RankExtent& row = i <= 255 ? extents[i] : empty;
+                stats.store<Word>(row.top, i, 0);
+                stats.store<Word>(row.bottom, i, 1);
+                stats.store<Word>(row.left, i, 2);
+                stats.store<Word>(row.right, i, 3);
+                stats.store<Word>(row.count, i, 4);
+            }
         }
         return result.release();
     });
@@ -464,6 +617,30 @@ PyObject* cutoff_extents(PyObject*, PyObject* args) {
 Index rank_row_bytes(Index width) {
     return width / 8 + (width % 8 != 0);
 }
+
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2 Index pack_rank_avx2(const Byte* row, Index width, Byte level, Byte* output) noexcept {
+    const auto threshold = _mm256_set1_epi8(static_cast<char>(level));
+    Index x = 0;
+    for (; x <= width - 32; x += 32) {
+        const auto values = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + x));
+        const auto keep = _mm256_cmpeq_epi8(_mm256_min_epu8(values, threshold), threshold);
+        const auto bits = static_cast<std::uint32_t>(_mm256_movemask_epi8(keep));
+        std::memcpy(output + x / 8, &bits, sizeof(bits));
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512 Index pack_rank_avx512(const Byte* row, Index width, Byte level, Byte* output) noexcept {
+    const auto threshold = _mm512_set1_epi8(static_cast<char>(level));
+    Index x = 0;
+    for (; x <= width - 64; x += 64) {
+        const auto bits = _mm512_cmpge_epu8_mask(_mm512_loadu_si512(row + x), threshold);
+        std::memcpy(output + x / 8, &bits, sizeof(bits));
+    }
+    return x;
+}
+#endif
 
 void pack_rank_bits(const Buffer& region, Index y0, Index y1, Index x0, Index x1, Index level,
                     Byte* output) noexcept {
@@ -474,9 +651,19 @@ void pack_rank_bits(const Buffer& region, Index y0, Index y1, Index x0, Index x1
     const bool vectorize = stride == 1 && width >= 16 && level >= 0 && level <= 255;
     const __m128i threshold = _mm_set1_epi8(static_cast<char>(static_cast<Byte>(level)));
 #endif
+#if XTA_SIMD_X86
+    const auto tier = vectorize && width >= 32 ? simd::selected() : simd::Tier::baseline;
+#endif
     for (Index y = y0; y < y1; ++y) {
         const auto* row = reinterpret_cast<const Byte*>(region.ptr(y, x0));
         Index x = 0;
+#if XTA_SIMD_X86
+        if (tier == simd::Tier::avx512 && width >= 64)
+            x = pack_rank_avx512(row, width, static_cast<Byte>(level), output);
+        else if (tier != simd::Tier::baseline)
+            x = pack_rank_avx2(row, width, static_cast<Byte>(level), output);
+        output += x / 8;
+#endif
 #if defined(_M_X64) || defined(__SSE2__)
         if (vectorize) {
             const Index stop = width - width % 16;
@@ -550,17 +737,17 @@ PyObject* pack_rank_levels(PyObject*, PyObject* args) {
             if (level <= previous || level > levels) value_error("Selected ranks must be ascending and in bounds");
             active[i] = previous = level;
         }
-        Object extents = zeros({levels + 1, 5}, "int64");
-        Buffer stats(extents.get(), "cutoff extents", 2, true);
+        // Exactly the existing five 64-bit values per admitted level.
+        std::vector<RankExtent> stats(levels + 1);
         Index count = 0, total = 0;
         {
             GilRelease unlocked;
             measure_rank_extents(region, levels, stats);
             for (; count < requested; ++count) {
                 const auto level = active[count];
-                if (!stats.load<Word>(level, 4)) break;
-                const Index height = stats.load<Word>(level, 1) - stats.load<Word>(level, 0);
-                const Index width = stats.load<Word>(level, 3) - stats.load<Word>(level, 2);
+                if (!stats[level].count) break;
+                const Index height = stats[level].bottom - stats[level].top;
+                const Index width = stats[level].right - stats[level].left;
                 total = checked_add(total, checked_extent(height, rank_row_bytes(width)));
             }
         }
@@ -580,16 +767,24 @@ PyObject* pack_rank_levels(PyObject*, PyObject* args) {
             boundaries.store<Word>(0, 0);
             for (Index i = 0; i < count; ++i) {
                 const auto level = active[i];
-                const Index y0 = stats.load<Word>(level, 0), y1 = stats.load<Word>(level, 1);
-                const Index x0 = stats.load<Word>(level, 2), x1 = stats.load<Word>(level, 3);
+                const Index y0 = stats[level].top, y1 = stats[level].bottom;
+                const Index x0 = stats[level].left, x1 = stats[level].right;
                 const Index size = (y1 - y0) * rank_row_bytes(x1 - x0);
-                pack_rank_bits(region, y0, y1, x0, x1, level, reinterpret_cast<Byte*>(bytes.ptr(cursor)));
+                auto* destination = reinterpret_cast<Byte*>(bytes.ptr(cursor));
+                // The two masks are nested by construction. Equal cardinality proves
+                // all their pixels and their tight, row-padded wire layouts coincide.
+                const Word population = stats[level].count;
+                if (i && population == stats[active[i - 1]].count) {
+                    std::memcpy(destination, destination - size, static_cast<std::size_t>(size));
+                } else {
+                    pack_rank_bits(region, y0, y1, x0, x1, level, destination);
+                }
                 records.store<Word>(z, i, 0);
                 records.store<Word>(top + y0, i, 1);
                 records.store<Word>(top + y1, i, 2);
                 records.store<Word>(left + x0, i, 3);
                 records.store<Word>(left + x1, i, 4);
-                records.store<Word>(stats.load<Word>(level, 4), i, 5);
+                records.store<Word>(population, i, 5);
                 records.store<Word>(0, i, 6);  // Each writer receives its own payload subview.
                 records.store<Word>(size, i, 7);
                 cursor += size;
@@ -626,6 +821,36 @@ PyObject* changed_scores(PyObject*, PyObject* args) {
     });
 }
 
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2 Index merge_masked_scores_avx2(const Byte* mask, const Byte* scores, Byte* target,
+                                            Index width) noexcept {
+    const auto zero = _mm256_setzero_si256();
+    Index x = 0;
+    for (; x <= width - 32; x += 32) {
+        const auto supports = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mask + x));
+        const auto source = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scores + x));
+        const auto existing = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(target + x));
+        const auto kept = _mm256_andnot_si256(_mm256_cmpeq_epi8(supports, zero), source);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(target + x), _mm256_max_epu8(kept, existing));
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512 Index merge_masked_scores_avx512(const Byte* mask, const Byte* scores, Byte* target,
+                                                Index width) noexcept {
+    const auto zero = _mm512_setzero_si512();
+    Index x = 0;
+    for (; x <= width - 64; x += 64) {
+        const auto supports = _mm512_loadu_si512(mask + x);
+        const auto source = _mm512_loadu_si512(scores + x);
+        const auto existing = _mm512_loadu_si512(target + x);
+        const auto selected = _mm512_cmpneq_epi8_mask(supports, zero);
+        _mm512_storeu_si512(target + x, _mm512_mask_max_epu8(existing, selected, source, existing));
+    }
+    return x;
+}
+#endif
+
 PyObject* merge_masked_crop(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject *plane_arg, *touched_arg, *mask_arg, *scores_arg;
@@ -651,12 +876,24 @@ PyObject* merge_masked_crop(PyObject*, PyObject* args) {
             GilRelease unlocked;
             if (columns) {
                 const bool unit_stride = plane.stride(1) == 1 && mask.stride(1) == 1 && scores.stride(1) == 1;
+#if XTA_SIMD_X86
+                const auto tier = unit_stride && columns >= 32 ? simd::selected() : simd::Tier::baseline;
+#endif
                 for (Index y = 0; y < rows; ++y) {
                     if (unit_stride) {
                         const auto* support = reinterpret_cast<const Byte*>(mask.ptr(y, 0));
                         const auto* source = reinterpret_cast<const Byte*>(scores.ptr(y, 0));
                         auto* target = reinterpret_cast<Byte*>(plane.ptr(y0 + y, x0));
-                        for (Index x = 0; x < columns; ++x) {
+                        Index x = 0;
+#if XTA_SIMD_X86
+                        if (tier != simd::Tier::baseline && independent_lanes(support, target, columns)
+                            && independent_lanes(source, target, columns)) {
+                            x = tier == simd::Tier::avx512 && columns >= 64
+                                ? merge_masked_scores_avx512(support, source, target, columns)
+                                : merge_masked_scores_avx2(support, source, target, columns);
+                        }
+#endif
+                        for (; x < columns; ++x) {
                             const Byte value = source[x] & static_cast<Byte>(0 - (support[x] != 0));
                             target[x] = std::max(value, target[x]);
                         }
@@ -825,6 +1062,60 @@ PyObject* sweep_compress_cells(PyObject*, PyObject* args) {
     });
 }
 
+template<class Row, class Column>
+bool restore_d1_coronal_tile(const Buffer& projected, const Buffer& output,
+                             const Buffer& ys, const Buffer& xs, Index z0, Index z1,
+                             Row source_y, Column source_x) {
+    const Index height = output.shape(0), width = output.shape(1);
+    constexpr Index tile_size = 64;
+    if (height < tile_size || width < tile_size || z0 == z1 || projected.stride(1) != 1
+        || projected.stride(0) < 0 || projected.stride(2) <= 1 || !output.c_contiguous()
+        || !ys.c_contiguous() || !xs.c_contiguous()) {
+        return false;
+    }
+    // Scalar order is observable for overlapping private-ABI buffers and when
+    // a later index is invalid. Use the old loop for such callers.
+    const auto first = reinterpret_cast<std::uintptr_t>(output.data());
+    const auto last = reinterpret_cast<std::uintptr_t>(output.ptr(height - 1, width - 1));
+    const auto disjoint = [&](const char* begin, const char* end) {
+        return last < reinterpret_cast<std::uintptr_t>(begin)
+            || reinterpret_cast<std::uintptr_t>(end) < first;
+    };
+    if (!projected.shape(1) || !projected.shape(2)
+        || !disjoint(projected.data(), projected.ptr(z1 - 1, projected.shape(1) - 1, projected.shape(2) - 1))
+        || !disjoint(ys.data(), ys.data() + ys.nbytes() - 1)
+        || !disjoint(xs.data(), xs.data() + xs.nbytes() - 1)) return false;
+    for (Index row = 0; row < height; ++row)
+        if (source_y(row) < 0 || source_y(row) >= projected.shape(1)) return false;
+    for (Index col = 0; col < width; ++col)
+        if (source_x(col) < 0 || source_x(col) >= projected.shape(2)) return false;
+
+    for (Index first_row = 0; first_row < height;) {
+        const Index rows = std::min(tile_size, height - first_row);
+        Index source_rows[tile_size];
+        for (Index y = 0; y < rows; ++y) source_rows[y] = source_y(first_row + y);
+        for (Index first_col = 0; first_col < width;) {
+            const Index columns = std::min(tile_size, width - first_col);
+            Byte tile[tile_size][tile_size]{};
+            for (Index x = 0; x < columns; ++x) {
+                const Index source_col = source_x(first_col + x);
+                for (Index z = z0; z < z1; ++z) {
+                    const auto* row_bytes = reinterpret_cast<const Byte*>(projected.ptr(z, 0, source_col));
+                    for (Index y = 0; y < rows; ++y)
+                        tile[x][y] = std::max(tile[x][y], row_bytes[source_rows[y]]);
+                }
+            }
+            for (Index y = 0; y < rows; ++y) {
+                auto* row_bytes = reinterpret_cast<Byte*>(output.ptr(first_row + y, first_col));
+                for (Index x = 0; x < columns; ++x) row_bytes[x] = tile[x][y];
+            }
+            first_col += columns;
+        }
+        first_row += rows;
+    }
+    return true;
+}
+
 PyObject* restore_d1_crop(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject *source_arg, *output_arg, *ys_arg, *xs_arg;
@@ -846,13 +1137,20 @@ PyObject* restore_d1_crop(PyObject*, PyObject* args) {
         }
         {
             GilRelease unlocked;
-            for (Index row = 0; row < output.shape(0); ++row) {
-                const Index y = rows_wide ? ys.load<Word>(y0 + row) : ys.load<std::int32_t>(y0 + row);
+            const auto source_y = [&](Index row) {
+                return rows_wide ? ys.load<Word>(y0 + row) : ys.load<std::int32_t>(y0 + row);
+            };
+            const auto source_x = [&](Index col) {
+                return columns_wide ? xs.load<Word>(x0 + col) : xs.load<std::int32_t>(x0 + col);
+            };
+            const bool restored = restore_d1_coronal_tile(projected, output, ys, xs, z0, z1, source_y, source_x);
+            for (Index row = 0; !restored && row < output.shape(0); ++row) {
+                const Index y = source_y(row);
                 if (z0 < z1 && (y < 0 || y >= projected.shape(1))) {
                     throw std::invalid_argument("D1 restore row lies outside the source");
                 }
                 for (Index col = 0; col < output.shape(1); ++col) {
-                    const Index x = columns_wide ? xs.load<Word>(x0 + col) : xs.load<std::int32_t>(x0 + col);
+                    const Index x = source_x(col);
                     if (z0 < z1 && (x < 0 || x >= projected.shape(2))) {
                         throw std::invalid_argument("D1 restore column lies outside the source");
                     }

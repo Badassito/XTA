@@ -2712,6 +2712,21 @@ def write_layer_nrrd_with_low_quality_mirrors(
                     plan_receipt[str(mirror_path)] = mirror_plan
                 return out_path
 
+    if (not write_native and nrrd_paths is not None and not nrrd_paths
+            and getattr(ref, 'live_array', None) is not None
+            and _nrrd_layer_zero_skip_window(ref, output_shape) == (0, 0)):
+        if native_review_path is not None:
+            _stage_layer_raster(ref, output_shape, native_review_path)
+        for mirror_shape, mirror_path in mirrors:
+            mirror_key = str(mirror_path)
+            if (review_path := review_paths.get(mirror_key)) is not None:
+                _stage_layer_raster(ref, mirror_shape, review_path)
+            if plan_receipt is not None:
+                plan_receipt[mirror_key] = pinned_mirror_plans.get(mirror_key) or _nrrd_raster_plan(
+                    mirror_extent_ref, mirror_shape, layout=resolved_layout,
+                )
+        return out_path
+
     mirror_jobs: List[Dict[str, object]] = []
     for m_shape, m_path in mirrors:
         m_t, m_h, m_w = (int(m_shape[0]), int(m_shape[1]), int(m_shape[2]))
@@ -3029,6 +3044,12 @@ def _stage_layer_raster(ref, output_shape, review_path, *, block_consumer=None, 
     writer = PackedReviewRaster(review_path, output_shape) if review_path is not None else DiscardedRaster()
     out_t, out_h, out_w = output_shape
     try:
+        if (review_path is not None and block_consumer is None and sparse_consumer is None
+                and getattr(ref, 'live_array', None) is not None
+                and _nrrd_layer_zero_skip_window(ref, output_shape) == (0, 0)):
+            writer.write_zeros(out_t * out_h * out_w)
+            writer.finalize()
+            return
         _write_one_decomposed_nrrd_layer_payload(
             ref, output_shape, writer, z_chunk=_nrrd_full_slice_z_chunk(1, out_w, out_h, out_t),
             block_consumer=block_consumer, sparse_consumer=sparse_consumer, opened_source=opened_source,
@@ -4324,11 +4345,17 @@ def _write_one_decomposed_nrrd_layer_payload(
     if z_end <= z_begin:
         return
     z_chunk_i = max(1, int(z_chunk))
-    madvise_interval = nrrd_madvise_dontneed_interval()
+    requested_madvise_interval = nrrd_madvise_dontneed_interval()
+    madvise_interval = 0
     src: Optional[object] = opened_source
     try:
         if src is None:
             src = _open_nrrd_layer_ref(ref)
+        # The advisory call covers the entire mapping. A shard or a borrowed
+        # source may still have sibling consumers using those pages.
+        if (opened_source is None and z_begin == 0 and z_end == out_t
+                and not isinstance(src, _LiveArrayLayerSource)):
+            madvise_interval = requested_madvise_interval
         _madvise_array_mmap(src, 'MADV_SEQUENTIAL')
         in_t, in_h, in_w = _volume_shape_tuple(src)
         direct_native_stream = (
@@ -4568,7 +4595,8 @@ def _write_one_decomposed_nrrd_layer_payload(
         _stream_filled_blocks(_fill_restored, madvise_src=True)
     finally:
         if src is not None:
-            _madvise_array_mmap(src, 'MADV_DONTNEED')
+            if madvise_interval > 0:
+                _madvise_array_mmap(src, 'MADV_DONTNEED')
             if opened_source is None:
                 _close_nrrd_layer_source(src)
                 _drop_nrrd_raw_store_chunks_ram_cache(src)
@@ -4881,7 +4909,9 @@ def resize_binary_mask_volume_to_shape(
     prefer_memory: bool = True,
     reserve_bytes: int = 8 * GIB,
     desc: str = 'Resizing binary mask volume',
+    mask_known_empty: bool = False,
 ) -> np.ndarray:
+    """Resize a mask, or allocate an exact zero result for a proved-empty input."""
     in_t, in_h, in_w = (int(mask_u8.shape[0]), int(mask_u8.shape[1]), int(mask_u8.shape[2]))
     out_t, out_h, out_w = (int(out_shape[0]), int(out_shape[1]), int(out_shape[2]))
     if (in_t, in_h, in_w) == (out_t, out_h, out_w):
@@ -4895,6 +4925,12 @@ def resize_binary_mask_volume_to_shape(
         prefer_memory=bool(prefer_memory),
         reserve_bytes=int(reserve_bytes),
     )
+    if mask_known_empty:
+        # Anonymous workspace is zero-initialized. Explicitly write file
+        # backing so the zero result does not depend on extension semantics.
+        if isinstance(out_mm, np.memmap):
+            out_mm.fill(0)
+        return out_mm
     # downbin on an idle GPU when possible; CPU fallback below is unchanged.
     if _try_gpu_downbin_volume(mask_u8, out_mm, 'mask'):
         return out_mm
@@ -5019,7 +5055,7 @@ def save_single_low_quality_output(
     out_dir: Path, stem: str, fps: float, temp_dir: Path, workers: int = 1,
     show_progress: bool = True,
     stage_mask: Optional[Callable[[LowQualityDownbinSpec, np.ndarray], None]] = None,
-    flat_output: bool = False,
+    flat_output: bool = False, mask_known_empty: bool = False,
 ) -> Dict[str, Path]:
     """Resize once per requested grid and dispatch only its selected mask products."""
     family_video = stage_mask is not None and 'video' in spec.formats
@@ -5035,8 +5071,10 @@ def save_single_low_quality_output(
     mask = None
     try:
         if family_video or set(files) - {'images'} or 'voxel_volume' in spec.formats:
-            mask = resize_binary_mask_volume_to_shape(mask_u8, shape, scratch / 'mask.u8.dat',
-                                                      workers=workers, desc=f'Low-quality mask {spec.token}')
+            mask = resize_binary_mask_volume_to_shape(
+                mask_u8, shape, scratch / 'mask.u8.dat', workers=workers,
+                desc=f'Low-quality mask {spec.token}', mask_known_empty=mask_known_empty,
+            )
         if family_video:
             stage_mask(spec, mask)
         if 'video' in files or 'images' in files:
@@ -5067,7 +5105,7 @@ def collect_low_quality_output_futures(
     out_dir: Path, stem: str, fps: float, downbin_specs: Sequence[LowQualityDownbinSpec],
     temp_dir: Path, workers: int = 1, show_progress: bool = True,
     stage_mask: Optional[Callable[[LowQualityDownbinSpec, np.ndarray], None]] = None,
-    flat_output: bool = False,
+    flat_output: bool = False, mask_known_empty: bool = False,
 ) -> Tuple[Dict[str, Path], List[Future]]:
     paths = {}
     futures = []
@@ -5080,7 +5118,7 @@ def collect_low_quality_output_futures(
                 save_single_low_quality_output, volume_gray=volume_gray, mask_u8=mask_u8,
                 spec=spec, out_dir=out_dir, stem=stem, fps=fps, temp_dir=temp_dir,
                 workers=workers, show_progress=show_progress, stage_mask=stage_mask,
-                flat_output=flat_output,
+                flat_output=flat_output, mask_known_empty=mask_known_empty,
             ))
             paths.update(selected)
     return paths, futures
@@ -5547,9 +5585,6 @@ def write_summary_file(
                     lines.append(
                         f"      SAM generated_runs={int(s.get('sam_generated_runs', 0))}, "
                         f"selected_runs={int(s.get('sam_selected_runs', 0))}, "
-                        f"rescued_groups={int(s.get('sam_guarded_rescued_groups', 0))}, "
-                        f"rescued_runs={int(s.get('sam_guarded_rescued_runs', 0))}, "
-                        f"rescue_enabled={bool(s.get('sam_guarded_rescue', {}).get('enabled', False))}, "
                         f"incomplete_runs={int(s.get('sam_incomplete_runs', 0))}, "
                         f"passes_requested={int(s.get('requested_passes', 0))}, "
                         f"passes_completed={int(s.get('completed_passes', 0))}, "

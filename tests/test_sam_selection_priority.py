@@ -64,7 +64,7 @@ def _selected_pixels(bundle, receipt):
 
 @pytest.mark.parametrize('modern', (False, True))
 def test_restored_family_cannot_preempt_existing_conflicting_output(tmp_path, modern):
-    policy = {'sam_bridge_policy': {'version': 6, 'component_min_radius': 0}} if modern else None
+    policy = {'sam_bridge_policy': {'version': 6, 'component_min_radius': 0}} if modern else {'sam_bridge_policy': {'version': 2}}
     baseline = _bundle(tmp_path / 'baseline', [('z_existing', 0, None)], modern=modern)
     reference = select_sam_proposals(baseline, policy)
     legacy_order = _bundle(tmp_path / 'unordered',
@@ -88,24 +88,6 @@ def test_missing_priorities_keep_historical_id_order_and_restored_ties_are_stabl
     assert sorted(groups, key=lambda key: _group_selection_key(key, groups[key])) == ['a', 'z', 'b', 'c']
 
 
-@pytest.mark.parametrize('restored_is_stock', (False, True))
-def test_rescue_ties_use_priority_without_changing_stock_precedence(tmp_path, restored_is_stock):
-    from tests.test_sam_guarded_rescue import _family, _run
-    with SamEvidenceWriter(tmp_path / 'rescue', {'shape_tyx': [5, 128, 320]}) as writer:
-        for group_id, tier, flaw in (('a_restored', 1, 'none' if restored_is_stock else 'shallow'),
-                                    ('z_existing', 0, 'shallow')):
-            group, masks, raw = _family(group_id, flaw=flaw)
-            group['selection_priority'] = [tier, group_id]
-            writer.add_group(group, masks)
-            for direction in (1, -1):
-                writer.add_run(_run(group, f'{group_id}:{direction}', direction), raw)
-        bundle = writer.commit()
-    result = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 4}})
-    winner = 'a_restored' if restored_is_stock else 'z_existing'
-    assert result['selected_run_ids'] == [winner + ':-1', winner + ':1']
-    assert result['guarded_rescue']['rescued_group_ids'] == ([] if restored_is_stock else ['z_existing'])
-
-
 @pytest.mark.parametrize('priority', (None, [], [0], [True, 'family'], [2, 'family'],
                                     [0, 'other'], [0, 'family', 'extra'], 'family'))
 def test_malformed_priority_fails_before_selection(tmp_path, priority):
@@ -116,4 +98,4 @@ def test_malformed_priority_fails_before_selection(tmp_path, priority):
         writer.add_run(fixture_run('f', group), raw)
         bundle = writer.commit()
     with pytest.raises(ValueError, match='selection_priority'):
-        select_sam_proposals(bundle)
+        select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})

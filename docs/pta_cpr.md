@@ -26,6 +26,20 @@ the usual PTA behavior and can change tile pixel spacing. Intensities use
 trilinear sampling and categorical labels use nearest sampling; oblique planes
 therefore interpolate between voxel centers while preserving the sampling pitch.
 
+CPR applies a categorical fold guard by default. It removes label
+pixels whose minimum signed Jacobian is at most 0.05 in either adjacent
+interpolated pair of CPR planes. The guard checks the entire interval between
+planes, including an interior minimum, using the distance between adjacent
+sampled centerline points for spacing. It also clears annotation coverage when a separate
+coverage mask is present. Intensities and the requested patch size are unchanged.
+The view manifest records the selected rule and its geometry digest.
+
+Use `--no-cpr_mask_folds` only when the legacy unmasked labels are needed for a
+comparison. CPU and CUDA numerical checks cover adjacent-plane folds;
+representative labeled-scan quality remains to be qualified. Distant
+parts of a centerline can still overlap even when every adjacent interval has
+positive orientation, so this option does not establish global injectivity.
+
 The implementation reuses TTA's current embedded exact-EDT medial-ridge
 centerline extraction, separately for connected objects and their returned
 branches. It does not require VMTK. Extraction uses a block-maximum raster bounded

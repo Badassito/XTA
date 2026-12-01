@@ -252,12 +252,16 @@ def _intersects(a: BBoxYX, b: BBoxYX, pad: int = 0) -> bool:
 def _adjacent_masks(a: SamObservation, b: SamObservation) -> bool:
     if not _intersects(a.bbox_yx, b.bbox_yx, 1):
         return False
+    from .native_cpu import kernels
+
     ay0, ax0, ay1, ax1 = a.bbox_yx
     by0, bx0, by1, bx1 = b.bbox_yx
-    crop = (min(ay0, by0) - 1, min(ax0, bx0) - 1,
-            max(ay1, by1) + 1, max(ax1, bx1) + 1)
-    return bool(np.any(ndi.binary_dilation(a.mask_in_crop(crop), structure=np.ones((3, 3)))
-                       & b.mask_in_crop(crop)))
+    previous, candidate = np.asarray(a.mask_crop, dtype=bool), np.asarray(b.mask_crop, dtype=bool)
+    if previous.shape != (ay1-ay0, ax1-ax0) or candidate.shape != (by1-by0, bx1-bx0):
+        raise ValueError("SAM observation mask shape differs from its crop")
+    overlap = (max(by0, ay0-1), max(bx0, ax0-1), min(by1, ay1+1), min(bx1, ax1+1))
+    return bool(kernels.interpolation_dilated_overlap_count(
+        previous, ay0, ax0, candidate, by0, bx0, *overlap))
 
 
 class SamObservationInventory:

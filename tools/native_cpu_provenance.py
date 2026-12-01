@@ -19,5 +19,6 @@ def native_cpu_provenance(*symbols: str) -> dict:
         "binary_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "source_sha256": module.SOURCE_SHA256,
         "abi_version": module.ABI_VERSION,
+        "simd_dispatch": module.simd_info(),
         "verified_exports": list(symbols),
     }

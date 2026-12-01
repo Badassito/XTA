@@ -275,7 +275,8 @@ def test_crop_contact_classification_never_changes_quality_predicates(tmp_path):
     canvas = _bundle(tmp_path/'canvas', variants, threshold=0)
     internal = _bundle(tmp_path/'internal', variants, threshold=0,
                        scope={'shape_tyx': [5, SHAPE[0]+10, SHAPE[1]+10]})
-    first, second = select_sam_proposals(canvas), select_sam_proposals(internal)
+    policy = {'sam_bridge_policy': {'version': 2}}
+    first, second = select_sam_proposals(canvas, policy), select_sam_proposals(internal, policy)
     assert first['selected_run_ids'] == second['selected_run_ids'] == []
     for identity in ('F', 'B'):
         a = first['run_receipts'][identity]['measurements']

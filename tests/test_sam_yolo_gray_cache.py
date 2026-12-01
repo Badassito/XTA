@@ -1,6 +1,5 @@
 """Canonical captured YOLO pixels feed SAM without another source projection."""
 from dataclasses import replace
-import sqlite3
 from unittest import mock
 
 import numpy as np
@@ -132,30 +131,21 @@ def test_missing_or_incompatible_capture_uses_existing_source_path(tmp_path, rea
         context.close()
 
 
-@pytest.mark.parametrize('state', ('busy', 'uninitialized'))
-def test_temporarily_unavailable_cache_records_reason_and_uses_source(tmp_path, state):
+def test_uninitialized_cache_records_reason_and_uses_source(tmp_path):
     view = CACHED_VIEWS[0]
     context = context_for(tmp_path, np.zeros(SOURCE_SHAPE, np.uint8))
     shape = (view.num_slices, 8, 8)
-    if state == 'busy':
-        install_cache(context, view, shape)
-    else:
-        context.gray_cache_root = tmp_path/'initializing'
-        context.gray_cache_specs[geometry.physical_view_name(view)] = cache_spec(context, view, shape)
-    spec = context.gray_cache_specs[geometry.physical_view_name(view)]
+    context.gray_cache_root = tmp_path/'initializing'
+    spec = cache_spec(context, view, shape)
+    context.gray_cache_specs[geometry.physical_view_name(view)] = spec
     path = gray_cache_path(context.gray_cache_root, spec)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    if state == 'busy':
-        connection.execute('BEGIN EXCLUSIVE')
-    else:
-        connection.close()
-        connection = None
+    path.mkdir(parents=True)
+    (path/'.header.partial').write_bytes(b'partial metadata')
     telemetry = mock.Mock()
     try:
         with mock.patch('XTA.sam_integration.runtime_telemetry', return_value=telemetry), \
-                mock.patch('XTA.sam_gpu_rendering.try_gpu_crop_renderer', return_value=None), \
-                mock.patch.object(context, '_render_demand_crop', return_value=np.full((4, 4), 7, np.uint8)) as render:
+                 mock.patch('XTA.sam_gpu_rendering.try_gpu_crop_renderer', return_value=None), \
+                 mock.patch.object(context, '_render_demand_crop', return_value=np.full((4, 4), 7, np.uint8)) as render:
             reference = context.image_provider(view, shape, demand(shape, {0: (1, 1, 5, 5)}))
         assert render.call_count == 1
         np.testing.assert_array_equal(crop_from(reference, 0, (1, 1, 5, 5)), 7)
@@ -163,11 +153,8 @@ def test_temporarily_unavailable_cache_records_reason_and_uses_source(tmp_path, 
         telemetry.add.assert_any_call('sam.gray_cache.unavailable_fallbacks', 1)
         reason = next(call.args[1] for call in telemetry.gauge.call_args_list
                       if call.args[0] == 'sam.gray_cache.last_unavailable_reason')
-        assert ('busy' if state == 'busy' else 'not committed') in reason
+        assert 'not committed' in reason
     finally:
-        if connection is not None:
-            connection.rollback()
-            connection.close()
         context.close()
 
 

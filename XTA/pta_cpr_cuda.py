@@ -20,22 +20,29 @@ _SOURCE = r'''
 __device__ __forceinline__ int cpr_clip(int value, int size) {
     return value < 0 ? 0 : (value >= size ? size - 1 : value);
 }
-__device__ __forceinline__ float cpr_voxel(
-    const unsigned char* source, int t, int y, int x,
-    int nt, int lt, int height, int width) {
-    unsigned long long stride = (unsigned long long)height * width;
-    unsigned long long spatial = (unsigned long long)y * width + x;
-    if (nt == lt) return (float)source[(unsigned long long)t * stride + spatial];
-    // Integer logical voxels must be gray8 before CPR's eight-tap interpolation.
-    // The FP64 mapping and FP32 alpha are the resident renderer's Native-T map.
-    double mapped = __dadd_rn(__dmul_rn(__dadd_rn((double)t, 0.5),
-                          __ddiv_rn((double)nt, (double)lt)), -0.5);
+struct CprDepthTaps {
+    unsigned long long first, second;
+    float alpha;
+};
+__device__ __forceinline__ CprDepthTaps cpr_depth_taps(
+    int t, int nt, int lt, double native_ratio, unsigned long long stride) {
+    if (nt == lt) {
+        auto first = (unsigned long long)t * stride;
+        return {first, first, 0.0f};
+    }
+    // Reconstruct exactly the same logical gray8 voxel before interpolation.
+    double mapped = __dadd_rn(__dmul_rn(__dadd_rn((double)t, 0.5), native_ratio), -0.5);
     int t0 = cpr_clip((int)floor(mapped), nt);
     int t1 = cpr_clip(t0 + 1, nt);
-    float alpha = (float)fmin(1.0, fmax(0.0, mapped - (double)t0));
-    float a = (float)source[(unsigned long long)t0 * stride + spatial];
-    float b = (float)source[(unsigned long long)t1 * stride + spatial];
-    float value = __fadd_rn(a, __fmul_rn(alpha, __fsub_rn(b, a)));
+    float alpha = __double2float_rn(fmin(1.0, fmax(0.0, mapped - (double)t0)));
+    return {(unsigned long long)t0 * stride, (unsigned long long)t1 * stride, alpha};
+}
+__device__ __forceinline__ float cpr_voxel(
+    const unsigned char* source, CprDepthTaps taps, unsigned long long spatial) {
+    float a = (float)source[taps.first + spatial];
+    if (taps.alpha == 0.0f || taps.first == taps.second) return a;
+    float b = (float)source[taps.second + spatial];
+    float value = __fadd_rn(a, __fmul_rn(taps.alpha, __fsub_rn(b, a)));
     return (float)__float2uint_rn(value);
 }
 extern "C" __global__ void cpr_plane(
@@ -43,7 +50,7 @@ extern "C" __global__ void cpr_plane(
     int nt, int lt, int height, int width, int side, int categorical,
     float center_pixel,
     float ct, float cy, float cx, float ntv, float ny, float nx,
-    float bt, float by, float bx) {
+    float bt, float by, float bx, double native_ratio) {
     unsigned long long q = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned long long count = (unsigned long long)side * side;
     if (q >= count) return;
@@ -67,18 +74,21 @@ extern "C" __global__ void cpr_plane(
     int t0 = (int)floorf(tt), y0 = (int)floorf(yy), x0 = (int)floorf(xx);
     double dt = (double)tt - t0, dy = (double)yy - y0, dx = (double)xx - x0;
     double result = 0.0;
+    const unsigned long long stride = (unsigned long long)height * width;
     // Match scipy's tap ordering and separate FP64 weight products. Rounding
     // to float32 precedes the final NumPy-compatible ties-to-even gray8 cast.
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
         int ti = cpr_clip(t0 + it, lt); double wt = it ? dt : 1.0-dt;
+        const CprDepthTaps depth = cpr_depth_taps(ti, nt, lt, native_ratio, stride);
         #pragma unroll
         for (int iy = 0; iy < 2; ++iy) {
             int yi = cpr_clip(y0 + iy, height); double wy = iy ? dy : 1.0-dy;
             #pragma unroll
             for (int ix = 0; ix < 2; ++ix) {
                 int xi = cpr_clip(x0 + ix, width); double wx = ix ? dx : 1.0-dx;
-                double value = (double)cpr_voxel(source, ti, yi, xi, nt, lt, height, width);
+                const unsigned long long spatial = (unsigned long long)yi * width + xi;
+                double value = (double)cpr_voxel(source, depth, spatial);
                 value = __dmul_rn(value, wt);
                 value = __dmul_rn(value, wy);
                 value = __dmul_rn(value, wx);
@@ -87,6 +97,21 @@ extern "C" __global__ void cpr_plane(
         }
     }
     output[q] = (unsigned char)__float2uint_rn((float)result);
+}
+extern "C" __global__ void cpr_mask_segment(
+    unsigned char* output, int side, double center,
+    double ea, double eb, double ec, double ma, double mb, double mc,
+    double la, double lb, double lc) {
+    unsigned long long q = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= (unsigned long long)side * side || !output[q]) return;
+    double u = (double)(q % side) - center, v = (double)(q / side) - center;
+    double first = (ea + eb*u) + ec*v, last = (la + lb*u) + lc*v;
+    if (first <= 0.05 || last <= 0.05) { output[q] = 0; return; }
+    double middle = (ma + mb*u) + mc*v;
+    if (middle <= 0.05) {
+        double left = first - middle, right = last - middle;
+        if (middle + left * right / (left + right) <= 0.05) output[q] = 0;
+    }
 }
 '''
 
@@ -98,6 +123,12 @@ def _kernel(device: int):
     # Separate device entries avoid sharing a compiled module's ownership
     # between independent per-GPU rendering owners.
     return cp.RawKernel(_SOURCE, "cpr_plane", options=("--std=c++11", "--fmad=false"))
+
+
+@lru_cache(maxsize=16)
+def _fold_kernel(device: int):
+    import cupy as cp
+    return cp.RawKernel(_SOURCE, "cpr_mask_segment", options=("--std=c++11", "--fmad=false"))
 
 
 def render_cpr_frame_cuda(
@@ -167,6 +198,15 @@ def render_cpr_frame_cuda(
             raise ValueError("CPR CUDA output must not overlap its source")
         output = out
     args = (volume, output, *map(np.int32, (nt, logical_t, height, width, side, bool(categorical))),
-            np.float32(geometry.center_coordinate), *(np.float32(x) for value in vectors for x in value))
-    _kernel(device)(((side * side + 255) // 256,), (256,), args, stream=stream)
+            np.float32(geometry.center_coordinate), *(np.float32(x) for value in vectors for x in value),
+            np.float64(nt / logical_t))
+    grid = ((side * side + 255) // 256,)
+    _kernel(device)(grid, (256,), args, stream=stream)
+    segments = geometry.label_segment_jacobians if categorical else None
+    if segments is not None:
+        kernel = _fold_kernel(device)
+        for segment in segments[max(0, int(index) - 1):int(index) + 1]:
+            mask_args = (output, np.int32(side), np.float64(geometry.center_coordinate),
+                         *map(np.float64, segment.ravel()))
+            kernel(grid, (256,), mask_args, stream=stream)
     return output

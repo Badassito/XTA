@@ -1,5 +1,6 @@
 // Packed sweep-journal decoding with exact zlib consumption and ordered rank merge.
 #include "cpu_kernels.hpp"
+#include "cpu_simd.hpp"
 
 #include <algorithm>
 #include <array>
@@ -8,7 +9,9 @@
 #include <optional>
 #include <vector>
 
-#if defined(_M_X64) || defined(__SSE2__)
+#if XTA_SIMD_X86
+#include <immintrin.h>
+#elif defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 
@@ -112,11 +115,61 @@ constexpr auto unpacked_bytes() {
 }
 constexpr auto bits = unpacked_bytes();
 
+#if XTA_SIMD_X86
+template<bool Scored>
+XTA_SIMD_AVX2 Index pack_crop_avx2(const Byte* mask, const Byte* scores, Index width,
+                                  Byte*& packed, Byte*& score_bytes, bool& foreground) {
+    const auto zero = _mm256_setzero_si256(), one = _mm256_set1_epi8(1);
+    Index x = 0;
+    for (; x <= width - 32; x += 32, packed += 4) {
+        const auto members = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(mask + x));
+        const auto binary = _mm256_cmpeq_epi8(members, _mm256_min_epu8(members, one));
+        if (_mm256_movemask_epi8(binary) != -1)
+            throw std::invalid_argument("Native detector masks must contain only 0/1");
+        const auto background = _mm256_cmpeq_epi8(members, zero);
+        const auto word = static_cast<std::uint32_t>(~_mm256_movemask_epi8(background));
+        std::memcpy(packed, &word, sizeof(word));
+        foreground |= word != 0;
+        if constexpr (Scored) {
+            const auto values = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(scores + x));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(score_bytes), _mm256_andnot_si256(background, values));
+            score_bytes += 32;
+        }
+    }
+    return x;
+}
+
+template<bool Scored>
+XTA_SIMD_AVX512 Index pack_crop_avx512(const Byte* mask, const Byte* scores, Index width,
+                                      Byte*& packed, Byte*& score_bytes, bool& foreground) {
+    const auto zero = _mm512_setzero_si512(), one = _mm512_set1_epi8(1);
+    Index x = 0;
+    for (; x <= width - 64; x += 64, packed += 8) {
+        const auto members = _mm512_loadu_si512(mask + x);
+        if (_mm512_cmpgt_epu8_mask(members, one))
+            throw std::invalid_argument("Native detector masks must contain only 0/1");
+        const auto word = _mm512_cmpneq_epi8_mask(members, zero);
+        std::memcpy(packed, &word, sizeof(word));
+        foreground |= word != 0;
+        if constexpr (Scored) {
+            const auto values = _mm512_loadu_si512(scores + x);
+            _mm512_storeu_si512(score_bytes, _mm512_maskz_mov_epi8(word, values));
+            score_bytes += 64;
+        }
+    }
+    return x;
+}
+#endif
+
 template<bool Scored>
 bool pack_crop(const Buffer& mask, const Buffer* scores, Byte* packed, Byte* score_bytes) {
     const Index height = mask.shape(0), width = mask.shape(1);
     const Index mask_step = mask.stride(1);
     const Index score_step = Scored ? scores->stride(1) : 0;
+#if XTA_SIMD_X86
+    const auto tier = width >= 32 && mask_step == 1 && (!Scored || score_step == 1)
+        ? simd::selected() : simd::Tier::baseline;
+#endif
     bool foreground = false;
     unsigned shift = 0;
     Byte byte = 0;
@@ -143,6 +196,14 @@ bool pack_crop(const Buffer& mask, const Buffer* scores, Byte* packed, Byte* sco
         if (mask_step == 1 && (!Scored || score_step == 1)) {
             // A journal strip is packed as one stream, without padding at rows.
             for (; x < width && shift != 0; ++x) append_pixel(x);
+#if XTA_SIMD_X86
+            if (tier != simd::Tier::baseline && width - x >= 32) {
+                const Byte* source = Scored ? score_row + x : nullptr;
+                x += tier == simd::Tier::avx512 && width - x >= 64
+                    ? pack_crop_avx512<Scored>(mask_row + x, source, width - x, packed, score_bytes, foreground)
+                    : pack_crop_avx2<Scored>(mask_row + x, source, width - x, packed, score_bytes, foreground);
+            }
+#endif
             const auto zero = _mm_setzero_si128(), ones = _mm_set1_epi8(1);
             for (; x <= width - 16; x += 16, packed += 2) {
                 __m128i members;
@@ -305,10 +366,70 @@ std::uint64_t packed_window(const Byte* packed, Index bit) noexcept {
     return shift ? (first >> shift) | (std::uint64_t(bytes[8]) << (64 - shift)) : first;
 }
 
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2 Index merge_rank_avx2(Byte* values, const Byte* packed, Index bit, Index width,
+                                  Byte rank, Word previous, bool check, bool& populated, bool& gap) noexcept {
+    const auto result = _mm256_set1_epi8(static_cast<char>(rank));
+    const auto cutoff = _mm256_set1_epi8(static_cast<char>(static_cast<Byte>(previous)));
+    Index x = 0;
+    for (; x <= width - 64; x += 64, bit += 64) {
+        const auto window = packed_window(packed, bit);
+        if (!window) continue;
+        populated = true;
+        if (check && previous > 255) gap = true;
+        for (unsigned half = 0; half < 64; half += 32) {
+            auto selected = static_cast<std::uint32_t>(window >> half);
+            auto* block = values + x + half;
+            if (selected == std::numeric_limits<std::uint32_t>::max()) {
+                auto* lanes = reinterpret_cast<__m256i*>(block);
+                if (check && !gap && previous > 0) {
+                    const auto current = _mm256_loadu_si256(lanes);
+                    const auto at_cutoff = _mm256_cmpeq_epi8(_mm256_min_epu8(current, cutoff), cutoff);
+                    gap = _mm256_movemask_epi8(at_cutoff) != -1;
+                }
+                _mm256_storeu_si256(lanes, result);
+            } else {
+                // AVX2 cannot mask loads and stores byte-wise. Mixed blocks
+                // continue to access only their selected pixels.
+                while (selected) {
+                    const auto index = first_set_bit(selected);
+                    if (check && !gap && block[index] < previous) gap = true;
+                    block[index] = rank;
+                    selected &= selected - 1;
+                }
+            }
+        }
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512 Index merge_rank_avx512(Byte* values, const Byte* packed, Index bit, Index width,
+                                      Byte rank, Word previous, bool check, bool& populated, bool& gap) noexcept {
+    const auto result = _mm512_set1_epi8(static_cast<char>(rank));
+    const auto cutoff = _mm512_set1_epi8(static_cast<char>(static_cast<Byte>(previous)));
+    Index x = 0;
+    for (; x <= width - 64; x += 64, bit += 64) {
+        const auto selected = static_cast<__mmask64>(packed_window(packed, bit));
+        if (!selected) continue;
+        populated = true;
+        if (check && !gap && previous > 0) {
+            if (previous > 255) {
+                gap = true;
+            } else {
+                const auto current = _mm512_maskz_loadu_epi8(selected, values + x);
+                gap = _mm512_mask_cmplt_epu8_mask(selected, current, cutoff) != 0;
+            }
+        }
+        _mm512_mask_storeu_epi8(values + x, selected, result);
+    }
+    return x;
+}
+#endif
+
 // Merge only after every stream of every row has passed validation; otherwise
 // the Python reader can resume without any partial mutation of the caller's plane.
 void merge_chunk(const Chunk& h, const Byte* packed, const Buffer& plane, Word level,
-                 bool check, bool& populated, bool& gap) {
+                 bool check, bool& populated, bool& gap, simd::Tier tier) {
     Index bit = 0;
     const Word previous = level == std::numeric_limits<Word>::min()
         ? std::numeric_limits<Word>::max() : level-1;
@@ -318,6 +439,16 @@ void merge_chunk(const Chunk& h, const Byte* packed, const Buffer& plane, Word l
         Index x = h.x0;
         if (contiguous) {
             auto* values = reinterpret_cast<Byte*>(plane.ptr(y, h.x0));
+#if XTA_SIMD_X86
+            if (tier != simd::Tier::baseline && h.x1 - x >= 64) {
+                const Index processed = tier == simd::Tier::avx512
+                    ? merge_rank_avx512(values, packed, bit, h.x1 - x, value_to_write, previous, check, populated, gap)
+                    : merge_rank_avx2(values, packed, bit, h.x1 - x, value_to_write, previous, check, populated, gap);
+                x += processed;
+                bit += processed;
+                values += processed;
+            }
+#endif
             for (; h.x1 - x >= 64; x += 64, bit += 64, values += 64) {
                 auto selected = packed_window(packed, bit);
                 if (!selected) continue;
@@ -400,13 +531,14 @@ PyObject* merge_rows(Uncompress inflate, const Buffer& payload, const Buffer& pl
             }
             outcome.store<Word>(read, r, 2);
         }
+        const auto tier = plane.stride(1) == 1 ? simd::selected() : simd::Tier::baseline;
         for (Index r = 0; status == ok && r < rows; ++r) {
             const auto [level, check] = rank_at(r);
             bool row_populated = false, row_gap = false;
             for (Index c = first[r]; c < first[r+1]; ++c) {
                 bool populated = false;
                 const auto& h = chunks[c];
-                merge_chunk(h, packed.data()+h.packed_start, plane, level, check, populated, row_gap);
+                merge_chunk(h, packed.data()+h.packed_start, plane, level, check, populated, row_gap, tier);
                 if (populated) {
                     row_populated = true;
                     box.top = std::min(box.top, h.y0);

@@ -93,7 +93,7 @@ def test_archive_receipts_export_and_model_free_replay(tmp_path):
                      scope=_scope(selection_receipt_required=True))
     with pytest.raises(ValueError, match='retained online selection receipt'):
         load_sam_online_selection(bundle)
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     encoded = json.dumps(receipt).encode('utf-8')
     append_members(archive, {'online/selection.json': encoded})
     assert load_sam_online_selection(bundle)['evidence_fingerprint'] == bundle.evidence_fingerprint
@@ -106,7 +106,7 @@ def test_archive_receipts_export_and_model_free_replay(tmp_path):
     export_sam_evidence(copied, tmp_path / 'directory_export')
     assert (tmp_path / 'directory_export' / 'online_selection.json').read_bytes() == encoded
     copied.assert_unchanged()
-    replay = replay_sam_directional_nrrds(copied, tmp_path / 'replay', memory_mib=1)
+    replay = replay_sam_directional_nrrds(copied, tmp_path / 'replay', policy={'sam_bridge_policy': {'version': 2}}, memory_mib=1)
     forward, _ = _read(tmp_path / 'replay' / replay['layers'][0]['path'])
     selected = {frame: plane for _, frame, plane in iter_selected_planes(copied, receipt)}
     np.testing.assert_array_equal(forward, np.stack([selected[frame] for frame in range(5)]))

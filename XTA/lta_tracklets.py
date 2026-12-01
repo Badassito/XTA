@@ -118,9 +118,15 @@ def _paste_centered_blend(output, left, right, fraction):
     blend = None
     for (component, (y, x), _center), weight in ((left, 1.0 - fraction), (right, fraction)):
         canvas[y - top:y - top + component.shape[0], x - left_edge:x - left_edge + component.shape[1]] = component
+        # Match the TTA bridge convention: positive inside, with both
+        # distances measured to the half-pixel interface.
         field = cv2.distanceTransform(canvas, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        np.subtract(field, 0.5, out=field, where=canvas.view(np.bool_))
         canvas ^= 1
-        field -= cv2.distanceTransform(canvas, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        outside = cv2.distanceTransform(canvas, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        np.subtract(outside, 0.5, out=outside, where=canvas.view(np.bool_))
+        field -= outside
+        del outside
         field *= weight
         if blend is None:
             blend = field

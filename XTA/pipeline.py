@@ -152,6 +152,7 @@ from .runtime import (
     workspace_anon_cap_bytes,
 )
 from .media import (
+    GRAY8_T_RESIZE_SEMANTICS,
     LazyProcessingCube,
     _path_is_relative_to,
     abort_streaming_producers,
@@ -346,7 +347,7 @@ from .unification.tta_manifest import (
     capture_tta_artifact_identities,
     compact_sweep_run_manifest,
 )
-from .startup_io import capture_and_probe_tta_startup
+from .startup_io import start_tta_startup_discovery
 from .tta_prepare_planning import (
     PARENT_CONFIDENCE_CAPTURE_WORKSPACE_BYTES,
     _parent_confidence_capture_plan,
@@ -1375,11 +1376,11 @@ def _main_impl() -> None:
     if args.task == 'semantic':
         v1613_bundle_reasons.append('semantic logits use probability decoding before native accumulation')
     if policy_settings.enabled:
-        v1613_bundle_reasons.append('external policy copies require inverse mapping before native accumulation')
+        v1613_bundle_reasons.append('grouped external policy passes require view-local unions and inverse replay')
         print(f'External TTA: {policy_settings.ratio} passes (one base), '
               f'granularity={policy_settings.granularity}, coverage={policy_settings.coverage}; '
-              'render-once batches, independent parent masks, no augmented interpolation; '
-              'affine-only D1/ring fusion and dynamic lease splitting are bypassed for this run.')
+              'render-once batches with independent output masks; '
+              'policy copies restore inverse support before view-native accumulation.')
     if not v1613_fast_bundle_requested():
         v1613_bundle_reasons.append('YOLO_TTA_V1613_FAST_BUNDLE=0')
     if not gpu_worker_process_active:
@@ -1390,8 +1391,6 @@ def _main_impl() -> None:
         v1613_bundle_reasons.append('requires --min_conf 0')
     if float(args.min_radius) > 0.0:
         v1613_bundle_reasons.append('requires --min_radius 0')
-    if int(args.batch) != 1:
-        v1613_bundle_reasons.append('requires --batch 1')
     if str(retina_processor).strip().lower() != 'gpu':
         v1613_bundle_reasons.append('requires GPU retina processing')
     # Tiles no longer disqualify D1: their parent/bridge gates consume the same exact
@@ -1457,14 +1456,14 @@ def _main_impl() -> None:
         sweep_score_projection = SweepScoreProjection.from_environment(sweep_branch['sweep_id'], sweep_cutoff)
     unified_launch_at_start = current_unified_launch()
     tta_artifact_identities: Optional[Dict[str, object]] = None
-    startup_source_info: Optional[Dict[str, object]] = None
+    startup_discovery = None
     if (
         unified_launch_at_start is not None
         and str(unified_launch_at_start.mode) == 'tta'
     ):
         # Atomically invalidate any prior successful association before this run
-        # probes its source or starts creating/replacing output artifacts. Both
-        # startup readers must join before decode or model execution can begin.
+        # probes its source or starts creating/replacing output artifacts. Source
+        # decode may overlap model hashing; inference and artifact consumers wait.
         startup_manifest = {
             'schema': TTA_RUN_MANIFEST_SCHEMA,
             'run_id': scalar_run_id,
@@ -1500,16 +1499,17 @@ def _main_impl() -> None:
             runtime_trace_event('startup_artifact_identity_done')
             return identities
 
+        startup_executor = _create_tracked_thread_pool(
+            max_workers=1, thread_name_prefix='tta-startup-identity')
         with runtime_telemetry().span('startup.discovery_overlap'):
-            tta_artifact_identities, startup_source_info = capture_and_probe_tta_startup(
+            startup_discovery = start_tta_startup_discovery(
+                executor=startup_executor,
                 input_path=input_path,
                 capture_identities=_capture_startup_artifacts,
                 probe=ffprobe_info,
                 invalidate_manifest=lambda: write_json_manifest(
                     out_dir / 'manifest.json', startup_manifest),
             )
-        startup_manifest['inputs'] = tta_artifact_identities
-        write_json_manifest(out_dir / 'manifest.json', startup_manifest)
 
     temp_dir = choose_scratch_dir(args.temp, out_dir, input_path.stem)
     register_unique_run_scratch_cleanup(temp_dir)
@@ -1541,7 +1541,7 @@ def _main_impl() -> None:
             'to compare output-stage wall time fairly.'
         )
 
-    info = startup_source_info if startup_source_info is not None else ffprobe_info(input_path)
+    info = startup_discovery.source_info if startup_discovery is not None else ffprobe_info(input_path)
     input_W = int(info['width'])
     input_H = int(info['height'])
     input_T = int(info['num_frames'])
@@ -1576,8 +1576,8 @@ def _main_impl() -> None:
             relative_artifact_paths=not sweep_nrrd_root,
             managed_review_root=Path(sweep_nrrd_root) if sweep_nrrd_root and save_request.has('nrrd') else None,
         )
-        if save_request.has('xtareview') and tta_artifact_identities is not None:
-            layer_sink_for_run.set_review_source(tta_artifact_identities['source'])
+        if save_request.has('xtareview') and startup_discovery is not None:
+            layer_sink_for_run.set_review_source(startup_discovery.source_before)
         _run_resources().track_sink(layer_sink_for_run)
         set_nrrd_layer_sink(layer_sink_for_run)
     else:
@@ -1591,6 +1591,13 @@ def _main_impl() -> None:
     input_processing_shape = (int(input_T), int(input_H), int(input_W))
     legacy_cube_shape = compute_cube_resize_shape(input_T, input_H, input_W, tolerance=0.05)
     cube_resize_will_apply = bool(should_resize_to_processing_cube(input_processing_shape, legacy_cube_shape))
+    temporal_only_resize = cube_resize_will_apply and input_processing_shape[1:] == legacy_cube_shape[1:]
+    source_resize_semantics = 'native'
+    if temporal_only_resize:
+        source_resize_semantics = GRAY8_T_RESIZE_SEMANTICS
+    elif cube_resize_will_apply:
+        source_resize_semantics = ('center_aligned_linear_t_streaming' if preprocess_streaming_active
+                                   else 'center_aligned_t_with_opencv_xy_resize')
     # Inference workers open the shared source volume as a file. Without a cube resize that
     # file is the decode target itself; cube runs follow the same rule so workers can
     # resident-upload the NATIVE decoded volume (t-resizing on device) without a copy pass
@@ -1629,6 +1636,12 @@ def _main_impl() -> None:
             prefer_memory=False,
             prefer_memfd=True,
         )
+    if startup_discovery is not None:
+        with runtime_telemetry().span('startup.artifact_identity_join'):
+            tta_artifact_identities = startup_discovery.finish()
+        startup_executor.shutdown(wait=True)
+        startup_manifest['inputs'] = tta_artifact_identities
+        write_json_manifest(out_dir / 'manifest.json', startup_manifest)
     if cube_resize_will_apply:
         processing_shape = legacy_cube_shape
         print(
@@ -1722,6 +1735,11 @@ def _main_impl() -> None:
         v1613_bundle_reasons.append(
             'requires processing XY to equal source XY (only the T axis may be cube-rescaled)'
         )
+    # Radial projection consumes completed, slice-indexed device unions.
+    # The legacy Cartesian ring and the bundle's topology defaults remain B1.
+    radial_d1_owner_active = not v1613_bundle_reasons
+    if int(args.batch) != 1:
+        v1613_bundle_reasons.append('requires --batch 1')
     v1613_bundle_active = bool(not v1613_bundle_reasons)
     v1613_d1_owner_active = bool(v1613_bundle_active)
     legacy_d1_model_eligible = _legacy_d1_model_supported(gpu_model_path)
@@ -1856,7 +1874,10 @@ def _main_impl() -> None:
     azimuthal_texture_required = any(is_azimuthal_view(view) for view in physical_views)
     cartesian_views = orthogonal_views_only(physical_views)
     inference_views = list(views)
-    sweep_fanout_plan.bind_views(inference_views, tta_artifact_identities, args)
+    fanout_artifacts = tta_artifact_identities
+    if temporal_only_resize and fanout_artifacts is not None:
+        fanout_artifacts = {**fanout_artifacts, 'gray8_t_resize_semantics': source_resize_semantics}
+    sweep_fanout_plan.bind_views(inference_views, fanout_artifacts, args)
     scheduled_inference_views, fanout_consumers, fully_preprojected = sweep_fanout_plan.partition(
         model_name, inference_views, lambda v: view_processing_volume_shape(v, int(args.imgsz)),
         sweep_view_publication)
@@ -2347,10 +2368,7 @@ def _main_impl() -> None:
                                           for view in views),
             interpolation_policy_enabled=(interpolation_settings.enabled and
                                           interpolation_settings.backend == 'sam'),
-            source_resize_semantics=('native' if not cube_resize_will_apply else
-                'center_aligned_linear_t_streaming' if preprocess_streaming_active else
-                'opencv_half_pixel_t_slab' if (int(input_H), int(input_W)) == tuple(volume_rgb.shape[-2:]) else
-                'center_aligned_t_with_opencv_xy_resize'))
+            source_resize_semantics=source_resize_semantics)
         _run_resources().track_closeable(sam_context)
         if not gpu_worker_process_active:
             sam_context.detector_assets_retired()
@@ -2429,7 +2447,6 @@ def _main_impl() -> None:
     baseline_confmap_by_model_view: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
     baseline_union_paths: Dict[Tuple[str, str], Path] = {}
     baseline_confmap_paths: Dict[Tuple[str, str], Optional[Path]] = {}
-    baseline_slice_locks_by_model_view: Dict[Tuple[str, str], List[threading.Lock]] = {}
     direct_union_inference_views: set[Tuple[str, str]] = set()
     direct_union_postprocess_views: set[Tuple[str, str]] = set()
     direct_union_inference_bytes: Dict[Tuple[str, str], int] = {}
@@ -2835,9 +2852,9 @@ def _main_impl() -> None:
         active = view_prepare_leases.ram_commitment_bytes
         if lease is not None:
             active -= lease.ram_commitment_bytes
-        external_bytes, external_basis = _detector_future_ram_rights()
-        ram_plan, birth_plan, ram_claimed = None, None, False
+        ram_plan, birth_plan, ram_claimed, external_basis = None, None, False, None
         if sam_blocked:
+            external_bytes, external_basis = _detector_future_ram_rights()
             birth_plan = sam_parent_staging.plan_ram_first(key, logical_bytes, active,
                 detector_room_bytes=0, external_future_bytes=external_bytes)
             if legacy:
@@ -2944,7 +2961,6 @@ def _main_impl() -> None:
                         for value, backing in ((union_mm, union_backing), (conf_mm, conf_backing)) if value is not None)
                     bundle.update(union_backing=union_backing or union_path,
                         conf_backing=(conf_backing or confmap_path) if conf_mm is not None else None,
-                        slice_locks=[threading.Lock() for _ in range(int(plan['view'].num_slices))],
                         ram_flags=flags, ram_backed=classify_dense_ram_backing((union_mm, conf_mm),
                             future_ram_bytes=max(0, plan['logical_bytes']-int(union_mm.nbytes)
                                 -(0 if conf_mm is None else int(conf_mm.nbytes)))),
@@ -2983,9 +2999,9 @@ def _main_impl() -> None:
                 raise RuntimeError(f'detector workspace {key} lost its preparing reservation')
             if lease is None and key in direct_union_backing_leases:
                 raise RuntimeError(f'detector workspace {key} already has another backing owner')
-            if not plan['legacy'] and plan['external_basis'] != _detector_future_ram_rights()[1]:
-                return False
             if plan['ram_plan'] is not None:
+                if plan['external_basis'] != _detector_future_ram_rights()[1]:
+                    return False
                 allowed, receipt = bundle['ram_qualification']
                 receipt = dict(receipt)
                 if not any(bundle['ram_flags']):
@@ -3008,7 +3024,6 @@ def _main_impl() -> None:
             baseline_confmap_by_model_view[key] = bundle['conf_mm']
             baseline_union_paths[key] = bundle['union_backing']
             baseline_confmap_paths[key] = bundle['conf_backing']
-            baseline_slice_locks_by_model_view[key] = bundle['slice_locks']
             if 'sweep_hydration' in bundle:
                 view_slice_meta[key] = bundle['sweep_hydration']
             if lease is not None:
@@ -3156,7 +3171,6 @@ def _main_impl() -> None:
             confmap_mm = baseline_confmap_by_model_view.pop(key)
             union_path = baseline_union_paths.pop(key)
             confmap_path = baseline_confmap_paths.pop(key)
-            baseline_slice_locks_by_model_view.pop(key, None)
         else:
             union_mm = None
             confmap_mm = None
@@ -3308,9 +3322,6 @@ def _main_impl() -> None:
                 baseline_confmap_by_model_view[key] = confmap_mm
                 baseline_union_paths[key] = union_path
                 baseline_confmap_paths[key] = confmap_path
-                baseline_slice_locks_by_model_view[key] = [
-                    threading.Lock() for _ in range(int(view.num_slices))
-                ]
             view_processing_submitted.discard(key)
             raise
         if not deferred_to_sam:
@@ -3406,7 +3417,8 @@ def _main_impl() -> None:
 
     def _assemble_adopted_union() -> None:
         nonlocal collect_adopted_union, packed_final_union
-        from .finalization import try_assemble_preprojected_packed_union
+        from .confidence_sweep import preprojected_union_workers
+        from .finalization import try_assemble_preprojected_union_groups
 
         collect_adopted_union = False
         expected = {(str(model_name), str(name)) for name in physical_view_infos_by_name}
@@ -3425,9 +3437,14 @@ def _main_impl() -> None:
         refs = tuple(ref for group in adopted_union_layers.values() for ref in group)
         destination = _allocate_streaming_final_union()
         try:
+            union_workers = preprojected_union_workers(
+                streaming_view_finalization_slice_workers, slice_postprocess_workers,
+                tail_budget_expansion_active,
+            )
+            runtime_telemetry().gauge('tta.preprojected_union.workers', union_workers)
             with runtime_telemetry().span('tta.preprojected_union.assemble'):
-                packed_final_union = try_assemble_preprojected_packed_union(
-                    refs, destination, workers=int(streaming_view_finalization_slice_workers),
+                packed_final_union = try_assemble_preprojected_union_groups(
+                    tuple(adopted_union_layers.values()), destination, workers=union_workers,
                 )
                 if packed_final_union is None:
                     for group in adopted_union_layers.values():
@@ -3440,6 +3457,10 @@ def _main_impl() -> None:
             close_memmap_array_without_flush(destination)
             raise
         runtime_telemetry().gauge('tta.preprojected_union.packed', packed_final_union is not None)
+        runtime_telemetry().gauge(
+            'tta.preprojected_union.count_source',
+            packed_final_union.count_source if packed_final_union is not None else 'fallback',
+        )
         streaming_final_union_holder[str(model_name)] = destination
         physical_view_union_completed.update(adopted_union_layers)
         print(f'Adopted projected view union committed {len(adopted_union_layers)} physical groups '
@@ -3868,9 +3889,10 @@ def _main_impl() -> None:
         background_drain_budget.begin(enabled=bool(
             (sam_context is not None and not getattr(sam_context, '_closed', False))
             or scheduler.process_inference_outstanding()))
-        _maybe_prepare_sam_runtime()
-        _maybe_prepare_sam_cpu_source()
-        _maybe_start_sam_checkpoint_digest()
+        if sam_context is not None:
+            _maybe_prepare_sam_runtime()
+            _maybe_prepare_sam_cpu_source()
+            _maybe_start_sam_checkpoint_digest()
         direct_union_capacity_released = False
         while True:
             try:
@@ -4337,7 +4359,7 @@ def _main_impl() -> None:
             'd1_pipeline_active': bool(v1613_d1_owner_active),
             'enable_yolo_hole_fill': ('yolo' in getattr(args, 'enable_2D_hole_fill', ())),
             'radial_owner_preflight': any(radial_owner_eligible(
-                view, d1_active=v1613_d1_owner_active, cpu_workers=cpu_worker_process_active,
+                view, d1_active=radial_d1_owner_active, cpu_workers=cpu_worker_process_active,
                 kind='fullframe', interpolation=max(args.interpolation_distance,
                     interpolation_settings.extrapolation_distance), tiled=tiling_active,
                 angle_count=len(angles), min_conf=args.min_conf, min_radius=args.min_radius,
@@ -4723,7 +4745,7 @@ def _main_impl() -> None:
                     and not azimuthal_parent_requires_seam_union
                 )
                 radial_owner = radial_owner_eligible(
-                    view, d1_active=v1613_d1_owner_active, cpu_workers=cpu_worker_process_active,
+                    view, d1_active=radial_d1_owner_active, cpu_workers=cpu_worker_process_active,
                     kind=kind, interpolation=max(args.interpolation_distance,
                         interpolation_settings.extrapolation_distance),
                     tiled=bool(tiling_active), angle_count=len(angles),
@@ -4769,7 +4791,9 @@ def _main_impl() -> None:
                     result_mode = 'file'
                 task = {
                     'task_id': int(next_task_id), 'kind': str(kind), 'model_name': str(model_name),
-                    'sweep_fanout_eligible': bool(sweep_fanout_plan.producer and kind == 'fullframe'),
+                    'sweep_fanout_eligible': (sweep_fanout_plan.producer if kind == 'fullframe'
+                                              else sweep_fanout_plan.tile_task_enabled('produce')),
+                    'sweep_tile_replay': bool(kind == 'tile' and sweep_fanout_plan.tile_task_enabled('consume')),
                     'sweep_fanout_identity': sweep_fanout_plan.identities.get(str(view.name)),
                     'cpu_eligible': bool(cpu_eligible), 'gpu_eligible': bool(gpu_eligible),
                     'view': view, 'job': job_obj, 'job_id': job_id, 'out_size': int(out_size),
@@ -4787,6 +4811,7 @@ def _main_impl() -> None:
                     'slice_start': int(s0), 'slice_count': int(count),
                     'source_volume_path': source_volume_path, 'source_shape': list(source_volume_shape),
                     'sweep_source_stamp': forward_source_stamp,
+                    'gray8_t_resize_semantics': source_resize_semantics if temporal_only_resize else None,
                     'source_dtype': source_volume_dtype,
                     'azimuthal_texture_required': bool(azimuthal_texture_required),
                     # native-volume residency spec + cube-ready sentinel
@@ -4962,7 +4987,12 @@ def _main_impl() -> None:
                 sam_image_phase_bytes=(sam_context.mandatory_image_phase_bytes()
                     if sam_context is not None else 0),
                 source_projection=not defer_score_projection,
-                retain_confidence=bool(getattr(args, 'reconciliation_retain_confidence', False)))
+                retain_confidence=bool(getattr(args, 'reconciliation_retain_confidence', False)),
+                source_shape=(int(input_T), int(input_H), int(input_W)),
+                component_layers=component_layers_needed, tiled=tiling_active,
+                interpolation_passes=int(args.interpolation_passes),
+                cleanup_is_simple=(angle_variant_streaming_cleanup_active or
+                    float(args.min_conf) <= 0. and float(args.min_radius) <= 0.))
             parent_reserve = max(parent_working, min(
                 parent_transient_admission.capacity,
                 int(parent_postprocess_workers) * parent_working))
@@ -5035,7 +5065,8 @@ def _main_impl() -> None:
             scheduler.inputs = replace(
                 scheduler.inputs,
                 direct_union_inference_byte_limit=direct_union_inference_byte_limit,
-                direct_union_total_dense_byte_limit=direct_union_total_dense_byte_limit)
+                direct_union_total_dense_byte_limit=direct_union_total_dense_byte_limit,
+                policy_file_result_byte_limit=int(policy_memory_plan['file_result_reserve_bytes']))
             print(
                 f'External-policy parent admission: {len(bounded_policy_parent_keys)} independent '
                 f'parents; active dense window={direct_union_total_dense_byte_limit / GIB:.2f} GiB, '
@@ -5075,6 +5106,7 @@ def _main_impl() -> None:
             output_reserve_bytes=publication_output_reserve(
                 nrrd_layer_sink(), nrrd_member_gzip_window_bytes(), nrrd_gzip_chunk_bytes()) + confidence_stage_reserve,
             projected_parent_outputs=projected_parent_outputs,
+            host_reserve_floor=int(policy_memory_plan['total_reserve_bytes']) if bounded_policy_parent_keys else 0,
         )
         if native_publication_plan is not None:
             projected_parent_output_memory.update({tuple(spec['key']): spec
@@ -5252,7 +5284,10 @@ def _main_impl() -> None:
         ]
         if tile_result_sizes:
             largest_tile_result = int(max(tile_result_sizes))
-            if scratch_dir_is_memory_backed():
+            memory_backed_tiles = scratch_dir_is_memory_backed()
+            journal_enabled = (sweep_fanout_plan.tile_task_enabled('produce')
+                               or sweep_fanout_plan.tile_task_enabled('consume'))
+            if memory_backed_tiles or journal_enabled:
                 # Parent and tile native lanes can run simultaneously. Persistent
                 # CTILEs and delayed config results already have real disk backing.
                 headroom = int(publication_ram_headroom())
@@ -5280,26 +5315,65 @@ def _main_impl() -> None:
                     sam_image_phase_bytes=sam_context.mandatory_image_phase_bytes() if sam_context else 0,
                     source_projection=not defer_score_projection,
                     retain_confidence=bool(getattr(args, 'reconciliation_retain_confidence', False)))
+                parent_lanes = max(1, int(parent_postprocess_workers))
+                config_lanes = max(1, int(tile_postprocess_workers))
+                if not memory_backed_tiles:
+                    # Spare executors cannot spend a workspace without a parent or config.
+                    parent_lanes = min(parent_lanes, len(fullframe_subtasks_per_view))
+                    config_lanes = min(config_lanes, len(tile_sets.expected))
                 transient = max(parent_working, largest_science, min(parent_transient_admission.capacity,
-                    parent_working * max(1, int(parent_postprocess_workers)) +
-                    largest_science * max(1, int(tile_postprocess_workers))))
+                    parent_working * parent_lanes + largest_science * config_lanes))
                 if interpolation_settings.sam_enabled:
                     transient = max(transient, parent_transient_admission.capacity)
                 plan = native_publication_plan or {}
-                shared = max(16*GIB + int(native_dense_reserve_bytes) + output_reserve,
-                             int(plan.get('reserve_bytes', 0)) - int(plan.get('worker_buffer_reserve_bytes', 0)))
+                publication_working = (int(plan.get('reserve_bytes', 0))
+                                       - int(plan.get('worker_buffer_reserve_bytes', 0)))
+                workspace_margin = 16 * GIB
+                if not memory_backed_tiles:
+                    workspace_margin = min(workspace_margin, headroom // 4)
+                    # The retention planner already withheld its safety margin
+                    # when issuing the grants below. Count the working set here.
+                    publication_working -= int(plan.get('safety_reserve_bytes', 0))
+                    publication_working += workspace_margin
+                shared = max(workspace_margin + int(native_dense_reserve_bytes) + output_reserve,
+                             publication_working)
                 shared += detector_buffers + (cpu_input_prefetch.reserved_bytes if cpu_input_prefetch is not None else 0)
                 policy_other = (policy_memory_plan['total_reserve_bytes'] - policy_raw_tile_bytes
                                 if bounded_policy_parent_keys else 0)
-                gpu_worker_tile_result_memory_safe_limit = tile_result_headroom(headroom,
-                    shared_reserve=shared, transient_reserve=transient, policy_non_tile_reserve=policy_other,
-                    retained_publication=int(plan.get('reserved_bytes', 0)), anon_cap=workspace_anon_cap_bytes())
-                gpu_worker_tile_result_limit = min(gpu_worker_tile_result_limit, gpu_worker_tile_result_memory_safe_limit)
+                safe_bytes = tile_result_headroom(headroom, shared_reserve=shared, transient_reserve=transient,
+                    policy_non_tile_reserve=policy_other, retained_publication=int(plan.get('reserved_bytes', 0)),
+                    anon_cap=workspace_anon_cap_bytes())
+                if journal_enabled:
+                    from .sweep_quota import _quota_bytes, native_fanout_root
+
+                    # Published tmpfs payloads already appear in consumer headroom.
+                    # Before producer dispatch, reserve the copy's entire quota.
+                    family_storage = (_quota_bytes() if sweep_fanout_plan.tile_task_enabled('produce')
+                                      and path_is_memory_backed(native_fanout_root().parent) else 0)
+                    journal_space = max(0, safe_bytes - (largest_tile_result if memory_backed_tiles else 0))
+                    cpu_output_limit = int(cpu_infer_requests_requested or max(
+                        (plan.inference_threads for plan in cpu_instance_plans), default=1))
+                    journal_ram, journal_storage, gpu_worker_tile_result_task_limit = (
+                        sweep_fanout_plan.plan_tile_journal_memory(
+                            (task for task in gpu_worker_tasks_by_id.values() if task['kind'] == 'tile'),
+                            available=journal_space,
+                            worker_count=len(gpu_worker_processes) + len(cpu_worker_processes),
+                            raw_ticket_limit=gpu_worker_tile_result_task_limit,
+                            cpu_output_limit=cpu_output_limit, family_storage_bytes=family_storage))
+                    safe_bytes -= journal_ram + journal_storage
+                    runtime_telemetry().gauge('sweep.tile.journal_memory', dict(physical_headroom=headroom,
+                        shared_reserve=shared, transient_reserve=transient, memory_backed_tiles=memory_backed_tiles,
+                        available_bytes=journal_space, ram_bytes=journal_ram, retained_tmpfs_bytes=journal_storage,
+                        raw_ticket_limit=gpu_worker_tile_result_task_limit))
+                if memory_backed_tiles:
+                    gpu_worker_tile_result_memory_safe_limit = safe_bytes
+                    gpu_worker_tile_result_limit = min(gpu_worker_tile_result_limit, safe_bytes)
+                    runtime_telemetry().gauge('tile.raw_result_memory', dict(physical_headroom=headroom,
+                        shared_reserve=shared, transient_reserve=transient, policy_non_tile_reserve=policy_other,
+                        retained_publication=int(plan.get('reserved_bytes', 0)), safe_bytes=safe_bytes))
                 scheduler.inputs = replace(scheduler.inputs, gpu_worker_tile_result_limit=gpu_worker_tile_result_limit,
-                    gpu_worker_tile_result_memory_safe_limit=gpu_worker_tile_result_memory_safe_limit)
-                runtime_telemetry().gauge('tile.raw_result_memory', dict(physical_headroom=headroom,
-                    shared_reserve=shared, transient_reserve=transient, policy_non_tile_reserve=policy_other,
-                    retained_publication=int(plan.get('reserved_bytes', 0)), safe_bytes=gpu_worker_tile_result_memory_safe_limit))
+                    gpu_worker_tile_result_memory_safe_limit=gpu_worker_tile_result_memory_safe_limit,
+                    gpu_worker_tile_result_task_limit=gpu_worker_tile_result_task_limit)
             if (
                 gpu_worker_tile_result_memory_safe_limit is not None
                 and int(largest_tile_result) > int(gpu_worker_tile_result_memory_safe_limit)
@@ -5743,6 +5817,7 @@ def _main_impl() -> None:
         model_name_s = str(task['model_name'])
         tile_job = task['job']
         assert isinstance(tile_job, TileJob)
+        sweep_fanout_plan.observe_tile_task(task, stats)
         view_prediction_stats[str(view.summary_family)] = int(view_prediction_stats.get(str(view.summary_family), 0)) + int(stats.get('prediction_count', 0))
         expected_padding_count = int(_tile_task_azimuthal_padding_count(task))
         processed_padding_count = int(stats.get('azimuthal_padding_processed', 0) or 0)
@@ -6595,6 +6670,12 @@ def _main_impl() -> None:
         else:
             print('\n=== Final view union was assembled incrementally while inference was active ===')
 
+    # The count belongs to the exact packed output, before any global mutation.
+    packed_union_empty = (
+        packed_final_union is not None
+        and packed_final_union.volume is final_union_mm
+        and packed_final_union.foreground_voxels == 0
+    )
     reconciliation_report = None
     if reconciliation_settings.enabled:
         print('\n=== Reconciling independent source-space evidence layers ===')
@@ -6620,6 +6701,14 @@ def _main_impl() -> None:
                 workspace=temp_dir / 'reconciliation', assembled_union=original_union,
                 packed_union=packed_final_union,
                 publish_report=sweep_reconciliation_policy_stage is None)
+        packed_union_empty = (
+            packed_union_empty
+            and final_union_mm is original_union
+            and reconciliation_report['execution'].get('strategy') == 'reuse_assembled_union'
+            and reconciliation_report['execution'].get('count_source') in (
+                'packed_union_expansion', 'mixed_packed_union_count',
+            )
+        )
         if final_union_mm is not original_union:
             if streaming_final_union_holder.get(str(model_name)) is original_union:
                 streaming_final_union_holder[str(model_name)] = final_union_mm
@@ -6757,6 +6846,16 @@ def _main_impl() -> None:
             workers=int(tail_slice_workers),
             prefer_memory=True,
         )
+    # A nonidentity restore or any enabled mask-changing pass invalidates the
+    # empty proof. The final outputs only read the mask after this point.
+    final_mask_known_empty = (
+        packed_union_empty
+        and final_output_mask_mm is final_union_mm
+        and not args.enable_3d_void_fill
+        and int(args.centerline_filter_passes) <= 0
+        and not gaussian_smoothing_enabled
+        and int(args.keep_objects) <= 0
+    )
     final_output_ref: Optional[NrrdLayerRef] = None
     if bool(nrrd_layers_needed):
         # Materialize the final single-layer NRRD here; the sink writes it in the background
@@ -6776,6 +6875,7 @@ def _main_impl() -> None:
             # nothing mutates the final volume after this point (overlay/video
             # writers only read it), and it stays open until after layer_sink.wait — the
             # sink streams it directly instead of a store encode + read-back.
+            known_has_foreground=False if final_mask_known_empty else None,
             volume_is_immutable=True,
         )
         if final_output_ref is not None:
@@ -6826,7 +6926,7 @@ def _main_impl() -> None:
         mask_u8=final_output_mask_mm, out_dir=out_dir, stem=input_path.stem,
         fps=fps, downbin_specs=low_quality_downbin_specs, temp_dir=temp_dir,
         workers=tail_output_workers, show_progress=False, stage_mask=stage_low_quality_heatmap,
-        flat_output=sweep_branch is not None,
+        flat_output=sweep_branch is not None, mask_known_empty=final_mask_known_empty,
     )
     if low_quality_futures:
         final_paths.update(low_quality_paths)
@@ -7077,7 +7177,7 @@ def _main_impl() -> None:
                 ],
                 'processing_volume_mode': 'cube',
                 'streaming_preprocess': bool(preprocess_streaming_active),
-                'cube_t_axis_resize_backend': 'slab',
+                'cube_t_axis_resize_backend': source_resize_semantics,
                 'azimuthal_source_mode': 'texture_linear',
             },
             prediction_processing={

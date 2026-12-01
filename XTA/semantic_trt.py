@@ -28,6 +28,7 @@ class SemanticTrtBindingPlan:
     output_name: str
     input_shape: Tuple[int, int, int, int]
     output_shape: Tuple[int, int, int, int]
+    dynamic_batch: bool = False
 
 
 def _static_shape(engine: object, name: str, index: int) -> Tuple[int, ...]:
@@ -41,7 +42,7 @@ def _static_shape(engine: object, name: str, index: int) -> Tuple[int, ...]:
 def semantic_trt_binding_plan(
     backend: object, engine: object, *, batch: int, channels: int, out_size: int,
 ) -> SemanticTrtBindingPlan:
-    """Reject dynamic, class-map, and multi-output engines before consuming input."""
+    """Resolve one fixed raster and batch from a static or batch-only profile."""
     from .backprojection import _trt_binding_layout_for_backend
 
     names, input_name, output_names, indices = _trt_binding_layout_for_backend(backend, engine)
@@ -51,6 +52,34 @@ def semantic_trt_binding_plan(
     input_shape = _static_shape(engine, input_name, indices[input_name])
     output_shape = _static_shape(engine, output_name, indices[output_name])
     expected_input = (int(batch), int(channels), int(out_size), int(out_size))
+    dynamic_batch = input_shape == (-1, *expected_input[1:])
+    if dynamic_batch:
+        tensor_format = getattr(engine, 'get_tensor_format', None)
+        tensor_location = getattr(engine, 'get_tensor_location', None)
+        if not callable(tensor_format) or not callable(tensor_location):
+            raise ValueError('Semantic TensorRT dynamic bindings require named I/O layout metadata')
+        for name in names:
+            if (str(tensor_format(name)).rsplit('.', 1)[-1] != 'LINEAR'
+                    or str(tensor_location(name)).rsplit('.', 1)[-1] != 'DEVICE'):
+                raise ValueError('Semantic TensorRT dynamic bindings must be linear device tensors')
+        if callable(getattr(engine, 'get_tensor_profile_shape', None)):
+            profile = engine.get_tensor_profile_shape(input_name, 0)
+        elif callable(getattr(engine, 'get_profile_shape', None)):
+            profile = engine.get_profile_shape(0, indices[input_name])
+        else:
+            raise ValueError('Semantic TensorRT dynamic input has no verifiable batch profile')
+        if not profile or len(profile) != 3:
+            raise ValueError('Semantic TensorRT dynamic input has no valid batch profile')
+        minimum, optimum, maximum = (tuple(int(x) for x in shape) for shape in profile)
+        if (any(len(shape) != 4 or shape[1:] != expected_input[1:]
+                for shape in (minimum, optimum, maximum))
+                or not 1 <= minimum[0] <= optimum[0] <= maximum[0]
+                or not minimum[0] <= int(batch) <= maximum[0]):
+            raise ValueError(f'Semantic TensorRT input {expected_input} exceeds the engine batch profile')
+        if len(output_shape) != 4 or output_shape[0] != -1:
+            raise ValueError('Dynamic semantic TensorRT output must expose per-image raw logits')
+        input_shape = expected_input
+        output_shape = (int(batch), *output_shape[1:])
     if input_shape != expected_input:
         raise ValueError(
             f'Semantic TensorRT ring requires fixed input {expected_input}; got {input_shape}'
@@ -66,7 +95,7 @@ def semantic_trt_binding_plan(
         )
     return SemanticTrtBindingPlan(
         tuple(names), dict(indices), input_name, output_name,
-        expected_input, output_shape,
+        expected_input, output_shape, dynamic_batch,
     )
 
 
@@ -93,19 +122,15 @@ class SemanticTrtRingExecutor:
         *, slots: Optional[Sequence[object]] = None, capture_graphs: bool = True,
     ) -> None:
         import torch  # type: ignore
-        from .backprojection import _torch_dtype_for_trt_binding
+        from .backprojection import _engine_float_binding_dtype
 
         self.torch = torch
         self.backend = backend
         self.engine = engine
         self.plan = plan
         self.device = torch.device(str(getattr(backend, 'device', 'cuda:0')))
-        self.input_dtype = _torch_dtype_for_trt_binding(backend, engine, plan.input_name, torch)
-        self.output_dtype = _torch_dtype_for_trt_binding(backend, engine, plan.output_name, torch)
-        if self.input_dtype not in (torch.float16, torch.float32):
-            raise ValueError(f'Unsupported semantic TensorRT input dtype {self.input_dtype}')
-        if self.output_dtype not in (torch.float16, torch.float32):
-            raise ValueError(f'Raw semantic TensorRT logits must be floating-point; got {self.output_dtype}')
+        self.input_dtype = _engine_float_binding_dtype(engine, plan.input_name, torch)
+        self.output_dtype = _engine_float_binding_dtype(engine, plan.output_name, torch)
         self.slots = list(slots) if slots is not None else [
             _SemanticTrtSlot(torch, self.device, plan.input_shape, self.input_dtype)
             for _ in range(2)
@@ -194,6 +219,13 @@ class SemanticTrtRingExecutor:
                 slot.output = self.torch.empty(
                     self.plan.output_shape, dtype=self.output_dtype, device=slot.input.device,
                 )
+            if self.plan.dynamic_batch:
+                strides = getattr(context, 'get_tensor_strides', None)
+                if not callable(strides):
+                    raise RuntimeError('Semantic TensorRT dynamic context cannot report tensor strides')
+                for name, tensor in ((self.plan.input_name, slot.input), (self.plan.output_name, slot.output)):
+                    if tuple(strides(name)) != tuple(tensor.stride()):
+                        raise RuntimeError(f'Semantic TensorRT binding {name} has incompatible strides')
             if callable(getattr(context, 'set_tensor_address', None)) and callable(
                 getattr(context, 'execute_async_v3', None)
             ):
@@ -404,6 +436,7 @@ def try_semantic_trt_ring(
     consume_batch: Callable[[object, Tuple[object, ...], object], None],
     preflight_batch: Optional[Callable[[object, object], None]] = None,
     preflight_key: object = None,
+    consume_azimuthal_padding: bool = False,
 ) -> Optional[Dict[str, int]]:
     """Run fixed-shape raw semantic logits through a two-context TensorRT ring.
 
@@ -412,7 +445,8 @@ def try_semantic_trt_ring(
     """
     if not env_flag('YOLO_TTA_SEMANTIC_TRT_RING', True) or int(num_frames) <= 0:
         return _decline('disabled or empty source')
-    if getattr(source, 'azimuthal_padding_count', 0) or callable(
+    padding_count = int(getattr(source, 'azimuthal_padding_count', 0) or 0)
+    if (padding_count and not consume_azimuthal_padding) or callable(
         getattr(source, 'restore_prediction', None)
     ):
         return _decline('source has azimuthal padding or inverse replay')
@@ -421,8 +455,8 @@ def try_semantic_trt_ring(
     backend = getattr(predictor, 'model', None)
     from .backprojection import _trt_engine_from_autobackend
     engine = None if backend is None else _trt_engine_from_autobackend(backend)
-    if engine is None or bool(getattr(backend, 'dynamic', False)):
-        return _decline('backend has no TensorRT engine or uses dynamic bindings')
+    if engine is None:
+        return _decline('backend has no TensorRT engine')
     batch = int(getattr(cfg, 'batch', 1))
     channels = int(getattr(cfg, 'input_channels', 1))
     if int(getattr(source, 'bs', batch)) != batch:
@@ -459,8 +493,8 @@ def try_semantic_trt_ring(
                 cached.close()
                 cached = None
         if direct:
-            from .backprojection import _torch_dtype_for_trt_binding
-            dtype = _torch_dtype_for_trt_binding(backend, engine, plan.input_name, torch)
+            from .backprojection import _engine_float_binding_dtype
+            dtype = _engine_float_binding_dtype(engine, plan.input_name, torch)
             if cached is not None and cached.direct:
                 source._direct_ring = cached.slots
             direct_slots = source.prepare_direct_ring(input_dtype=dtype)
@@ -554,6 +588,7 @@ def try_semantic_trt_ring(
     pending = deque()
     batches = 0
     real_frames = 0
+    padding_frames = 0
     try:
         from .forward_replay import torch_replay_for_predictor
         replay_cache = torch_replay_for_predictor(predictor, cfg, 'gpu-semantic-trt-ring')
@@ -617,6 +652,8 @@ def try_semantic_trt_ring(
                 real_frames += sum(
                     spec is not None and not bool(spec.is_azimuthal_padding) for spec in specs
                 )
+                padding_frames += sum(spec is not None and bool(spec.is_azimuthal_padding)
+                                      for spec in specs)
                 if len(pending) == 2:
                     old_slot, old_specs = pending.popleft()
                     executor.post(old_slot, old_specs, consume_batch)
@@ -624,9 +661,10 @@ def try_semantic_trt_ring(
             slot, specs = pending.popleft()
             executor.post(slot, specs, consume_batch)
         executor.drain()
-        if real_frames != int(num_frames):
+        if real_frames != int(num_frames) or padding_frames != padding_count:
             raise RuntimeError(
-                f'Semantic TensorRT ring produced {real_frames}/{int(num_frames)} real frames'
+                f'Semantic TensorRT ring produced {real_frames}/{int(num_frames)} real '
+                f'and {padding_frames}/{padding_count} azimuthal padding frames'
             )
     except BaseException as exc:
         with _CACHE_LOCK:
@@ -670,6 +708,7 @@ def try_semantic_trt_ring(
         'semantic_trt_ring_used': 1,
         'semantic_trt_ring_batches': int(batches),
         'semantic_trt_ring_frames': int(real_frames),
+        'semantic_trt_ring_padding_frames': int(padding_frames),
         'semantic_trt_ring_cache_hit': int(cache_hit),
         'semantic_trt_ring_infer_graphs': int(captured_graphs),
     }

@@ -26,6 +26,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 import numpy as np
 
 from .file_hashing import sha256_file as _sha256_path
+from .lta_union_artifacts import ValidatedUnionArtifact, iter_union_crops
 from .lta_outputs import (
     LtaArtifactReceipt,
     LtaCheckpointArtifact,
@@ -404,6 +405,17 @@ def _parallel_apply_layer(
     workers: int,
     layer_id: str,
 ) -> None:
+    if isinstance(source, ValidatedUnionArtifact):
+        source.revalidate()
+        if operation is LtaRecompositionOp.SELECT:
+            destination.fill(0)
+        for frame, (top, left), crop in iter_union_crops(source):
+            output = destination[frame - source.frame_start, top:top + crop.shape[0], left:left + crop.shape[1]]
+            if operation is LtaRecompositionOp.SUBTRACT_FROM_PREVIOUS_CHECKPOINT:
+                output[crop.astype(bool, copy=False)] = 0
+            else:
+                np.bitwise_or(output, crop, out=output)
+        return
     source_array = np.asarray(source)
     slice_count = int(destination.shape[0])
 
@@ -437,6 +449,12 @@ def _parallel_apply_layer(
         desc=f"LTA terminal union: {layer_id}",
         show_progress=False,
     )
+
+
+def _layer_shape(volume):
+    if isinstance(volume, ValidatedUnionArtifact):
+        return volume.shape
+    return tuple(int(value) for value in np.asarray(volume).shape)
 
 
 def finalize_lta_native_union(
@@ -485,7 +503,7 @@ def finalize_lta_native_union(
         operation = LtaRecompositionOp.coerce(layer.recomposition_op)
         if operation is LtaRecompositionOp.NONE:
             continue
-        shape = tuple(int(value) for value in np.asarray(layer.volume).shape)
+        shape = _layer_shape(layer.volume)
         if len(shape) != 3 or any(value < 1 for value in shape):
             raise ValueError(
                 f"LTA layer {layer.layer_id!r} must have positive 3D TYX shape; got {shape}"
@@ -513,7 +531,7 @@ def finalize_lta_native_union(
         if layer.layer_id in protected_ids:
             raise ValueError(f"duplicate protected LTA layer_id {layer.layer_id!r}")
         protected_ids.add(layer.layer_id)
-        shape = tuple(int(value) for value in np.asarray(layer.volume).shape)
+        shape = _layer_shape(layer.volume)
         if shape != expected_shape:
             raise ValueError(
                 f"protected LTA layer {layer.layer_id!r} shape {shape} "

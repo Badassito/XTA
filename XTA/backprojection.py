@@ -900,6 +900,14 @@ def _torch_dtype_for_trt_binding(backend: object, engine: object, name: str, tor
     except Exception:
         return None
 
+def _engine_float_binding_dtype(engine: object, name: str, torch_mod: object) -> object:
+    """Read the I/O precision from TensorRT without consulting a wrapper's tensors."""
+    dtype = _torch_dtype_for_trt_binding(None, engine, name, torch_mod)
+    if dtype not in (torch_mod.float16, torch_mod.float32):
+        raise ValueError(f'TensorRT binding {name!r} does not declare supported FP16/FP32 I/O')
+    return dtype
+
+
 def _trt_binding_layout_for_backend(
     backend: object, engine: object,
 ) -> Tuple[List[str], str, List[str], Dict[str, int]]:
@@ -1094,7 +1102,7 @@ class _ResidentTensorRTRingExecutor:
         self.binding_names, self.input_name, self.output_names, self.binding_indices = self._binding_layout()
         if len(self.output_names) < 2:
             raise RuntimeError(f'TensorRT segmentation engine exposes only {len(self.output_names)} outputs')
-        input_dtype = _torch_dtype_for_trt_binding(backend, self.engine, self.input_name, torch)
+        input_dtype = _torch_dtype_for_trt_binding(None, self.engine, self.input_name, torch)
         if input_dtype not in (torch.float16, torch.float32):
             raise RuntimeError(
                 f'resident ring kernels do not support TensorRT input dtype {input_dtype}'
@@ -1272,7 +1280,7 @@ class _ResidentTensorRTRingExecutor:
         self._set_input_shape(context, slot)
         outputs: Dict[str, object] = {}
         for name in self.output_names:
-            dtype = _torch_dtype_for_trt_binding(self.backend, self.engine, name, torch)
+            dtype = _torch_dtype_for_trt_binding(None, self.engine, name, torch)
             if dtype is None:
                 raise RuntimeError(f'cannot resolve TensorRT dtype for {name!r}')
             outputs[name] = torch.empty(
@@ -2540,7 +2548,7 @@ def _try_resident_trt_ring_accumulate(
     try:
         import torch  # type: ignore
         _names, input_name, _outputs, _indices = _trt_binding_layout_for_backend(backend, trt_engine)
-        input_dtype = _torch_dtype_for_trt_binding(backend, trt_engine, input_name, torch)
+        input_dtype = _torch_dtype_for_trt_binding(None, trt_engine, input_name, torch)
         if input_dtype not in (torch.float16, torch.float32):
             raise RuntimeError(
                 f'resident ring cannot allocate unsupported TensorRT input dtype {input_dtype}'

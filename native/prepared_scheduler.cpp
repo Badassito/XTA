@@ -4,6 +4,9 @@
 #include <Python.h>
 #include <optional>
 #include <string_view>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 
 namespace {
 using namespace xta_scheduler;
@@ -55,6 +58,9 @@ public:
         auto value = PyLong_AsLongLong(at(i));
         if (PyErr_Occurred()) throw PythonError{};
         return value;
+    }
+    Id optional_number(int i) const {
+        return i < PyTuple_GET_SIZE(args_) ? number(i) : 0;
     }
     std::string_view bytes(int i) const {
         char *data;
@@ -108,7 +114,8 @@ PyObject *configure(Args a) {
     auto &owner = a.owner();
     Id bytes = a.number(1), tickets = a.number(2), inference = a.number(3);
     Id window = a.number(4), pressure = a.number(5);
-    owner.configure<ContentionAwareLock>(bytes, tickets, inference, window, pressure);
+    Id file_results = a.optional_number(6);
+    owner.configure<ContentionAwareLock>(bytes, tickets, inference, window, pressure, file_results);
     return none();
 }
 PyObject *configure_tile_results(Args a) {
@@ -131,9 +138,10 @@ PyObject *register_worker(Args a) {
     WSAPROTOCOL_INFOW info{};
     require(WSADuplicateSocketW(static_cast<Socket>(handle), GetCurrentProcessId(), &info) == 0,
             "failed to duplicate scheduler socket");
-    auto socket = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0, WSA_FLAG_OVERLAPPED);
+    auto socket = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
+                             WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
 #else
-    auto socket = dup(static_cast<Socket>(handle));
+    auto socket = fcntl(static_cast<Socket>(handle), F_DUPFD_CLOEXEC, 0);
 #endif
     require(socket != invalid_socket, "failed to acquire scheduler socket");
     native_call([&] { owner.add_worker(id, epoch, pid, kinds, window, socket, device); });
@@ -146,9 +154,9 @@ PyObject *declare_parent(Args a) {
     bool oversize = a.number(7) != 0;
     Id pressure = a.number(8);
     bool descriptor_only = a.number(9) != 0;
-    Id reserve = a.number(10);
+    Id reserve = a.number(10), file_results = a.optional_number(11);
     return number(owner.declare_parent<ContentionAwareLock>(
-        id, count, bytes, priority, exclusive, headroom, oversize, pressure, descriptor_only, reserve));
+        id, count, bytes, priority, exclusive, headroom, oversize, pressure, descriptor_only, reserve, file_results));
 }
 PyObject *declare_tile_result(Args a) {
     auto &owner = a.owner();
@@ -333,7 +341,8 @@ PyModuleDef module = {PyModuleDef_HEAD_INIT, "_prepared_scheduler",
 } // namespace
 PyMODINIT_FUNC PyInit__prepared_scheduler() {
     auto *result = PyModule_Create(&module);
-    if (result && PyModule_AddIntConstant(result, "ABI_VERSION", 1) < 0) {
+    if (result && (PyModule_AddIntConstant(result, "ABI_VERSION", 1) < 0 ||
+                   PyModule_AddIntConstant(result, "FILE_RESULT_ESCROW", 1) < 0)) {
         Py_DECREF(result);
         return nullptr;
     }

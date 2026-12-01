@@ -193,6 +193,11 @@ def test_annotated_source_uses_metadata_key_but_cpu_augmentation_hashes_pixels(t
     logical = cache.input_key(pixels, source=source, batch_index=0)
     changed = pixels + np.float32(1)
     assert cache.input_key(changed, source=source, batch_index=0) == logical
+    from XTA.media import GRAY8_T_RESIZE_SEMANTICS
+
+    bind_worker_replay_source(source, {**task, 'gray8_t_resize_semantics': GRAY8_T_RESIZE_SEMANTICS},
+                              'openvino_cpu')
+    assert cache.input_key(pixels, source=source, batch_index=0) != logical
     augmented = CpuPolicyBatchSource([], [], None, [], None)
     assert cache.input_key(changed, source=augmented, batch_index=0) != cache.input_key(
         pixels, source=augmented, batch_index=0,

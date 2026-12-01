@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 import shutil
 from pathlib import Path
 import subprocess
@@ -136,6 +138,7 @@ def test_installed_wheel_imports_required_native_scheduler(distributions):
     run([sys.executable, '-X', 'utf8', '-B', '-I', '-c',
          'from pathlib import Path; import sys; '
          f'root = Path({str(installed)!r}); sys.path.insert(0, str(root)); '
+         'from XTA.native_scheduler import require_native_scheduler; require_native_scheduler(); '
          'from XTA import _prepared_scheduler as native; '
          f'assert Path(native.__file__).resolve() == root / "XTA" / {extension!r}; '
          'assert "torch" not in sys.modules and "cupy" not in sys.modules'],
@@ -184,6 +187,54 @@ def test_source_loads_prebuilt_cpu_kernels_from_foreign_workdir(distributions):
          'assert not {"torch", "cupy", "numba", "XTA._prepared_scheduler"}.intersection(sys.modules)'],
         cwd=workspace, log='source-native-cpu-no-build.log')
 
+
+def test_source_copy_loads_both_bundled_native_extensions_without_compiling(distributions):
+    from XTA import native_cpu_build as cpu, native_scheduler_build as scheduler
+
+    _, members, _, installed, workspace, run = distributions
+    source = workspace / 'source-with-cache'
+    for name, data in members.items():
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    relative_binaries = {}
+    for kind, build, identity in (('cpu', cpu, cpu._identity()),
+                                  ('scheduler', scheduler, scheduler._build_identity())):
+        destination = build._destination(source / 'build' / 'native' / f'native-{kind}', identity)
+        installed_binary = Path(identity['filename'])
+        if kind == 'scheduler':
+            installed_binary = Path('XTA') / installed_binary
+        binary = destination / installed_binary
+        binary.parent.mkdir(parents=True)
+        shutil.copyfile(installed / installed_binary, binary)
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        (destination / build._RECEIPT).write_text(
+            json.dumps({**identity, 'binary_sha256': digest}), encoding='utf-8')
+        relative_binaries[kind] = binary.relative_to(source).as_posix()
+
+    # An in-tree module should never shadow the source-checked cache.
+    (source / 'XTA' / '_prepared_scheduler.py').write_text(
+        'raise AssertionError("unexpected in-tree scheduler import")\n', encoding='utf-8')
+    relocated = workspace / 'relocated-with-cache'
+    shutil.copytree(source, relocated)
+    run([sys.executable, '-B', '-I', '-c', f'''
+import os, subprocess, sys
+from pathlib import Path
+root = Path({str(relocated)!r})
+sys.path.insert(0, str(root))
+for key in ('XTA_NATIVE_CPU_ARTIFACTS', 'XTA_NATIVE_CPU_BINARY',
+            'XTA_NATIVE_SCHEDULER_CACHE', 'XTA_NATIVE_SCHEDULER_BINARY'):
+    os.environ.pop(key, None)
+def reject_compiler(*args, **kwargs):
+    raise AssertionError('unexpected compiler process')
+subprocess.Popen = reject_compiler
+from XTA.native_cpu import load_native_cpu
+from XTA.native_scheduler import require_native_scheduler
+require_native_scheduler()
+assert Path(load_native_cpu().__file__).resolve() == root / {relative_binaries['cpu']!r}
+assert Path(sys.modules['XTA._prepared_scheduler'].__file__).resolve() == root / {relative_binaries['scheduler']!r}
+'''], cwd=workspace, log='relocated-bundled-native-no-build.log')
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX render workers use fork")

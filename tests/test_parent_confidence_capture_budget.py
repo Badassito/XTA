@@ -89,7 +89,7 @@ def test_absent_capture_plan_preserves_unwrapped_prepare_contract():
 @pytest.mark.parametrize('view_name,interpolate,expected', [
     ('transverse', False, 2*GIB), ('transverse', True, 2*600+4*GIB),
     ('tilted_sagittal', False, 900+4*GIB),
-    ('azimuthal_tilted_coronal', True, 900+4*GIB),
+    ('azimuthal_tilted_coronal', True, 2*600+4*GIB),
 ])
 def test_actual_and_policy_reservations_share_exact_workspace_charge(view_name, interpolate, expected):
     view = SimpleNamespace(name=view_name)

@@ -131,14 +131,15 @@ def cutoffs_for_task(task, cfg, backend=None):
 
 
 def begin_task_fanout(task, cfg, *, backend, expected_frames, padding_count=0,
-                      native_shape, identity=None, root=None, scalar_owned_cutoff=None):
+                      native_shape, identity=None, root=None, scalar_owned_cutoff=None,
+                      product_name=None):
     cuts = cutoffs_for_task(task, cfg, backend)
     if not cuts:
         return None
     model, view = _names(task, cfg)
     if identity is None:
         identity=task.get('sweep_fanout_identity')
-    return NativeTaskFanoutWriter(_root(root), model, view, native_shape, cuts,
+    return NativeTaskFanoutWriter(_root(root), model, view if product_name is None else product_name, native_shape, cuts,
         frame_start=int(task.get('slice_start', 0)), expected_frames=expected_frames,
         padding_count=padding_count, backend=backend, identity=identity,
         scalar_owned_cutoff=scalar_owned_cutoff)
@@ -169,8 +170,6 @@ class NativeTaskFanoutWriter:
         self.start, self.count, self.padding = int(frame_start), int(expected_frames), int(padding_count)
         if self.count < 0 or self.padding < 0 or self.count + self.padding <= 0 or not 0 <= self.start <= self.start + self.count <= self.shape[0]:
             raise ValueError('Invalid native fanout task frame range')
-        if scalar_owned_cutoff is not None and self.padding:
-            raise ValueError('Scalar-owned staging currently requires a real-frame-only task')
         self.product = _product(model_name, view_name, self.shape, identity)
         self.backend = str(backend)
         self.width = self.count + self.padding
@@ -202,8 +201,15 @@ class NativeTaskFanoutWriter:
         try:
             self._fund(int(self.index.nbytes) + 4096)
             self._stream = (self.path / 'payload.bin').open('wb', buffering=1024*1024)
-        except BaseException:
-            self.path.rmdir()
+        except BaseException as error:
+            try:
+                (self.path / 'payload.bin').unlink(missing_ok=True)
+                self.path.rmdir()
+                if self._reserved:
+                    _quota(self.root, self.key, 0)
+            except Exception as cleanup:
+                if hasattr(error, 'add_note'):
+                    error.add_note(f'Failed to roll back native journal admission for {self.path}: {cleanup}')
             raise
 
     def _fund(self, needed):
@@ -264,10 +270,20 @@ class NativeTaskFanoutWriter:
             self._encoder_jobs.append((job, nbytes))
             self._encoder_pending_bytes += nbytes
             if self._encoder_thread is None:
-                thread = threading.Thread(target=self._encoder_main, daemon=True,
-                                          name='xta-native-fanout-encoder')
+                try:
+                    thread = threading.Thread(target=self._encoder_main, daemon=True,
+                                              name='xta-native-fanout-encoder')
+                    thread.start()
+                except BaseException:
+                    # The encoder cannot see this job while we hold cond. A
+                    # failed start must leave an empty queue for finish/abort,
+                    # even if the just-started thread is already waiting here.
+                    self._encoder_jobs.pop()
+                    self._encoder_pending_bytes -= nbytes
+                    self._encoder_error = RuntimeError('Native fanout encoder failed to start')
+                    cond.notify_all()
+                    raise
                 self._encoder_thread = thread
-                thread.start()
             else:
                 cond.notify_all()
 
@@ -303,6 +319,12 @@ class NativeTaskFanoutWriter:
             source = self.index[source_position, source_slot]
             if source['state'] not in (1, 2):
                 raise ValueError('Native alias source is not complete')
+            # The source's metadata is final now. Another queued alias can inherit
+            # these counts even when the producer created the entire chain first.
+            if predictions is None:
+                predictions = int(source['predictions'])
+            if present is None:
+                present = int(source['frames_with_predictions'])
             self.index[position, slot] = source
             destination = self.index[position, slot]
             destination['frame'] = frame
@@ -452,9 +474,11 @@ class NativeTaskFanoutWriter:
             # A reserved (3) source is still queued for the FIFO encoder.
             queued=self._encoder_jobs is not None and source['state']==3
             if source['state'] not in (1,2) and not queued:raise ValueError('Native alias source is not complete')
-            predictions=int(source['predictions']) if prediction_count is None else int(prediction_count)
-            present=int(source['frames_with_predictions']) if frames_with_predictions is None else int(frames_with_predictions)
-            if predictions<0 or present not in (0,1):raise ValueError('Invalid native alias prediction statistics')
+            predictions=None if prediction_count is None else int(prediction_count)
+            present=None if frames_with_predictions is None else int(frames_with_predictions)
+            if ((predictions is not None and predictions < 0)
+                    or (present is not None and present not in (0, 1))):
+                raise ValueError('Invalid native alias prediction statistics')
             if self._encoder_jobs is not None:
                 destination['state']=3
                 self._metrics['alias_frames']+=1
@@ -464,7 +488,10 @@ class NativeTaskFanoutWriter:
             self.index[self._cut[cutoff],int(frame_index)-self.start]=source
             destination=self.index[self._cut[cutoff],int(frame_index)-self.start]
             destination['frame']=int(frame_index)
-            destination['predictions'],destination['frames_with_predictions']=predictions,present
+            if predictions is not None:
+                destination['predictions'] = predictions
+            if present is not None:
+                destination['frames_with_predictions'] = present
             self._metrics['alias_frames']+=1
 
     def put_empty_range(self,cutoff,frame_start,frame_stop,*,score_lane=False,
@@ -505,6 +532,21 @@ class NativeTaskFanoutWriter:
             rows['frame']=np.arange(first,stop,dtype=np.uint32)
             rows['predictions'],rows['frames_with_predictions']=counts,present
             rows['state']=4
+
+    def put_scalar_owned_padding(self, cutoff, frame, ordinal):
+        # Complete a seam slot whose pixels belong to the scalar accumulator.
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('Native fanout writer is closed')
+            if (cutoff != self.scalar_owned_cutoff or not 0 <= frame < self.shape[0]
+                    or not 0 <= ordinal < self.padding):
+                raise ValueError('Scalar-owned seam frame differs from its explicit floor or lease')
+            row = self.index[self._cut[cutoff], self.count + ordinal]
+            if row['state']:
+                raise SweepViewIntegrityError('Duplicate scalar-owned seam frame')
+            row['frame'] = frame
+            row['padding'] = 1
+            row['state'] = 4
 
     def _metadata(self, status, reason=''):
         return dict(schema=SCHEMA, status=status, reason=str(reason), product=self.product,

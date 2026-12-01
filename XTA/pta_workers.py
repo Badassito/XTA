@@ -100,6 +100,7 @@ class PreparedRenderVolume(Protocol):
     """Structural parent-side input consumed by :meth:`install_phase`."""
 
     src: _StemmedSource
+    label_enabled: bool
     plans: Sequence[RenderPlan]
     volume_for_render: np.ndarray
     mask_for_render: np.ndarray
@@ -3621,9 +3622,12 @@ def _worker_volume_arrays(payload: Mapping[str, object]) -> Tuple[np.ndarray, np
     state = _WORKER_GEN_CACHE.get(gen)
     if state is None:
         volume_shm = _attach_shm_untracked(str(payload["volume_shm"]))
-        mask_shm = _attach_shm_untracked(str(payload["mask_shm"]))
+        mask_shm = (_attach_shm_untracked(str(payload["mask_shm"]))
+                    if payload["mask_shm"] is not None else None)
         volume = np.ndarray(tuple(int(x) for x in payload["volume_shape"]), dtype=np.uint8, buffer=volume_shm.buf)  # type: ignore[arg-type]
-        mask = np.ndarray(tuple(int(x) for x in payload["mask_shape"]), dtype=np.uint8, buffer=mask_shm.buf)  # type: ignore[arg-type]
+        mask_shape = tuple(int(x) for x in payload["mask_shape"])
+        mask = (np.ndarray(mask_shape, dtype=np.uint8, buffer=mask_shm.buf)
+                if mask_shm is not None else np.broadcast_to(np.uint8(0), mask_shape))
         coverage_shm = (
             _attach_shm_untracked(str(payload["semantic_coverage_shm"]))
             if payload.get("semantic_coverage_shm") is not None else None
@@ -3638,8 +3642,7 @@ def _worker_volume_arrays(payload: Mapping[str, object]) -> Tuple[np.ndarray, np
                                     buffer=native_shm.buf) if native_shm is not None else None)
         state = {"volume": volume, "mask": mask, "semantic_coverage": coverage,
                  "native_intensity": native_volume,
-                 "shms": [volume_shm, mask_shm] + ([coverage_shm] if coverage_shm is not None else [])
-                         + ([native_shm] if native_shm is not None else [])}
+                 "shms": [shm for shm in (volume_shm, mask_shm, coverage_shm, native_shm) if shm is not None]}
         if native_volume is not None:
             _WORKER_NATIVE_INTENSITY_BY_POINTER[int(volume.__array_interface__['data'][0])] = (
                 native_volume, int(volume.shape[0]))
@@ -3862,14 +3865,14 @@ class PersistentRenderPool:
                 "semantic_coverage": prep.semantic_coverage_for_render,
             }
             return RenderPhaseHandle("", 0, None, list(tasks), payload)
-        if prep.volume_render_block is None or prep.mask_render_block is None:
+        if prep.volume_render_block is None or (prep.mask_render_block is None and getattr(prep, "label_enabled", True)):
             raise RuntimeError(f"{prep.src.stem}: process render backend requires shared-memory volume/mask blocks")
         payload = {
             "gen": int(gen),
             "stem": str(prep.src.stem),
             "volume_shm": prep.volume_render_block.name,
             "volume_shape": tuple(int(x) for x in prep.volume_for_render.shape),
-            "mask_shm": prep.mask_render_block.name,
+            "mask_shm": prep.mask_render_block.name if prep.mask_render_block is not None else None,
             "mask_shape": tuple(int(x) for x in prep.mask_for_render.shape),
             "semantic_coverage_shm": (
                 prep.semantic_coverage_render_block.name

@@ -1,5 +1,6 @@
 """CPU-only qualification of sparse raw packets; no CUDA context required."""
 import json
+import os
 import numpy as np
 import pytest
 
@@ -243,3 +244,75 @@ def test_floor_zero_all_anchor_dense_fallback_precedes_candidate_gather(monkeypa
     else:
         monkeypatch.setattr(np,'argwhere',lambda *a,**k: (_ for _ in ()).throw(AssertionError('must skip candidate gather')))
     assert pack_instance_packet(head,proto,floor_hundredths=0,input_shape_hw=(32,48)) is None
+
+
+
+@pytest.mark.parametrize('dtype', ['float16', 'float32'])
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    os.environ.get('XTA_TEST_NATIVE_FANOUT_CUDA') != '1', reason='explicit GPU qualification'))])
+def test_clipped_degenerate_boxes_and_host_header_match_sparse_packet(dtype, device):
+    torch = pytest.importorskip('torch')
+    head, proto = fixture(dtype, batch=3)
+    head[:, :4, 1] = [1000, 13, 2, 4]   # collapses only the x interval
+    head[:, :4, 7] = [18, -1000, 4, 2]   # collapses only the y interval
+    head[1, :4, 29] = [-1000, -1000, 3, 8]
+    head[2, :4, 103] = [0, 0, 0, 0]      # zero-size input still has a retained halo
+    args = dict(floor_hundredths=20, input_shape_hw=(32, 48))
+    expected = pack_instance_packet(head, proto, **args)
+    head_t, proto_t = (torch.from_numpy(value).to(device) for value in (head, proto))
+    public = pack_instance_packet(head_t, proto_t, **args)
+    stored = pack_instance_packet(head_t, proto_t, **args, host_header=True)
+    assert public is not None and stored is not None
+    assert all(value.device == head_t.device for value in public)
+    assert stored[0].device.type == 'cpu' and stored[0].dtype == torch.uint8
+    assert all(value.device == head_t.device for value in stored[1:])
+    for default, host_only, oracle in zip(public, stored, expected, strict=True):
+        assert default.cpu().numpy().tobytes() == host_only.cpu().numpy().tobytes() == oracle.tobytes()
+    for original, decoded in zip(unpack_instance_packet(public),
+                                 unpack_instance_packet(tuple(value.cpu().numpy() for value in stored), device=device)):
+        assert original.stride() == decoded.stride() and torch.equal(original, decoded)
+
+
+@pytest.mark.parametrize('support', ['candidate_boxes', 'full'])
+@pytest.mark.parametrize('box', [[float('nan'), 0., 1., 1.], [0., 0., -1., 1.],
+                                [0., 0., 0., float('inf')]])
+def test_combined_box_validation_rejects_invalid_geometry(support, box):
+    torch = pytest.importorskip('torch')
+    head, proto = fixture(batch=1)
+    head[0, :4, 7] = box
+    assert pack_instance_packet(torch.from_numpy(head), torch.from_numpy(proto), floor_hundredths=20,
+                                input_shape_hw=(32, 48), proto_support=support) is None
+
+
+def test_storage_host_header_keeps_serialized_packet_bytes(tmp_path, monkeypatch):
+    from XTA.forward_replay import replay_for_model
+    torch = pytest.importorskip('torch')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_FLOOR_HUNDREDTHS', '20')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_CACHE_GIB', '.01')
+    args = dict(input_shape_hw=(32, 48), proto_support='candidate_boxes')
+    arrays = tuple(torch.from_numpy(value) for value in fixture())
+    legacy_packet = pack_instance_packet(*arrays, floor_hundredths=20, **args)
+    assert legacy_packet is not None
+    key = 'f' * 64
+    model = tmp_path / 'fixture.pt'
+    model.write_bytes(b'immutable model identity')
+
+    def make_cache(name):
+        monkeypatch.setenv('XTA_YOLO_SWEEP_CACHE_DIR', str(tmp_path / name))
+        return replay_for_model([model], backend='gpu-segmentation-direct', settings={})
+
+    legacy, current = make_cache('legacy'), make_cache('current')
+    assert legacy is not None and current is not None
+    assert legacy.store(key, legacy_packet)
+    submit = current.store
+    seen = []
+
+    def capture(packet_key, packet):
+        seen.append(packet[0].device.type)
+        return submit(packet_key, packet)
+
+    monkeypatch.setattr(current, 'store', capture)
+    assert current.store_instance(key, arrays, **args) and seen == ['cpu']
+    assert legacy._packet_path(key).read_bytes() == current._packet_path(key).read_bytes()
+    for old, new in zip(legacy.load_tensors(key, device='cpu'), current.load_tensors(key, device='cpu')):
+        assert torch.equal(old, new) and old.stride() == new.stride()

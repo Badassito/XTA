@@ -52,9 +52,9 @@ def test_streaming_full_halo_large_leak_rejects_original_run_without_contaminati
     bundle,good=tiled_bundle(tmp_path,halo_leak="large")
     assert np.array_equal(bundle.raw_mask("F",2),good[2])
     assert bundle.halo_union_mask("F",2)[0,7]
-    receipt=select_sam_proposals(bundle)
-    assert receipt["resolved_policy"]["version"]==5
-    assert receipt["policy_name"]=="sam_conservative_tiled_guarded_rescue_v5"
+    receipt=select_sam_proposals(bundle, {"sam_bridge_policy":{"version":3}})
+    assert receipt["resolved_policy"]["version"]==3
+    assert receipt["policy_name"]=="sam_conservative_tiled_v3"
     assert receipt["selected_run_ids"]==[]
     metrics=receipt["run_receipts"]["F"]["measurements"]
     assert metrics["first_observed_violation"] is None
@@ -66,7 +66,7 @@ def test_streaming_full_halo_large_leak_rejects_original_run_without_contaminati
 
 def test_small_discarded_halo_dot_filtered_but_recorded_while_core_is_selected(tmp_path):
     bundle,good=tiled_bundle(tmp_path,halo_leak="dot")
-    receipt=select_sam_proposals(bundle)
+    receipt=select_sam_proposals(bundle, {"sam_bridge_policy":{"version":3}})
     assert receipt["selected_run_ids"]==["F"]
     metrics=receipt["run_receipts"]["F"]["measurements"]
     assert metrics["tile_halo_containment"][2]["raw_outside"]==1
@@ -101,7 +101,7 @@ def test_attempted_tile_suffix_missing_is_not_successful_empty_evidence(tmp_path
 def test_tiled_version2_policy_is_rejected_and_replay_uses_saved_mode(tmp_path,monkeypatch):
     bundle,_=tiled_bundle(tmp_path)
     monkeypatch.setenv("YOLO_TTA_SAM_CROP_MODE","whole")
-    assert select_sam_proposals(bundle)["resolved_policy"]["version"]==5
+    assert select_sam_proposals(bundle, {"sam_bridge_policy":{"version":3}})["resolved_policy"]["version"]==3
     with pytest.raises(ValueError,match="incompatible"):
         select_sam_proposals(bundle,{"sam_bridge_policy":{"version":2}})
     with pytest.raises(ValueError,match="incompatible"):
@@ -116,7 +116,7 @@ def test_portable_tile_masks_survive_export_with_exact_overlap_and_coverage(tmp_
     assert np.array_equal(reopened.raw_mask("F",2),good[2])
     assert reopened.tile_raw_mask("F","right",2)[0,1]
     assert reopened.availability_mask("F",2).all()
-    assert select_sam_proposals(reopened)["selected_run_ids"]==["F"]
+    assert select_sam_proposals(reopened, {"sam_bridge_policy":{"version":3}})["selected_run_ids"]==["F"]
 
 
 def test_unfinalized_streamed_tiles_are_retained_only_in_incomplete_publication(tmp_path):
@@ -132,4 +132,4 @@ def test_unfinalized_streamed_tiles_are_retained_only_in_incomplete_publication(
     tile=bundle.unfinalized_tile_runs["pending"]["whole"]
     assert np.array_equal(bundle.mask(tile["raw_mask_keys"]["2"]),raw[2])
     with pytest.raises(ValueError,match="publication is incomplete"):
-        select_sam_proposals(bundle)
+        select_sam_proposals(bundle, {"sam_bridge_policy":{"version":3}})

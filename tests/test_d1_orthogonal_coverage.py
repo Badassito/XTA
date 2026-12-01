@@ -46,12 +46,18 @@ def cpu_launch(_grid,_block,args,**_kwargs):
 
 
 @pytest.mark.parametrize('base,frames',[('transverse',17),('sagittal',25),('coronal',27)])
-def test_out_of_order_chunks_publish_only_after_all_required_input_and_match_cvol(tmp_path,base,frames):
+@pytest.mark.parametrize('foreground', ['every_chunk', 'first_arrival', 'empty'])
+def test_out_of_order_chunks_publish_only_after_all_required_input_and_match_cvol(tmp_path, base, frames, foreground):
     view=view_for(base,frames)
     source=np.zeros((frames,17,17),np.uint8)
-    source[:,6:11,7:12]=1;source[0,0,0]=1;source[-1,-1,-1]=1
+    if foreground == 'every_chunk':
+        source[:,6:11,7:12]=1;source[0,0,0]=1;source[-1,-1,-1]=1
+    elif foreground == 'first_arrival':
+        source[frames//3, 6:11, 7:12] = 1
     shape=(13,25,27)
-    words=HostWords(np.zeros((int(np.prod(shape))+31)//32,np.uint32))
+    bitset_word_count = (int(np.prod(shape)) + 31) // 32
+    words = HostWords(np.zeros(bitset_word_count, np.uint32))
+    words.cpu = mock.Mock(wraps=words.cpu)
     state=cuda_d1._D1WorkerViewState(('fixture',base),view,shape,words,np.zeros(frames,bool),
         tmp_path/'source.cvol',0.)
     stream=SimpleNamespace(synchronize=mock.Mock())
@@ -59,10 +65,12 @@ def test_out_of_order_chunks_publish_only_after_all_required_input_and_match_cvo
         cuda=SimpleNamespace(get_current_stream=lambda:stream))
     kernels=SimpleNamespace(cp=cp,d1_orthogonal_coverage_to_bits=cpu_launch)
     published=[]
-    def publish(*,words,state):
+    def publish(*, words, state, proven_empty=False):
         assert state.coverage.all()
-        result=cuda_d1._d1_finalize_bitset_layer(words=words.copy(),output_shape=shape,
-            store_dir=state.store_dir,model_name='fixture',view=view,projection_kind=state.projection_kind)
+        assert proven_empty == (foreground == 'empty')
+        result=cuda_d1._d1_finalize_bitset_layer(words=None if words is None else words.copy(),output_shape=shape,
+            store_dir=state.store_dir,model_name='fixture',view=view,projection_kind=state.projection_kind,
+            proven_empty=proven_empty)
         published.append(result)
         future=Future();future.set_result(result);return future
     cuts=(0,frames//3,2*frames//3,frames)
@@ -84,6 +92,8 @@ def test_out_of_order_chunks_publish_only_after_all_required_input_and_match_cvo
             assert accumulator.union_dev is None
             assert bool(published)==(ordinal==len(chunks)-1)
     assert result['d1_view_complete'] and len(published)==1
+    assert result['d1_bitset_words'] == bitset_word_count
+    assert words.cpu.call_count == (0 if foreground == 'empty' else 1)
     store=RawBBoxMaskStore.open(state.store_dir)
     try:
         actual=np.stack([store.decode_slice(z,dtype=np.uint8) for z in range(shape[0])])

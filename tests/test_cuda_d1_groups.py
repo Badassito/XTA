@@ -64,3 +64,41 @@ class D1GroupProtocolTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_host_reduction_releases_all_mappings_retained_by_a_failure(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import weakref
+
+    import numpy as np
+    import pytest
+    from XTA import cuda_d1
+
+    artifacts = []
+    for index, values in enumerate(([1, 4], [2, 8], [16, 32])):
+        path = tmp_path / f'partial-{index}'
+        np.asarray(values, dtype=np.uint32).tofile(path)
+        artifacts.append(SimpleNamespace(transport='host_path', host_path=path, word_count=2))
+    original = np.memmap
+    references = []
+
+    def open_partial(*args, **kwargs):
+        mapping = original(*args, **kwargs)
+        references.append(weakref.ref(mapping._mmap))
+        return mapping
+
+    def failed_merge(_destination, _derived_source, *, out):
+        raise RuntimeError('injected partial reduction failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cuda_d1.np, 'memmap', open_partial)
+        patch.setattr(cuda_d1.np, 'bitwise_or', failed_merge)
+        with pytest.raises(RuntimeError, match='injected partial reduction failure') as failure:
+            cuda_d1._d1_reduce_host_path_partials(artifacts)
+        assert failure.value.__traceback__ is not None
+        assert len(references) == 3 and all(reference() is None for reference in references)
+
+    destination = cuda_d1._d1_reduce_host_path_partials(artifacts)
+    np.testing.assert_array_equal(destination, [19, 44])
+    np.testing.assert_array_equal(np.fromfile(artifacts[0].host_path, dtype=np.uint32), [19, 44])

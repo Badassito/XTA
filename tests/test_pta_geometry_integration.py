@@ -1030,7 +1030,7 @@ class PtaGeometryIntegrationTests(unittest.TestCase):
             effective_volume_class="fully_labeled",
             label_source="nrrd",
             label_enabled=True,
-            source_shape=(3, 4, 5),
+            source_shape=(3, 5, 5),
             processing_shape=(5, 5, 5),
             fps=30.0,
             input_start_index=None,
@@ -1155,6 +1155,8 @@ class PtaGeometryIntegrationTests(unittest.TestCase):
         self.assertEqual(voxel["volumes"][0]["final_foreground_voxel_count"], 8)
         self.assertEqual(voxel["volumes"][0]["final_stage"],
                          "after_native_mask_preprocessing_before_cube_resize_and_anchor_repair")
+        self.assertEqual(manifest["volumes"][0]["host_cube_intensity_resize"],
+                         pta.shared_media.GRAY8_T_RESIZE_SEMANTICS)
         self.assertEqual(manifest["volumes"][0]["3d_void_fill_preprocessing"],
                          {"added_voxels": 1, "background_connectivity": 6})
         self.assertTrue(manifest["resolved_configuration"]["preprocessing"]["3d_void_fill"])

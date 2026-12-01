@@ -19,6 +19,7 @@ ABI_VERSION = 1
 BINARY_ENV = "XTA_NATIVE_CPU_BINARY"
 ARTIFACTS_ENV = "XTA_NATIVE_CPU_ARTIFACTS"
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
+_BUNDLED_CACHE = Path("build/native")
 _RECEIPT = "native_cpu_build.json"
 _REGISTRY = "native/cpu_domains.inc"
 _BUILD_RECIPES = ["setup.py", "pyproject.toml", "XTA/native_cpu_build.py"]
@@ -126,18 +127,30 @@ def _identity(source_sha256: str | None = None) -> dict:
     }
 
 
+def _checked_artifact_path(path: Path) -> Path:
+    requested = path.expanduser().absolute()
+    resolved = requested.resolve()
+    bundled = SOURCE_ROOT / _BUNDLED_CACHE
+    if not resolved.is_relative_to(bundled) and (
+        requested.is_relative_to(bundled) or resolved.is_relative_to(SOURCE_ROOT)
+    ):
+        raise ValueError(f"Cache paths must stay in build/native or outside the XTA checkout: {requested}")
+    return resolved
+
+
+def _user_artifacts_root() -> Path:
+    if os.name == "nt":
+        return Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "XTA" / "native-cpu"
+    return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "xta" / "native-cpu"
+
+
 def _artifacts_root(artifacts_dir: str | Path | None = None) -> Path:
     configured = artifacts_dir if artifacts_dir is not None else os.environ.get(ARTIFACTS_ENV)
-    if configured:
-        root = Path(configured)
-    elif os.name == "nt":
-        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "XTA" / "native-cpu"
-    else:
-        root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "xta" / "native-cpu"
-    root = root.expanduser().resolve()
-    if root.is_relative_to(SOURCE_ROOT):
-        raise NativeCpuBuildError(f"{ARTIFACTS_ENV} must point outside the XTA checkout: {root}")
-    return root
+    path = Path(configured) if configured else SOURCE_ROOT / _BUNDLED_CACHE / "native-cpu"
+    try:
+        return _checked_artifact_path(path)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise NativeCpuBuildError(f"Invalid {ARTIFACTS_ENV} directory: {error}") from error
 
 
 def _destination(root: Path, identity: dict) -> Path:
@@ -152,15 +165,16 @@ class CpuArtifact:
 
 
 def _validated_binary(path: Path, identity: dict) -> CpuArtifact:
-    path = path.resolve()
     try:
-        if path.is_relative_to(SOURCE_ROOT) or path.name != identity["filename"]:
-            raise ValueError("unexpected extension path or CPython ABI filename")
-        receipt = json.loads((path.parent / _RECEIPT).read_text(encoding="utf-8"))
+        path = _checked_artifact_path(path)
+        if path.name != identity["filename"]:
+            raise ValueError("unexpected CPython ABI filename")
+        receipt_path = _checked_artifact_path(path.parent / _RECEIPT)
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         digest = binary_sha256(path)
         if receipt != {**identity, "binary_sha256": digest}:
             raise ValueError("source, ABI or extension digest changed")
-    except (OSError, ValueError) as error:
+    except (OSError, RuntimeError, ValueError) as error:
         raise NativeCpuBuildError(f"Invalid native CPU artifact {path}: {error}") from error
     return CpuArtifact(path, digest)
 
@@ -171,9 +185,13 @@ def find_native_cpu_binary(*, source_sha256: str | None = None) -> CpuArtifact |
     explicit = os.environ.get(BINARY_ENV)
     if explicit:
         return _validated_binary(Path(explicit).expanduser(), identity)
-    destination = _destination(_artifacts_root(), identity)
-    if destination.exists():
-        return _validated_binary(destination / identity["filename"], identity)
+    roots = [_artifacts_root()]
+    if not os.environ.get(ARTIFACTS_ENV):
+        roots.append(_user_artifacts_root())
+    for root in roots:
+        destination = _destination(root, identity)
+        if os.path.lexists(destination):
+            return _validated_binary(destination / identity["filename"], identity)
     return None
 
 
@@ -215,12 +233,12 @@ def _compile(directory: Path, identity: dict) -> Path:
 
 
 def build_native_cpu(*, artifacts_dir: str | Path | None = None) -> Path:
-    """Build or reuse a verified artifact in an outside-checkout directory."""
+    """Build or reuse a verified artifact in the selected cache."""
     identity = _identity()
     root = _artifacts_root(artifacts_dir)
     destination = _destination(root, identity)
     binary = destination / identity["filename"]
-    if destination.exists():
+    if os.path.lexists(destination):
         return _validated_binary(binary, identity).path
     try:
         root.mkdir(parents=True, exist_ok=True)

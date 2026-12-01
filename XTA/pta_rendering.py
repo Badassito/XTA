@@ -11,7 +11,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -146,6 +146,7 @@ def _shared_render_full_intensity(
     aff: AffineSpec,
     *,
     mirror_azimuthal_u: bool = False,
+    view_frames: Optional[Mapping[int, np.ndarray]] = None,
 ) -> np.ndarray:
     if view.shared_view is None:
         raise ValueError("shared intensity rendering requires view.shared_view")
@@ -159,6 +160,7 @@ def _shared_render_full_intensity(
             output_height=int(aff.out_h),
             output_width=int(aff.out_w),
             mirror_azimuthal_u=bool(mirror_azimuthal_u),
+            view_frames=view_frames,
         ),
         dtype=np.uint8,
     )
@@ -203,6 +205,7 @@ def _shared_render_full_mask(
     aff: AffineSpec,
     *,
     mirror_azimuthal_u: bool = False,
+    view_frames: Optional[shared_geometry.NativeCategoricalFrame] = None,
 ) -> np.ndarray:
     if view.shared_view is None:
         raise ValueError("shared categorical rendering requires view.shared_view")
@@ -216,6 +219,7 @@ def _shared_render_full_mask(
             output_height=int(aff.out_h),
             output_width=int(aff.out_w),
             mirror_azimuthal_u=bool(mirror_azimuthal_u),
+            view_frames=view_frames,
         ),
         dtype=np.uint8,
     )
@@ -482,6 +486,29 @@ def _require_pta_canonical_plan(
     require_forward_sampling(str(backend), role)
 
 
+def _custom_channel_addresses(
+    plan: RenderPlan, center_idx: int, *, tile: bool = False,
+) -> Tuple[Tuple[int, bool], ...]:
+    offsets = plan.channel_variant.offsets
+    if plan.source_encoded_indices:
+        positions, missing = encoded_channel_source_positions(
+            plan.source_encoded_indices, center_idx, offsets,
+        )
+        if positions is None:
+            center_encoded = int(plan.source_encoded_indices[center_idx])
+            channel_scope = "tile-channel" if tile else "channel"
+            raise RuntimeError(
+                f"Ineligible discontinuous {channel_scope} center reached rendering for {plan.tag}: "
+                f"center encoded index={center_encoded}, missing required index/indices={list(missing)}"
+            )
+        return tuple((int(position), False) for position in positions)
+    if plan.view.shared_view is not None:
+        return tuple(shared_geometry.channel_view_slice_source(
+            plan.view.shared_view, center_idx + int(offset),
+        ) for offset in offsets)
+    return tuple((edge_clamped_view_index(plan.view, center_idx + int(offset)), False) for offset in offsets)
+
+
 def render_channel_formatted_images(
     *,
     volume: np.ndarray,
@@ -512,36 +539,9 @@ def render_channel_formatted_images(
         )
         return rgb_full, rgb_canvas
 
-    if plan.source_encoded_indices:
-        source_positions, missing = encoded_channel_source_positions(
-            plan.source_encoded_indices,
-            center_idx,
-            variant.offsets,
-        )
-        if source_positions is None:
-            center_encoded = int(plan.source_encoded_indices[center_idx])
-            raise RuntimeError(
-                f"Ineligible discontinuous channel center reached rendering for {plan.tag}: "
-                f"center encoded index={center_encoded}, missing required index/indices={list(missing)}"
-            )
-        source_addresses = tuple((int(position), False) for position in source_positions)
-    else:
-        if plan.view.shared_view is not None:
-            source_addresses = tuple(
-                shared_geometry.channel_view_slice_source(
-                    plan.view.shared_view, center_idx + int(offset)
-                )
-                for offset in variant.offsets
-            )
-        else:
-            source_addresses = tuple(
-                (edge_clamped_view_index(plan.view, center_idx + int(offset)), False)
-                for offset in variant.offsets
-            )
-
     full_planes: List[np.ndarray] = []
     canvas_planes: List[np.ndarray] = []
-    for source_idx, mirror_u in source_addresses:
+    for source_idx, mirror_u in _custom_channel_addresses(plan, center_idx):
         if plan.view.shared_view is not None:
             image_full = _shared_render_full_intensity(
                 volume,
@@ -622,30 +622,118 @@ def render_shared_tile_images(
         plane = _plane(source_idx, mirror_u)
         return np.ascontiguousarray(np.repeat(plane[:, :, None], 3, axis=2))
 
-    if plan.source_encoded_indices:
-        source_positions, missing = encoded_channel_source_positions(
-            plan.source_encoded_indices,
-            center_idx,
-            variant.offsets,
+    addresses = _custom_channel_addresses(plan, center_idx, tile=True)
+    planes = [_plane(source_idx, mirror_u) for source_idx, mirror_u in addresses]
+    return np.ascontiguousarray(np.stack(planes, axis=2), dtype=np.uint8)
+
+
+def _render_reused_native_intensity(
+    volume: np.ndarray, plan: RenderPlan, grids: Tuple[Optional[RenderTileItem], ...],
+    shapes: Tuple[Tuple[int, int], ...], addresses: Tuple[Tuple[int, bool], ...],
+) -> List[Optional[np.ndarray]]:
+    """Fan out one native intensity index at a time to all selected grids."""
+    view = plan.view.shared_view
+    assert view is not None
+    kind = plan.channel_variant.kind
+    images = [
+        np.empty((*shape, len(addresses)), np.uint8) if kind == "custom" else None
+        for shape in shapes
+    ]
+    by_index: Dict[int, Dict[bool, List[int]]] = {}
+    for channel, (source_idx, mirror_u) in enumerate(addresses):
+        by_index.setdefault(source_idx, {}).setdefault(mirror_u, []).append(channel)
+    for source_idx, orientations in by_index.items():
+        native = shared_geometry.get_view_frame_by_index(volume, view, source_idx)
+        # Finish every original-u grid before replacing the native plane with
+        # its mirrored orientation. The map's view forces identity outputs to
+        # detach while a native plane is shared between grids.
+        for mirror_u in sorted(orientations):
+            if mirror_u:
+                native = np.ascontiguousarray(native[:, ::-1])
+            frames = {source_idx: native.view()}
+            for grid_index, tile in enumerate(grids):
+                if tile is None:
+                    plane = _shared_render_full_intensity(
+                        volume, plan.view, source_idx, plan.aff, view_frames=frames,
+                    )
+                else:
+                    plane = shared_geometry.render_tile_frame_for_job(
+                        volume, view, tile.shared_job, source_idx, view_frames=frames,
+                    )
+                if kind == "custom":
+                    image = images[grid_index]
+                    assert image is not None
+                    for channel in orientations[mirror_u]:
+                        image[:, :, channel] = plane
+                elif kind == "rgb":
+                    images[grid_index] = np.repeat(plane[:, :, None], 3, axis=2)
+                else:
+                    images[grid_index] = plane
+                del plane
+            del frames
+        del native
+    return images
+
+
+def _render_reused_native_frame_source(
+    volume: np.ndarray, mask: np.ndarray, plan: RenderPlan, idx: int,
+    *, need_full: bool, need_image: bool,
+) -> Optional[RenderFrameSource]:
+    view = plan.view.shared_view
+    if not (
+        view is not None
+        and 0 <= idx < int(view.num_slices)
+        and len(plan.tile_layout) + int(need_full) > 1
+        and all(tile.shared_job is not None for tile in plan.tile_layout)
+        and (
+            shared_geometry.is_radial_view(view)
+            or shared_geometry.is_spherical_view(view)
+            or (shared_geometry.is_azimuthal_view(view) and not shared_geometry.is_tilted_azimuthal_view(view))
         )
-        if source_positions is None:
-            center_encoded = int(plan.source_encoded_indices[center_idx])
-            raise RuntimeError(
-                f"Ineligible discontinuous tile-channel center reached rendering for {plan.tag}: "
-                f"center encoded index={center_encoded}, missing required index/indices={list(missing)}"
-            )
-        addresses = tuple((int(position), False) for position in source_positions)
-    else:
-        addresses = tuple(
-            shared_geometry.channel_view_slice_source(
-                plan.view.shared_view, center_idx + int(offset)
-            )
-            for offset in variant.offsets
-        )
-    return np.ascontiguousarray(
-        np.stack([_plane(source_idx, mirror_u) for source_idx, mirror_u in addresses], axis=2),
-        dtype=np.uint8,
+    ):
+        return None
+    grids = ((None,) if need_full else ()) + plan.tile_layout
+    shapes = tuple(
+        (int(plan.aff.out_h), int(plan.aff.out_w)) if tile is None else
+        (int(tile.shared_job.out_size), int(tile.shared_job.out_size)) for tile in grids
     )
+    addresses = ((idx, False),)
+    if need_image and plan.channel_variant.kind == "custom":
+        pixels = sum(height * width for height, width in shapes)
+        last_height, last_width = shapes[-1]
+        addresses = _custom_channel_addresses(plan, idx, tile=not need_full)
+        # Compare all early-allocated image stacks against the images and
+        # masks held before the old path samples the same source for the last
+        # grid. This includes no credit for that last grid's own buffers.
+        prior_pixels = pixels - last_height * last_width
+        if not addresses or len(addresses) * pixels > (len(addresses) + 1) * prior_pixels:
+            return None
+        if any(mirror_u for _, mirror_u in addresses) and pixels < int(view.src_h) * int(view.src_w):
+            return None
+    for tile in grids:
+        _require_pta_canonical_plan(
+            plan, "intensity" if need_image else "categorical_ground_truth", tile=tile,
+        )
+        if tile is None and need_image:
+            _require_pta_canonical_plan(plan, "categorical_ground_truth")
+    images = (
+        _render_reused_native_intensity(volume, plan, grids, shapes, addresses)
+        if need_image else [None] * len(grids)
+    )
+    masks = shared_geometry.NativeCategoricalFrame(
+        idx, shared_geometry.get_categorical_view_frame_by_index(mask, view, idx),
+    )
+    source = RenderFrameSource(img_full=None, mask_full=None, img_canvas=None, mask_canvas=None)
+    for tile, image in zip(grids, images):
+        if tile is None:
+            source.img_full = image
+            source.mask_full = _shared_render_full_mask(mask, plan.view, idx, plan.aff, view_frames=masks)
+        else:
+            tile_mask = shared_geometry.render_categorical_tile_for_job(
+                mask, view, tile.shared_job, idx, view_frames=masks,
+            )
+            source.tile_arrays[str(tile.tile_tag)] = (image, tile_mask)
+    return source
 
 
 def render_plan_frame_source(
@@ -665,6 +753,11 @@ def render_plan_frame_source(
     """
     if need_canvas is None:
         need_canvas = bool(plan.tile_layout)
+    reused = _render_reused_native_frame_source(
+        volume, mask, plan, int(idx), need_full=need_full, need_image=need_image,
+    )
+    if reused is not None:
+        return reused
     shared_tiles = tuple(tile for tile in plan.tile_layout if tile.shared_job is not None)
     canvas_required = bool(need_canvas) and len(shared_tiles) != len(plan.tile_layout)
     img_full = img_canvas = mask_full = mask_canvas = None

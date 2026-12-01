@@ -13,7 +13,7 @@ from .json_publication import write_json_atomic
 from .unification.tta_manifest import _file_identity
 
 
-def _open_or_build(directory, name, input_path, shape, streaming, build):
+def _open_or_build(directory, name, input_path, shape, streaming, build, *, cube_recipe=None):
     """Return a shared mapping or defer to branch-local preparation when space is limited.
 
     The sweep parent owns a fresh directory and starts the next child only after
@@ -24,10 +24,12 @@ def _open_or_build(directory, name, input_path, shape, streaming, build):
     receipt = directory / (name + '.json')
     identity = _file_identity(input_path)
     metadata = {'source': identity, 'shape_tyx': list(shape), 'dtype': 'uint8', 'streaming': streaming}
+    if cube_recipe is not None:
+        metadata['gray8_t_resize_semantics'] = cube_recipe
     nbytes = math.prod(shape)
     if receipt.is_file():
         if json.loads(receipt.read_text(encoding='utf-8')) != metadata:
-            raise RuntimeError('Input video or dimensions changed between confidence cutoffs')
+            raise RuntimeError('Input video, dimensions or sampling policy changed between confidence cutoffs')
         if destination.stat().st_size != nbytes:
             raise RuntimeError('Shared confidence-sweep input volume is incomplete')
         print(f'Reusing {name} for this confidence cutoff: {destination}', flush=True)
@@ -69,8 +71,14 @@ def open_or_decode_sweep_input(
 
 
 def open_or_resize_sweep_cube(directory, input_path, source, shape, *, streaming, resize, workers):
-    # Streaming and eager scalar resize paths can round differently. Keep the selected one.
+    from .media import GRAY8_T_RESIZE_SEMANTICS
+
+    # Stamp only changed sampling. A deferred call without an input cannot
+    # establish a recipe and must never accept a legacy resampled mapping.
+    temporal_only = source is None or (tuple(source.shape[1:]) == tuple(shape[1:])
+                                       and source.shape[0] != shape[0])
     def build(destination, options):
         return resize(source, shape, destination, prefer_memory=False, workers=workers, **options)
 
-    return _open_or_build(directory, 'cube.gray8', input_path, shape, streaming, build)
+    return _open_or_build(directory, 'cube.gray8', input_path, shape, streaming, build,
+                          cube_recipe=GRAY8_T_RESIZE_SEMANTICS if temporal_only else None)

@@ -387,16 +387,26 @@ def test_unmaterialized_native_gray_capture_and_pinned_rights_are_in_physical_pl
     assert new_amount == 250 and new_basis != basis
 
 
-def test_stale_external_promises_requalify_without_reallocating_or_publishing(workspace):
+@pytest.mark.parametrize('requires_sam', [False, True])
+def test_only_sam_ram_first_requalifies_when_external_promises_change(workspace, requires_sam):
+    if requires_sam:
+        workspace.namespace['_sam_parent_requires_staging'] = lambda _view: True
+        workspace.namespace['sam_parent_staging'] = SimpleNamespace(
+            plan_ram_first=lambda key, *_args, **kwargs: dict(
+                key=key, external_future_bytes=kwargs['external_future_bytes']),
+            qualify_ram_first=lambda _plan: (True, {}),
+            adopt_ram_first=lambda claims: [True for _ in claims],
+        )
     task = _task(workspace, 10)
     workspace.namespace['_request_baseline_workspaces'](task)
     workspace.service.futures[0].result(timeout=3)
     workspace.namespace['gray_capture_reserve_bytes'] = 200
     workspace.service.drain()
-    assert workspace.service.pending
-    assert not workspace.namespace['baseline_union_by_model_view']
-    assert workspace.state.direct_union_inference_bytes[('model','curved')] == 1024
-    workspace.service.futures[0].result(timeout=3)
-    workspace.service.drain()
+    if requires_sam:
+        assert workspace.service.pending
+        assert not workspace.namespace['baseline_union_by_model_view']
+        assert workspace.state.direct_union_inference_bytes[('model','curved')] == 1024
+        workspace.service.futures[0].result(timeout=3)
+        workspace.service.drain()
     assert not workspace.service.pending
     assert len(workspace.allocations) == 1

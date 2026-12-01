@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -41,6 +42,46 @@ def _probe_source(
     return info
 
 
+@dataclass(frozen=True)
+class StartupDiscovery:
+    input_path: Path
+    source_before: dict[str, Any]
+    source_info: dict[str, Any]
+    identity_future: Future[dict[str, Any]]
+
+    def finish(self) -> dict[str, Any]:
+        """Join model discovery before using artifact identities or model weights."""
+        identities = self.identity_future.result()
+        source_after = _file_identity(self.input_path)
+        if self.source_before != source_after or dict(identities['source']) != self.source_before:
+            raise RuntimeError(
+                'TTA source artifact changed during startup discovery; refusing mixed '
+                f'probe/provenance results: path={self.input_path}'
+            )
+        return identities
+
+
+def start_tta_startup_discovery(
+    *,
+    input_path: Path,
+    capture_identities: Callable[[], dict[str, Any]],
+    probe: Callable[[Path], dict[str, Any]],
+    invalidate_manifest: Callable[[], None],
+    executor: ThreadPoolExecutor,
+) -> StartupDiscovery:
+    """Return after source discovery while the caller-owned executor reads model digests."""
+    invalidate_manifest()
+    source_before = _file_identity(input_path)
+    identity_future = executor.submit(capture_identities)
+    source_info = _probe_source(input_path, source_before, probe)
+    if _file_identity(input_path) != source_before:
+        raise RuntimeError(
+            'TTA source artifact changed during startup discovery; refusing mixed '
+            f'probe/provenance results: path={input_path}'
+        )
+    return StartupDiscovery(input_path, source_before, source_info, identity_future)
+
+
 def capture_and_probe_tta_startup(
     *,
     input_path: Path,
@@ -48,25 +89,10 @@ def capture_and_probe_tta_startup(
     probe: Callable[[Path], dict[str, Any]],
     invalidate_manifest: Callable[[], None],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Join model identity and exact source discovery before returning.
-
-    Invalidate the old successful association first, including when discovery
-    fails. One auxiliary thread reads model digests while the caller probes the
-    source. Executor shutdown joins that reader on *every* exit path. The source
-    snapshots bracket both readers so their results cannot describe different
-    ordinary filesystem versions of the input.
-    """
-    invalidate_manifest()
-    source_before = _file_identity(input_path)
+    """Discover source metadata and identities for callers without speculative decode."""
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix='tta-startup-identity') as executor:
-        identity_future = executor.submit(capture_identities)
-        source_info = _probe_source(input_path, source_before, probe)
-        identities = identity_future.result()
-    source_after = _file_identity(input_path)
-    captured_source: Mapping[str, Any] = identities['source']
-    if source_before != source_after or dict(captured_source) != source_before:
-        raise RuntimeError(
-            'TTA source artifact changed during startup discovery; refusing mixed '
-            f'probe/provenance results: path={input_path}'
+        discovery = start_tta_startup_discovery(
+            input_path=input_path, capture_identities=capture_identities, probe=probe,
+            invalidate_manifest=invalidate_manifest, executor=executor,
         )
-    return identities, source_info
+        return discovery.finish(), discovery.source_info

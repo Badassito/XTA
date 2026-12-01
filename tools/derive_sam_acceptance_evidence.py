@@ -233,17 +233,16 @@ def derive_a2_bundle(c2bundle, a2plan, proof, outdir, *, policy=None):
     proof = _plain(proof)
     groups, group_records, run_maps, removed, group_map, changes = _verify_plan(source, a2plan, proof)
     mode = source.scope.get("sam_crop_mode", "whole")
-    legacy_version = 5 if mode == "tiled" else 4
-    policy = {"sam_bridge_policy": {"version": legacy_version,
+    comparison_version = 3 if mode == "tiled" else 2
+    policy = {"sam_bridge_policy": {"version": comparison_version,
         "max_group_bytes": 512 * 1024**2}} if policy is None else policy
     if set(policy) - {"sam_bridge_policy"}:
         raise ValueError("A2 diagnostics cannot use a custom selector or reconciliation hook")
     if isinstance(policy.get("sam_bridge_policy"), dict):
-        policy = {"sam_bridge_policy": {"version": legacy_version, **policy["sam_bridge_policy"]}}
-    # Changed-A replay is a sealed historical protocol, so a new production
-    # default must not silently change its causal test.
+        policy = {"sam_bridge_policy": {"version": comparison_version, **policy["sam_bridge_policy"]}}
+    # Use an explicit containment comparison, independent of the live branch policy.
     resolved = resolve_sam_bridge_policy(policy, generation_mode=mode)
-    stock = resolve_sam_bridge_policy({"sam_bridge_policy": {"version": legacy_version}},
+    stock = resolve_sam_bridge_policy({"sam_bridge_policy": {"version": comparison_version}},
         generation_mode=mode)
     for field, value in stock.items():
         if field not in {"name", "max_group_bytes", "strict_family_agreement"}:

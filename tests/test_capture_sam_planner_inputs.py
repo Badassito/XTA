@@ -489,6 +489,8 @@ def test_capture_reaches_real_pipeline_gpu_task_inventory_without_sam(tmp_path, 
             assert state['args'].interpolation_distance == settings.extrapolation_distance == (
                 30 if mode == 'capture' else 0)
             tasks = list(state['gpu_worker_tasks_by_id'].values())
+            assert state['source_resize_semantics'] == pipeline.GRAY8_T_RESIZE_SEMANTICS
+            assert all(task['gray8_t_resize_semantics'] == pipeline.GRAY8_T_RESIZE_SEMANTICS for task in tasks)
             assert tasks and {task['view'].name for task in tasks} == {'azimuthal_transverse__tta_a0'}
             reached.append(len(tasks))
             raise StartupReached('real task inventory reached before GPU dispatch')

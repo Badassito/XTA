@@ -129,14 +129,14 @@ def variant_policy(name, *, generation_mode, max_group_bytes, original=None):
     if name not in VARIANTS:
         raise ValueError(f'Unknown SAM branch replay variant: {name}')
     legacy_version = (int(original['version']) if original is not None
-                      else 5 if generation_mode == 'tiled' else 4)
+                      else 3 if generation_mode == 'tiled' else 2)
     branch_version = 7 if generation_mode == 'tiled' else 6
     settings = dict(original or {}) if name == 'legacy' else {}
     settings.update(version=legacy_version if name == 'legacy' else branch_version,
                     max_group_bytes=int(max_group_bytes))
     if name != 'legacy':
         settings.update(branch_aware_selection=True, allow_paired_seed_tracks=True,
-            guarded_rescue=False, strict_containment=name == 'branches',
+            strict_containment=name == 'branches',
             branch_write_domain='edge_write' if name == 'branches' else 'fixed_context',
             min_endpoint_recall=0. if name.startswith('anchor_context') else .5)
         if name == 'anchor_context_radius0':

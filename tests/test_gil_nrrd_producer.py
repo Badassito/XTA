@@ -648,6 +648,57 @@ def test_uncertain_xy_uses_original_zero_overhang_proof(tmp_path, clear_overhang
                 outputs._write_one_decomposed_nrrd_layer_payload(ref, volume.shape, writer, z_chunk=2)
 
 
+@pytest.mark.parametrize('selected', ['default', 'shard', 'borrowed', 'live', 'full'])
+def test_layer_page_drop_requires_full_owned_scan_and_opt_in(tmp_path, monkeypatch, selected):
+    volume = np.ones((4, 5, 6), np.uint8)
+    path = tmp_path / 'dense.dat'
+    volume.tofile(path)
+    ref = NrrdLayerRef(name='test', key='k', path=path, shape=volume.shape, storage_format='memmap',
+                       live_array=volume if selected == 'live' else None)
+    mapped = np.memmap(path, dtype=np.uint8, mode='r', shape=volume.shape)
+    if selected == 'borrowed':
+        monkeypatch.setattr(outputs, '_open_nrrd_layer_ref',
+                            mock.Mock(side_effect=AssertionError('borrowed source reopened')))
+    monkeypatch.setattr(outputs, 'nrrd_madvise_dontneed_interval',
+                        lambda: 0 if selected == 'default' else 1)
+    writer = _Sink()
+    first, last = (1, 3) if selected == 'shard' else (0, len(volume))
+    try:
+        with mock.patch.object(outputs, '_madvise_array_mmap') as advise:
+            outputs._write_one_decomposed_nrrd_layer_payload(ref, volume.shape, writer, z_chunk=1,
+                z_start=first, z_stop=last, opened_source=mapped if selected == 'borrowed' else None)
+        assert b''.join(writer.parts) == volume[first:last].tobytes()
+        dropped = [call for call in advise.call_args_list if call.args[1] == 'MADV_DONTNEED']
+        assert len(dropped) == (len(volume) + 1 if selected == 'full' else 0)
+        assert not mapped._mmap.closed
+    finally:
+        mapped._mmap.close()
+
+
+def test_interrupted_sequential_hint_does_not_drop_borrowed_pages(tmp_path, monkeypatch):
+    volume = np.ones((2, 3, 4), np.uint8)
+    path = tmp_path / 'borrowed.dat'
+    volume.tofile(path)
+    ref = NrrdLayerRef(name='test', key='k', path=path, shape=volume.shape, storage_format='memmap')
+    mapped = np.memmap(path, dtype=np.uint8, mode='r', shape=volume.shape)
+    dropped = []
+
+    def advise(_source, operation):
+        if operation == 'MADV_SEQUENTIAL':
+            raise KeyboardInterrupt('interrupted advice')
+        dropped.append(operation)
+
+    monkeypatch.setattr(outputs, 'nrrd_madvise_dontneed_interval', lambda: 1)
+    monkeypatch.setattr(outputs, '_madvise_array_mmap', advise)
+    try:
+        with pytest.raises(KeyboardInterrupt, match='interrupted advice'):
+            outputs._write_one_decomposed_nrrd_layer_payload(ref, volume.shape, _Sink(),
+                z_chunk=1, opened_source=mapped)
+        assert dropped == [] and not mapped._mmap.closed
+    finally:
+        mapped._mmap.close()
+
+
 def test_contained_member_keeps_inner_write_failure_precedence():
     inner = _Sink()
     writer = outputs._CroppedNrrdPayloadWriter(inner, (2, 4, 6), (1, 1, 2), (1, 2, 2))

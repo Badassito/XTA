@@ -1724,6 +1724,8 @@ def _allocate_memfd_workspace_array(
         mm._workspace_memfd_owner_key = str(proc_path)  # type: ignore[attr-defined]
         mm._workspace_memfd_path = str(proc_path)  # type: ignore[attr-defined]
         mm._workspace_memfd_owner_fd = int(fd)  # type: ignore[attr-defined]
+        info = os.fstat(fd)
+        mm._workspace_file_identity = (info.st_dev, info.st_ino)  # type: ignore[attr-defined]
         _register_memfd_owner(str(proc_path), int(fd), str(desc))
         if bool(initialize_zero) and int(nbytes) > 0:
             # A newly ftruncate'd memfd reads as zero.  Do not touch every page merely
@@ -2429,6 +2431,28 @@ def _settle_parallel_futures(futures: Iterable[Future]) -> None:
         except Exception:
             pass
 
+class _ParallelPool:
+    def __init__(self, workers: int) -> None:
+        self._workers = workers
+        self._executor = _acquire_parallel_pool(workers)
+        self._reusable = True
+
+    def submit(self, func: Callable[[int], object], index: int) -> Future:
+        try:
+            return self._executor.submit(func, index)
+        except BaseException:
+            # A failing submit may have queued work without returning its future.
+            # Drain the executor before the caller retires storage borrowed by workers.
+            self._reusable = False
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            raise
+
+    def release(self, futures: Iterable[Future]) -> None:
+        if self._reusable:
+            _settle_parallel_futures(futures)
+            _release_parallel_pool(self._workers, self._executor)
+
+
 def parallel_map_in_order(
     func: Callable[[int], object],
     items: Iterable[int],
@@ -2443,11 +2467,11 @@ def parallel_map_in_order(
         return
 
     pending_limit = max(workers, int(max_pending) if max_pending is not None else workers + 1)
-    executor = _acquire_parallel_pool(workers)
+    pool = _ParallelPool(workers)
     queue: List[Future] = []
     try:
         for item in items:
-            queue.append(executor.submit(func, int(item)))
+            queue.append(pool.submit(func, int(item)))
             if len(queue) >= pending_limit:
                 fut = queue.pop(0)
                 yield fut.result()
@@ -2455,8 +2479,7 @@ def parallel_map_in_order(
             fut = queue.pop(0)
             yield fut.result()
     finally:
-        _settle_parallel_futures(queue)
-        _release_parallel_pool(workers, executor)
+        pool.release(queue)
 
 def parallel_map_unordered(
     func: Callable[[int], object],
@@ -2479,7 +2502,7 @@ def parallel_map_unordered(
 
     pending_limit = max(workers, int(max_pending) if max_pending is not None else workers + 1)
     iterator = iter(items)
-    executor = _acquire_parallel_pool(workers)
+    pool = _ParallelPool(workers)
     pending: set[Future] = set()
     try:
         def _submit_until_full() -> None:
@@ -2488,7 +2511,7 @@ def parallel_map_unordered(
                     item = next(iterator)
                 except StopIteration:
                     break
-                pending.add(executor.submit(func, int(item)))
+                pending.add(pool.submit(func, int(item)))
 
         _submit_until_full()
         while pending:
@@ -2498,8 +2521,7 @@ def parallel_map_unordered(
                 yield fut.result()
             _submit_until_full()
     finally:
-        _settle_parallel_futures(pending)
-        _release_parallel_pool(workers, executor)
+        pool.release(pending)
 
 def parallel_for_indices(
     count: int,
@@ -2520,10 +2542,10 @@ def parallel_for_indices(
             func(int(idx))
         return
 
-    executor = _acquire_parallel_pool(workers)
+    pool = _ParallelPool(workers)
     futures: List[Future] = []
     try:
-        futures = [executor.submit(func, int(idx)) for idx in range(total)]
+        futures = [pool.submit(func, int(idx)) for idx in range(total)]
         if show_progress:
             with tqdm(total=total, desc=desc) as pbar:
                 for fut in as_completed(futures):
@@ -2533,8 +2555,7 @@ def parallel_for_indices(
             for fut in as_completed(futures):
                 fut.result()
     finally:
-        _settle_parallel_futures(futures)
-        _release_parallel_pool(workers, executor)
+        pool.release(futures)
 
 def choose_parallel_chunk_size(
     total_items: int,
@@ -2594,10 +2615,10 @@ def parallel_for_indices_chunked(
             func(int(idx))
         return int(stop - start)
 
-    executor = _acquire_parallel_pool(workers)
+    pool = _ParallelPool(workers)
     futures: List[Future] = []
     try:
-        futures = [executor.submit(_run_range, int(range_idx)) for range_idx in range(len(ranges))]
+        futures = [pool.submit(_run_range, int(range_idx)) for range_idx in range(len(ranges))]
         if show_progress:
             with tqdm(total=total, desc=desc) as pbar:
                 for fut in as_completed(futures):
@@ -2606,8 +2627,7 @@ def parallel_for_indices_chunked(
             for fut in as_completed(futures):
                 fut.result()
     finally:
-        _settle_parallel_futures(futures)
-        _release_parallel_pool(workers, executor)
+        pool.release(futures)
 
 def workspace_anon_cap_bytes() -> int:
     """Return the optional anonymous-workspace cap.
@@ -2912,26 +2932,26 @@ def _root_memmap_for_array(arr: object) -> Optional[np.memmap]:
 
 _MEMMAP_RETIREMENT_LOCK = threading.RLock()
 _MEMMAP_RETIREMENTS: Dict[int, tuple[weakref.ReferenceType[mmap.mmap], object, dict[str, object]]] = {}
-_MEMMAP_UNLINK_LOCK = threading.Lock()
 _MEMMAP_UNLINK_EVENT = threading.Event()
 _MEMMAP_PENDING_UNLINKS: dict[tuple[Path, int, int], tuple[float, bool]] = {}
 _MEMMAP_PENDING_DIRECTORIES: dict[tuple[Path, int, int], tuple[float, bool]] = {}
 _MEMMAP_UNLINK_WORKER: Optional[threading.Thread] = None
+_MEMMAP_UNLINK_STARTING = False
 
 
 def _reset_memmap_retirement_after_fork() -> None:
     """A child cannot retire its parent's mappings or inherit its worker locks."""
     global _MEMMAP_RETIREMENT_LOCK, _MEMMAP_RETIREMENTS
-    global _MEMMAP_UNLINK_LOCK, _MEMMAP_UNLINK_EVENT, _MEMMAP_PENDING_UNLINKS
+    global _MEMMAP_UNLINK_EVENT, _MEMMAP_PENDING_UNLINKS
     global _MEMMAP_PENDING_DIRECTORIES
-    global _MEMMAP_UNLINK_WORKER, _MEMFD_OWNER_LOCK
+    global _MEMMAP_UNLINK_WORKER, _MEMMAP_UNLINK_STARTING, _MEMFD_OWNER_LOCK
     _MEMMAP_RETIREMENT_LOCK = threading.RLock()
     _MEMMAP_RETIREMENTS = {}
-    _MEMMAP_UNLINK_LOCK = threading.Lock()
     _MEMMAP_UNLINK_EVENT = threading.Event()
     _MEMMAP_PENDING_UNLINKS = {}
     _MEMMAP_PENDING_DIRECTORIES = {}
     _MEMMAP_UNLINK_WORKER = None
+    _MEMMAP_UNLINK_STARTING = False
     _MEMFD_OWNER_LOCK = threading.RLock()
 
 
@@ -2939,40 +2959,43 @@ if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_reset_memmap_retirement_after_fork)
 
 
+def _unlink_owned_memmap_path(entry: tuple[Path, int, int]) -> None:
+    path, device, inode = entry
+    try:
+        current = path.lstat()
+        if (int(current.st_dev), int(current.st_ino)) == (device, inode):
+            path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _retired_memmap_unlink_worker() -> None:
     """Retry deletion after Windows has finished destroying the last mmap handle."""
     while True:
-        with _MEMMAP_UNLINK_LOCK:
+        with _MEMMAP_RETIREMENT_LOCK:
             pending = bool(_MEMMAP_PENDING_UNLINKS or _MEMMAP_PENDING_DIRECTORIES)
         _MEMMAP_UNLINK_EVENT.wait(timeout=0.25 if pending else None)
         _MEMMAP_UNLINK_EVENT.clear()
-        with _MEMMAP_UNLINK_LOCK:
-            pending = tuple(_MEMMAP_PENDING_UNLINKS.items())
-        for entry, (started, warned) in pending:
-            path, device, inode = entry
+        with _MEMMAP_RETIREMENT_LOCK:
+            pending = _MEMMAP_PENDING_UNLINKS.copy()
+        for entry, (started, warned) in pending.items():
             complete = False
             try:
-                current = path.lstat()
-                if (int(current.st_dev), int(current.st_ino)) != (device, inode):
-                    complete = True  # Another run replaced this path.
-                else:
-                    path.unlink()
-                    complete = True
-            except FileNotFoundError:
+                _unlink_owned_memmap_path(entry)
                 complete = True
             except OSError as exc:
                 if not warned and time.monotonic() - started >= 30.0:
-                    print(f'Deferred scratch memmap deletion still blocked: {path}: {exc}',
+                    print(f'Deferred scratch memmap deletion still blocked: {entry[0]}: {exc}',
                           file=sys.stderr)
-                    with _MEMMAP_UNLINK_LOCK:
+                    with _MEMMAP_RETIREMENT_LOCK:
                         if entry in _MEMMAP_PENDING_UNLINKS:
                             _MEMMAP_PENDING_UNLINKS[entry] = (started, True)
             if complete:
-                with _MEMMAP_UNLINK_LOCK:
+                with _MEMMAP_RETIREMENT_LOCK:
                     _MEMMAP_PENDING_UNLINKS.pop(entry, None)
-        with _MEMMAP_UNLINK_LOCK:
-            directories = tuple(_MEMMAP_PENDING_DIRECTORIES.items())
-        for entry, (started, warned) in directories:
+        with _MEMMAP_RETIREMENT_LOCK:
+            directories = _MEMMAP_PENDING_DIRECTORIES.copy()
+        for entry, (started, warned) in directories.items():
             path, device, inode = entry
             complete = False
             try:
@@ -2989,23 +3012,28 @@ def _retired_memmap_unlink_worker() -> None:
                 if not warned and time.monotonic() - started >= 30.0:
                     print(f'Deferred scratch directory deletion still blocked: {path}: {exc}',
                           file=sys.stderr)
-                    with _MEMMAP_UNLINK_LOCK:
+                    with _MEMMAP_RETIREMENT_LOCK:
                         if entry in _MEMMAP_PENDING_DIRECTORIES:
                             _MEMMAP_PENDING_DIRECTORIES[entry] = (started, True)
             if complete:
-                with _MEMMAP_UNLINK_LOCK:
+                with _MEMMAP_RETIREMENT_LOCK:
                     _MEMMAP_PENDING_DIRECTORIES.pop(entry, None)
 
 
 def _start_memmap_unlink_worker_locked() -> None:
-    """Start the single deletion worker while _MEMMAP_UNLINK_LOCK is held."""
-    global _MEMMAP_UNLINK_WORKER
-    if _MEMMAP_UNLINK_WORKER is None or not _MEMMAP_UNLINK_WORKER.is_alive():
-        _MEMMAP_UNLINK_WORKER = threading.Thread(
-            target=_retired_memmap_unlink_worker,
-            name='xta-memmap-unlink', daemon=True,
-        )
-        _MEMMAP_UNLINK_WORKER.start()
+    """Start the single deletion worker while _MEMMAP_RETIREMENT_LOCK is held."""
+    global _MEMMAP_UNLINK_WORKER, _MEMMAP_UNLINK_STARTING
+    # Thread construction can run GC and enter another mapping finalizer.
+    if not _MEMMAP_UNLINK_STARTING and (_MEMMAP_UNLINK_WORKER is None or not _MEMMAP_UNLINK_WORKER.is_alive()):
+        _MEMMAP_UNLINK_STARTING = True
+        try:
+            _MEMMAP_UNLINK_WORKER = threading.Thread(
+                target=_retired_memmap_unlink_worker,
+                name='xta-memmap-unlink', daemon=True,
+            )
+            _MEMMAP_UNLINK_WORKER.start()
+        finally:
+            _MEMMAP_UNLINK_STARTING = False
     _MEMMAP_UNLINK_EVENT.set()
 
 
@@ -3019,7 +3047,7 @@ def defer_retired_memmap_directory_cleanup(path: Path) -> None:
     if not stat.S_ISDIR(identity.st_mode):
         raise NotADirectoryError(str(directory))
     entry = (directory, int(identity.st_dev), int(identity.st_ino))
-    with _MEMMAP_UNLINK_LOCK:
+    with _MEMMAP_RETIREMENT_LOCK:
         _MEMMAP_PENDING_DIRECTORIES.setdefault(entry, (time.monotonic(), False))
         _start_memmap_unlink_worker_locked()
 
@@ -3034,8 +3062,8 @@ def wait_for_retired_memmap_directory_cleanup(path: Path, *, timeout_s: float = 
     target = _retirement_match_path(path)
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
-        with _MEMMAP_UNLINK_LOCK:
-            directories = tuple(_MEMMAP_PENDING_DIRECTORIES)
+        with _MEMMAP_RETIREMENT_LOCK:
+            directories = _MEMMAP_PENDING_DIRECTORIES.copy()
         pending = any(_retirement_match_path(entry[0]) == target for entry in directories)
         if not pending:
             return
@@ -3053,13 +3081,27 @@ def _finish_memmap_retirement(mapping_id: int, state: dict[str, object]) -> None
     if owner_key is not None:
         _release_memfd_owner_key(owner_key)
     paths = state['unlink_paths']
-    with _MEMMAP_RETIREMENT_LOCK:
-        if paths:
-            with _MEMMAP_UNLINK_LOCK:
-                for entry in paths:
+    if not paths:
+        with _MEMMAP_RETIREMENT_LOCK:
+            _MEMMAP_RETIREMENTS.pop(mapping_id, None)
+        return
+    deferred = set(paths)
+    try:
+        # The mapping's retirement record remains visible while doing I/O
+        # outside the locks. The last-use observer cannot miss this handoff.
+        for entry in tuple(deferred):
+            try:
+                _unlink_owned_memmap_path(entry)
+            except OSError:
+                continue  # Windows may still be closing the last handle.
+            deferred.remove(entry)
+    finally:
+        with _MEMMAP_RETIREMENT_LOCK:
+            if deferred:
+                for entry in deferred:
                     _MEMMAP_PENDING_UNLINKS.setdefault(entry, (time.monotonic(), False))
                 _start_memmap_unlink_worker_locked()
-        _MEMMAP_RETIREMENTS.pop(mapping_id, None)
+            _MEMMAP_RETIREMENTS.pop(mapping_id, None)
 
 
 def wait_for_retired_memmap_unlinks(
@@ -3080,11 +3122,13 @@ def wait_for_retired_memmap_unlinks(
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
         with _MEMMAP_RETIREMENT_LOCK:
-            active = tuple(entry[0] for _reference, _finalizer, state in _MEMMAP_RETIREMENTS.values()
+            # Cyclic GC can invoke another retirement while this thread holds
+            # the reentrant registry lock. Iterate stable registry snapshots.
+            active = tuple(entry[0] for _reference, _finalizer, state in _MEMMAP_RETIREMENTS.copy().values()
                            for entry in state['unlink_paths'])
-            with _MEMMAP_UNLINK_LOCK:
-                pending = active + tuple(entry[0] for entries in
-                    (_MEMMAP_PENDING_UNLINKS, _MEMMAP_PENDING_DIRECTORIES) for entry in entries)
+            pending_files = _MEMMAP_PENDING_UNLINKS.copy()
+            pending_dirs = _MEMMAP_PENDING_DIRECTORIES.copy()
+        pending = active + tuple(entry[0] for entries in (pending_files, pending_dirs) for entry in entries)
         if target is not None or root is not None:
             pending = tuple(candidate for candidate in pending if selected(candidate))
         if not pending:

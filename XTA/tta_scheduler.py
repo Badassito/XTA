@@ -57,6 +57,7 @@ class TtaSchedulerInputs:
     d1_owner_groups_requested: bool = False
     d1_owner_group_size_limit: int = 8
     gpu_worker_tile_result_memory_safe_limit: Optional[int] = None
+    policy_file_result_byte_limit: int = 0
 
 @dataclass(frozen=True)
 class TtaSchedulerCallbacks:
@@ -214,6 +215,7 @@ class _ParentInputs:
     declared_generation: int = 0
     admission_reserve: int = 0
     result_bytes: int = 0
+    file_result_escrow: bool = False
     tile_task_id: Optional[int] = None
     tile_final_received: bool = False
 
@@ -483,7 +485,8 @@ class TtaScheduler:
         self._cpu_input_partition = cpu_reserve
         inference = min(total, self.inputs.direct_union_inference_byte_limit)
         self.native.configure_capacity(total, ticket_limit, inference, self.inputs.direct_union_inference_view_limit,
-                                       pressure_byte_capacity=self.inputs.direct_union_total_dense_byte_limit)
+                                       pressure_byte_capacity=self.inputs.direct_union_total_dense_byte_limit,
+                                       file_result_byte_capacity=self.inputs.policy_file_result_byte_limit)
         if tiles:
             largest = max(size for _, size in tiles.values())
             tile_limit = self.inputs.gpu_worker_tile_result_limit
@@ -501,13 +504,19 @@ class TtaScheduler:
             keys = tuple(self.gpu_worker_fullframe_parent_key(member) for member in members)
             dense_bytes = self.direct_union_task_bytes(first) if self.direct_union_task_key(first) is not None else 0
             results = self._parent_result_bytes(ids)
-            if dense_bytes + results > total:
-                raise ValueError(f'Native detector parent {key} needs {dense_bytes + results} bytes, '
+            policy_escrow = bool(first.get('bounded_parent_admission', False))
+            dense_charge = dense_bytes + (0 if policy_escrow else results)
+            if dense_charge > total:
+                raise ValueError(f'Native detector parent {key} needs {dense_charge} dense bytes, '
                                  f'available inference/total budget is {inference}/{total}')
+            if policy_escrow and results > self.inputs.policy_file_result_byte_limit:
+                raise ValueError(f'Native policy parent {key} needs {results} file-result bytes, '
+                                 f'available escrow is {self.inputs.policy_file_result_byte_limit}')
             if any(parent_key in self._parent_by_key for parent_key in keys):
                 raise ValueError(f'Overlapping native detector parent groups for {key}')
             parent = _ParentInputs(key, tuple(ids), keys, dense_bytes,
-                                   2 if first['result_mode'] == 'd1_owner' else 0, result_bytes=results)
+                                   2 if first['result_mode'] == 'd1_owner' else 0, result_bytes=results,
+                                   file_result_escrow=policy_escrow)
             self._parents[parent_id] = parent
             self._next_parent_id = parent_id + 1
             self._parent_by_key.update((member, parent_id) for member in keys)
@@ -529,10 +538,11 @@ class TtaScheduler:
                     generation = self.native.declare_tile_result(parent_id, parent.result_bytes,
                                                                  descriptor_only=packets is not None)
                 else:
+                    file_results = parent.result_bytes if parent.file_result_escrow else 0
                     generation = self.native.declare_parent(
-                        parent_id, len(parent.task_ids), parent.dense_bytes + parent.result_bytes,
+                        parent_id, len(parent.task_ids), parent.dense_bytes + parent.result_bytes - file_results,
                         exclusive_worker_kind=parent.exclusive_kind, retirement_pressure_bytes=parent.dense_bytes,
-                        descriptor_only=packets is not None)
+                        descriptor_only=packets is not None, file_result_bytes=file_results)
                 if packets is not None:
                     parent.generation = generation
                     for task_id, payload, allowed, handles in packets:

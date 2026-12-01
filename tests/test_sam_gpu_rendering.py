@@ -240,10 +240,10 @@ def test_gpu_image_busy_retry_is_bounded_and_waits_without_gpu_ownership(tmp_pat
                    reason='explicit GPU_LOCK-owned CUDA qualification')
 def test_real_fused_tilted_sam_crops_keep_cpu_geometry_and_small_pixel_delta(tmp_path, monkeypatch):
     import torch
-    import cv2
     from pathlib import Path
     from XTA import cuda_backend
     from XTA.config import resolve_tilted_view_groups
+    from XTA.media import resize_volume_to_processing_cube_gray8
     lock = Path(__file__).resolve().parents[2]/'Scratch/Temp/GPU_LOCK'
     assert lock.is_file(), 'caller must hold GPU_LOCK for explicit CUDA qualification'
     assert torch.cuda.is_available()
@@ -257,10 +257,9 @@ def test_real_fused_tilted_sam_crops_keep_cpu_geometry_and_small_pixel_delta(tmp
     assert kernels is not None, cuda_backend._FUSED_DIRECT_RENDER_KERNELS_ERRORS
     deltas, old_deltas, cpu_deltas = [], [], []
     for logical_t in (17, 25):
-        cube = (np.asarray(source) if logical_t == source.shape[0] else
-            cv2.resize(np.asarray(source).reshape(source.shape[0], -1),
-                (source.shape[1]*source.shape[2], logical_t), interpolation=cv2.INTER_LINEAR)
-                .reshape(logical_t, *source.shape[1:]))
+        cube_shape = (logical_t, *source.shape[1:])
+        cube = resize_volume_to_processing_cube_gray8(source, cube_shape, tmp_path/'cube.dat',
+            destination=np.empty(cube_shape, np.uint8))
         views = geometry.get_view_infos(logical_t, 39, 47, cartesian_views=(),
             tilt_groups=resolve_tilted_view_groups(['transverse,sagittal,coronal:20:both']),
             azimuthal_views=(), azimuthal_azimuth_angles=())

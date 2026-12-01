@@ -23,9 +23,10 @@ def preflight_tta_scheduler(*, gpu_device_count, cpu_enabled, tile_configs, view
         unsupported = [v.name for v in views if not cpu_inference_supports_view(v)]
         if unsupported:
             raise ValueError(f'OpenVINO cannot execute requested detector views {unsupported}')
-    from .native_cpu import load_native_cpu
+    from .native_cpu import load_native_cpu, report_native_cpu_dispatch
 
     load_native_cpu()
+    report_native_cpu_dispatch()
     scheduler_options = {'tiles': True} if tile_configs else {}
     global _native_preflight_reported
     if _native_preflight_reported:

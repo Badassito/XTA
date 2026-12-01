@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import math
+import sys
 import threading
 import time
 import weakref
@@ -1150,18 +1151,15 @@ def _try_label_slices_stage_a_gpu(
     if not gpu_slice_labeling_enabled():
         return False, None
     try:
-        import torch  # type: ignore
+        if interpolation_process_worker_active() and not gpu_slice_labeling_in_children_enabled():
+            # Only warm inference workers may use GPU labeling without opting
+            # in. Avoid importing Torch or probing devices in a cold child.
+            torch = sys.modules.get('torch')
+            if torch is None or not bool(torch.cuda.is_initialized()):
+                return False, None
+        else:
+            import torch  # type: ignore
         if not bool(torch.cuda.is_available()):
-            return False, None
-        if (
-            interpolation_process_worker_active()
-            and not gpu_slice_labeling_in_children_enabled()
-            and not bool(torch.cuda.is_initialized())
-        ):
-            # Dedicated interpolation children refuse to CREATE a CUDA context just for
-            # labeling (init latency + VRAM, times up to 6 children). The aux GPU-worker
-            # hosts enter through the same entry point but already own a live
-            # context from inference — they proceed.
             return False, None
         cp_mod = _try_import_cupy_ndimage()
         if cp_mod is None:

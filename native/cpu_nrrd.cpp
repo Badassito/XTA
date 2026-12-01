@@ -258,8 +258,22 @@ bool resize_from_prefix(const Plane<Prefix>& integral, const Plane<Byte>& crop,
     return any;
 }
 
+struct AreaPrefixScratch {
+    std::unique_ptr<std::uint32_t[]> sums;
+    Index capacity = 0;
+
+    std::uint32_t* reserve(Index entries) {
+        if (entries > capacity) {
+            sums.reset();
+            sums.reset(new std::uint32_t[static_cast<std::size_t>(entries)]);
+            capacity = entries;
+        }
+        return sums.get();
+    }
+};
+
 bool area_resize(const Plane<Byte>& crop, const Box& source, const Geometry& geometry,
-                 const Box& target, const Plane<Byte>& restored) {
+                 const Box& target, const Plane<Byte>& restored, AreaPrefixScratch& scratch) {
     const auto pixels = checked_extent(source.height(), source.width());
     if (static_cast<std::uint64_t>(pixels) > std::numeric_limits<std::uint32_t>::max()) {
         // An oversized crop needs a wider prefix than its four-byte-per-cell budget.
@@ -268,9 +282,9 @@ bool area_resize(const Plane<Byte>& crop, const Box& source, const Geometry& geo
     }
     const Index stride = checked_add(source.width(), 1);
     const Index entries = checked_extent(checked_add(source.height(), 1), stride);
-    auto sums = std::unique_ptr<std::uint32_t[]>(new std::uint32_t[static_cast<std::size_t>(entries)]);
-    const auto integral = dense_plane(sums.get(), stride);
-    std::fill_n(sums.get(), stride, 0u);
+    auto* sums = scratch.reserve(entries);
+    const auto integral = dense_plane(sums, stride);
+    std::fill_n(sums, stride, 0u);
     for (Index y = 0; y < source.height(); ++y) {
         integral.store(y + 1, 0, 0u);
         std::uint32_t row = 0;
@@ -334,9 +348,9 @@ public:
     }
 
     bool resize(const Plane<Byte>& crop, const Box& source, const Box& region,
-                const Plane<Byte>& output) const {
+                const Plane<Byte>& output, AreaPrefixScratch& scratch) const {
         if (mode == area) {
-            return area_resize(crop, source, grid, region, output);
+            return area_resize(crop, source, grid, region, output, scratch);
         }
         bool any = mode == identity;
         for (Index y = 0; y < region.height(); ++y) {
@@ -556,7 +570,8 @@ PyObject* area_crop_resize(PyObject*, PyObject* raw) {
             }
         } else if (target.nonempty()) {
             GilRelease unlock;
-            area_resize(plane<Byte>(crop), source, grid, target, plane<Byte>(out));
+            AreaPrefixScratch scratch;
+            area_resize(plane<Byte>(crop), source, grid, target, plane<Byte>(out), scratch);
         }
         Py_RETURN_NONE;
     });
@@ -668,31 +683,44 @@ PyObject* fill_restored_member_group(PyObject*, PyObject* raw) {
         {
             GilRelease unlock;
             std::vector<Byte> crop_bytes, restored_bytes;
+            AreaPrefixScratch scratch;
+            Index restored_source = -1;
+            Box restored_region{};
+            bool restored_has_foreground = false;
             member_slices(first, count, source_ptr.shape(0) - 1, total, [&](Index z, Index slot) {
                 const Index row = slot * window.height();
                 Box combined{plan.grid.out_h, plan.grid.out_w, 0, 0};
                 auto range = destinations(source_ptr, z, source_index.shape(0));
                 for (Index t = range.first; t < range.stop; ++t) {
                     const Index source_z = source_index.load<std::int64_t>(t);
-                    if (!crops.active(source_z)) {
+                    // Adjacent Z bins can share a source plane. Its XY restore only
+                    // depends on the source crop and the common member resize plan.
+                    if (restored_source < 0 || source_z != restored_source) {
+                        if (!crops.active(source_z)) {
+                            continue;
+                        }
+                        const auto box = crops.box(source_z);
+                        const auto region = plan.region(box);
+                        if (!region.nonempty()) {
+                            continue;
+                        }
+                        if (!contains(window, region)) {
+                            throw std::invalid_argument("Restored NRRD crop exceeds its certified member window");
+                        }
+                        crop_bytes.resize(static_cast<std::size_t>(checked_extent(box.height(), box.width())));
+                        const auto crop = dense_plane(crop_bytes.data(), box.width());
+                        crops.decode(source_z, box, crop);
+                        restored_bytes.resize(static_cast<std::size_t>(checked_extent(region.height(), region.width())));
+                        const auto restored = dense_plane(restored_bytes.data(), region.width());
+                        restored_has_foreground = plan.resize(crop, box, region, restored, scratch);
+                        restored_source = source_z;
+                        restored_region = region;
+                    }
+                    if (!restored_has_foreground) {
                         continue;
                     }
-                    const auto box = crops.box(source_z);
-                    const auto region = plan.region(box);
-                    if (!region.nonempty()) {
-                        continue;
-                    }
-                    if (!contains(window, region)) {
-                        throw std::invalid_argument("Restored NRRD crop exceeds its certified member window");
-                    }
-                    crop_bytes.resize(static_cast<std::size_t>(checked_extent(box.height(), box.width())));
-                    const auto crop = dense_plane(crop_bytes.data(), box.width());
-                    crops.decode(source_z, box, crop);
-                    restored_bytes.resize(static_cast<std::size_t>(checked_extent(region.height(), region.width())));
+                    const auto& region = restored_region;
                     const auto restored = dense_plane(restored_bytes.data(), region.width());
-                    if (!plan.resize(crop, box, region, restored)) {
-                        continue;
-                    }
                     or_plane(restored, {output.ptr(row + (region.y0 - window.y0), region.x0 - window.x0), output.stride(0), output.stride(1)},
                              region.height(), region.width());
                     combined.y0 = std::min(combined.y0, region.y0);
@@ -760,6 +788,7 @@ PyObject* resize_records_for_tee(PyObject*, PyObject* raw) {
         const Buffer results(pixels.get(), "NRRD tee payload", 1, true);
         {
             GilRelease unlock;
+            AreaPrefixScratch scratch;
             for (const auto& item : staged) {
                 const auto i = item.record;
                 const Box region{regions.load<std::int64_t>(i, 0), regions.load<std::int64_t>(i, 1),
@@ -767,7 +796,7 @@ PyObject* resize_records_for_tee(PyObject*, PyObject* raw) {
                 const auto offset = regions.load<std::int64_t>(i, 4);
                 const Plane<Byte> crop{source.ptr(item.row, item.source.x0 - column_origin), source.stride(0), source.stride(1)};
                 if (!plan.resize(crop, item.source, region,
-                                 dense_plane(reinterpret_cast<Byte*>(results.ptr(offset)), region.width()))) {
+                                 dense_plane(reinterpret_cast<Byte*>(results.ptr(offset)), region.width()), scratch)) {
                     regions.store<std::int64_t>(region.y0, i, 2);
                     regions.store<std::int64_t>(region.x0, i, 3);
                 }

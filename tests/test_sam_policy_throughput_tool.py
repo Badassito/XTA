@@ -121,13 +121,14 @@ def test_branch_provenance_exceptions_never_hide_owner_packet_or_conflict_change
 
 def test_reconstruction_preserves_intentional_caps_only():
     receipt = dict(resolved_policy={'kind': 'conservative', 'max_group_bytes': 256,
-        'rescue_max_plane_bytes': 128, 'min_endpoint_recall': .5},
-        selection_resources={'explicit_topology_cap': False, 'explicit_plane_cap': True})
+        'min_endpoint_recall': .5},
+        selection_resources={'explicit_topology_cap': False})
     policy = tool.policy_for_reference(receipt)['sam_bridge_policy']
     assert 'max_group_bytes' not in policy
-    assert policy['rescue_max_plane_bytes'] == 128
     assert policy['min_endpoint_recall'] == .5
     assert receipt['resolved_policy']['max_group_bytes'] == 256
+    receipt['selection_resources']['explicit_topology_cap'] = True
+    assert tool.policy_for_reference(receipt)['sam_bridge_policy']['max_group_bytes'] == 256
 
 
 def test_reference_replay_mode_matches_without_whitelisting_dependency_status():

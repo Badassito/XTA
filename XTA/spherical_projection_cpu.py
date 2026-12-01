@@ -1,6 +1,8 @@
 """Ahead-of-time Spherical CPU pull with float64 categorical geometry."""
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .native_cpu import kernels
@@ -29,12 +31,15 @@ def _spherical_cpu_kernel_arguments(source, view, radii, rotation, output_shape,
     boxes = _EMPTY_BOXES if bboxes is None else np.asarray(bboxes)
     if boxes.dtype != np.int64 or boxes.shape != ((0, 4) if bboxes is None else (len(radii), 4)):
         raise ValueError('Compiled Spherical bounding boxes must be int64 shell bounds')
+    minimum, maximum = float(view.spherical_min_radius), float(view.spherical_max_radius)
+    if not (math.isfinite(minimum) and math.isfinite(maximum) and minimum <= maximum):
+        raise ValueError('Spherical radius bounds must be finite and ordered')
     return (
         source, radii, rotation, boxes, bboxes is not None,
         out_t, out_h, out_w, int(view.full_t), int(view.full_h), int(view.full_w),
         int(view.spherical_face), int(view.spherical_face_intervals),
         int(view.spherical_u_origin), int(view.spherical_v_origin), int(view.src_h), int(view.src_w),
-        float(view.spherical_min_radius), float(view.spherical_max_radius), z, first, stop,
+        minimum, maximum, z, first, stop,
         0, 0, 0, False,
     )
 

@@ -2,7 +2,6 @@
 from concurrent.futures import Future
 from contextlib import contextmanager
 import os
-import sqlite3
 import threading
 from types import SimpleNamespace
 
@@ -81,46 +80,37 @@ def session(pool,*,n=24,h=3,w=5,torch=None,publisher=None):
     return capture,frames
 
 
-def test_session_reuses_writer_and_retries_busy_packet(tmp_path, monkeypatch):
+def test_session_reuses_writer_and_publishes_committed_packets(tmp_path, monkeypatch):
     from XTA import gray_cache
     cache = payload(17)
     cache['store_root'] = tmp_path
     cache['spec'].update(source_identity='test', physical_view_record={})
-    real_connect = sqlite3.connect
     opened, closed = [], []
-    transactions = 0
+    writer_type = gray_cache.GrayCacheWriter
 
-    class Connection(sqlite3.Connection):
-        def execute(self, sql, *args, **kwargs):
-            nonlocal transactions
-            if sql == 'BEGIN IMMEDIATE':
-                transactions += 1
-                if transactions == 2:
-                    raise sqlite3.OperationalError('database is locked')
-            return super().execute(sql, *args, **kwargs)
+    class Writer(writer_type):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            opened.append(self)
 
         def close(self):
             assert capture._writer_lock.locked()
             closed.append(self)
             super().close()
 
-    def connect(*args, **kwargs):
-        connection = real_connect(*args, **kwargs, factory=Connection)
-        opened.append(connection)
-        return connection
-
-    monkeypatch.setattr(gray_cache.sqlite3, 'connect', connect)
+    monkeypatch.setattr(gray_cache, 'GrayCacheWriter', Writer)
     monkeypatch.setattr(gray_cache.shutil, 'disk_usage', lambda _path: SimpleNamespace(free=64*1024**3))
     pool = GrayCapturePool(cache['host_capacity_bytes'], cpu_workers=2)
     capture = GrayCaptureSession(pool, cache, torch=fake_torch(), device='cuda:0')
     try:
         capture.capture_gpu(Tensor(np.ones((17, 3, 3, 5), np.float32)), range(17), None)
-        result = capture.finish_capture().result(timeout=10)
-        assert result['gray_capture_committed_frames'] == 17
-        assert result['gray_capture_packets'] == 3
-        assert result['gray_capture_sealed']
-        assert transactions == 6  # Initialization, three packets, one retry, one seal.
-        assert len(opened) == 1 and closed == opened
+        receipt = capture.finish_capture().result(timeout=5)
+        assert receipt['gray_capture_committed_frames'] == 17
+        assert receipt['gray_capture_packets'] == 3 and receipt['gray_capture_sealed']
+        assert len(opened) == 1 and opened == closed
+        path = gray_cache.gray_cache_path(tmp_path, cache['spec'])
+        with gray_cache.GrayCacheReader(path, cache['spec']) as reader:
+            np.testing.assert_array_equal(reader.read_crop(16,(0,0,3,5)), 255)
     finally:
         pool.close()
 

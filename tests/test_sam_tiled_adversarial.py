@@ -140,8 +140,8 @@ def test_large_discarded_halo_leak_rejects_instead_of_hiding_in_owned_cores(tmp_
     bundle, body = _fixture(tmp_path, leak='large')
     assert np.array_equal(bundle.raw_mask('R', 1), body)
     assert bundle.halo_union_mask('R', 1)[3, 992]
-    receipt = select_sam_proposals(bundle)
-    assert receipt['resolved_policy']['version'] == 5
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':3}})
+    assert receipt['resolved_policy']['version'] == 3
     assert receipt['selected_run_ids'] == []
     measurement = receipt['run_receipts']['R']['measurements']
     assert measurement['containment'][1]['outside'] == 0
@@ -151,7 +151,7 @@ def test_large_discarded_halo_leak_rejects_instead_of_hiding_in_owned_cores(tmp_
 
 def test_small_halo_noise_filtered_for_quality_but_raw_halo_evidence_preserved(tmp_path):
     bundle, body = _fixture(tmp_path, leak='small')
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':3}})
     assert receipt['selected_run_ids'] == ['R']
     measurement = receipt['run_receipts']['R']['measurements']
     assert measurement['tile_halo_containment'][1]['raw_outside'] == 1
@@ -194,12 +194,12 @@ def test_tiled_replay_uses_saved_mode_and_exact_core_masks_regardless_of_env(tmp
     bundle, body = _fixture(tmp_path, leak='small')
     original = bundle.evidence_fingerprint
     monkeypatch.setenv('YOLO_TTA_SAM_CROP_MODE', 'whole')
-    online = select_sam_proposals(bundle)
+    online = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':3}})
     monkeypatch.setenv('YOLO_TTA_SAM_CROP_MODE', 'invalid')
-    replay = select_sam_proposals(bundle)
+    replay = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':3}})
     assert replay['selected_run_ids'] == online['selected_run_ids']
     assert replay['policy_hash'] == online['policy_hash']
-    assert replay['resolved_policy']['version'] == 5
+    assert replay['resolved_policy']['version'] == 3
     mask = next(mask for _, _, native_frame, _, mask in iter_selected_native_crops(bundle, replay, direction='forward')
                 if native_frame == 1)
     assert mask.shape == SHAPE and np.array_equal(mask, body)
@@ -210,10 +210,10 @@ def test_tiled_replay_uses_saved_mode_and_exact_core_masks_regardless_of_env(tmp
 def test_legacy_whole_replay_does_not_read_tiled_env_or_create_v3(tmp_path, monkeypatch):
     from tests.test_sam_radius_filter_adversarial import _bundle, _raw
     bundle = _bundle(tmp_path, [('F', _raw(), 'forward')])
-    baseline = select_sam_proposals(bundle)
+    baseline = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':2}})
     monkeypatch.setenv('YOLO_TTA_SAM_CROP_MODE', 'tiled')
-    selected = select_sam_proposals(bundle)
-    assert selected['resolved_policy']['version'] == 4
+    selected = select_sam_proposals(bundle, {'sam_bridge_policy':{'version':2}})
+    assert selected['resolved_policy']['version'] == 2
     assert selected['selected_run_ids'] == baseline['selected_run_ids']
     assert selected['policy_hash'] == baseline['policy_hash']
 

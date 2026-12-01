@@ -8,7 +8,7 @@ from XTA import sam_policy
 from XTA.sam_filtering import build_mask_filter
 from XTA.sam_resources import admit_sam_parent_resources
 from XTA.sam_mask_reader import SamMaskReader
-from tests.test_sam_guarded_rescue import _bundle
+from tests.test_sam_policy_contracts import _bundle
 from tests.test_sam_selection_resources import Pool, GIB
 
 
@@ -30,7 +30,6 @@ def test_live_parallel_measurements_are_exact_and_really_concurrent(tmp_path, mo
     assert parallel['selected_run_ids'] == serial['selected_run_ids']
     assert parallel['run_receipts'] == serial['run_receipts']
     assert parallel['group_receipts'] == serial['group_receipts']
-    assert parallel['guarded_rescue'] == serial['guarded_rescue']
     assert parallel['resolved_policy'] == serial['resolved_policy']
     assert parallel['policy_hash'] == serial['policy_hash']
     execution = parallel['selection_resources']['intrinsic_measurements']

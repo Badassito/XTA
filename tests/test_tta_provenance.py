@@ -1,6 +1,8 @@
 """TTA source receipts record actual bytes without loading optional runtimes."""
 import hashlib
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 from XTA.tta_provenance import _source_record
 from XTA import tta_provenance
@@ -73,6 +75,38 @@ def test_execution_receipt_fingerprints_every_package_source_automatically(tmp_p
     assert after['package_python_sources']['file_count'] == 4
     assert after['package_python_sources']['sha256'] != before['package_python_sources']['sha256']
     assert 'spherical_sources' not in after
+
+
+def test_execution_receipt_reads_only_the_published_source_record(tmp_path, monkeypatch):
+    package = tmp_path / 'package'
+    package.mkdir()
+    _fixture_package(package, monkeypatch, {'pipeline.py': b'package bytes'})
+    alternate = tmp_path / 'alternate.py'
+    alternate.write_bytes(b'alternate bytes')
+    monkeypatch.setitem(sys.modules, 'XTA.pipeline', SimpleNamespace(__file__=str(alternate)))
+    original = Path.read_bytes
+    alternate_reads = []
+
+    def record_alternate_read(path):
+        if path == alternate:
+            alternate_reads.append(path)
+        return original(path)
+
+    monkeypatch.setattr(Path, 'read_bytes', record_alternate_read)
+    initial = tta_provenance._execution_runtime_provenance()
+    assert initial['modules']['pipeline'] == {
+        'path': str(package / 'pipeline.py'), 'loaded_in_parent': True,
+        'sha256': hashlib.sha256(b'package bytes').hexdigest(),
+    }
+    assert not alternate_reads
+
+    (package / 'pipeline.py').unlink()
+    final = tta_provenance._execution_runtime_provenance()
+    assert final['modules']['pipeline'] == {
+        'path': str(alternate), 'sha256': hashlib.sha256(b'alternate bytes').hexdigest(),
+    }
+    assert alternate_reads == [alternate]
+    assert final['package_python_sources']['file_count'] == 0
 
 
 def test_execution_receipt_aggregate_equals_lta_package_fingerprint(tmp_path, monkeypatch):

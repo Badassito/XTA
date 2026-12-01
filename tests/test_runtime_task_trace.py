@@ -119,6 +119,7 @@ class RuntimeTaskTraceTests(unittest.TestCase):
 
     def test_out_of_order_deferred_results_keep_their_own_task_identity(self):
         from XTA import workers
+        from XTA.tta_worker_transport import DetectorActorResultError, DetectorActorTransportError
         tree = ast.parse(inspect.getsource(workers._gpu_inference_worker_main))
         names = {'_publish_deferred', '_schedule_deferred_publication'}
         definitions = [node for node in tree.body[0].body if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -130,7 +131,8 @@ class RuntimeTaskTraceTests(unittest.TestCase):
 
         namespace = dict(Future=Future, threading=threading, pending_publications=set(),
             publication_condition=threading.Condition(), result_queue=outgoing, gpu_index=2,
-            runtime_trace_event=trace,
+            runtime_trace_event=trace, DetectorActorResultError=DetectorActorResultError,
+            DetectorActorTransportError=DetectorActorTransportError,
             _publish_detector_result=workers._publish_detector_result)
         exec(compile(ast.fix_missing_locations(program), '<worker-deferred-trace>', 'exec'), namespace)
         first, second = Future(), Future()

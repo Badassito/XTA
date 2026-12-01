@@ -3,6 +3,45 @@
 Use descriptive names for project functions and files. Keep personal names
 out of those identifiers and filenames.
 
+# Long-turn native builds and copied deployments
+
+For XTA work, record the active turn's start once. Prefer the Codex thread
+metadata `turns[].startedAt` (the current thread ID is available as
+`CODEX_THREAD_ID`); otherwise record the first clock reading and identify it as
+a lower bound. Preserve that start across compaction and clarifying messages
+about the same work. Do not repeatedly poll elapsed time.
+
+Make one elapsed-time check near the end of the turn, after source edits settle.
+If the work has taken more than 30 minutes, the coordinator must verify/refresh
+the current Linux deployment cache before the final response:
+
+```text
+python -B tools/build_linux_native_cache.py --evidence-dir ../Scratch/Experiments/TASK_NAME/native-build
+```
+
+Use a task-specific evidence directory. The command reuses verified matching
+keys and compiles only missing native inputs; ordinary unrelated Python edits
+do not require recompilation. Do not wait for the threshold merely to trigger
+a build. Explicit build requests and validation of native changes can require
+earlier builds. If source changes after a build, ensure the final cache still
+matches. Subagents report changes; only the coordinator publishes the pair.
+If the local toolchain is unavailable or a build fails, report that accurately
+and preserve the previous artifacts.
+
+User-approved cleanup exception (2026-11-28): `build/native/` is the persistent,
+Git-ignored deployment directory. Keep its validated binaries and receipts
+during routine cleanup so a file copy of the checkout carries them to the
+cluster. Other generated build/dist/egg-info output, logs, compiler toolchains
+and test artifacts remain disposable or belong in Scratch as before.
+
+Keep only the latest validated CPU/scheduler pair for each refreshed target.
+Publish and verify both new artifacts before retiring recognized older keys
+for that platform/Python ABI. Failed builds must not remove the previous pair.
+Do not remove unrelated files, other targets, symlinks or entries that cannot
+be safely retired. Never kill processes to clean a cache. Windows and Linux
+artifacts are separate targets and may coexist. See Scratch's AGENTS.md for
+the existing WSL/toolchain locations and `docs/native_cpu.md` for deployment.
+
 # Release numbering
 
 Before changing an actual release version, creating a release commit/tag, or

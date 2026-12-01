@@ -120,7 +120,9 @@ def _preflight_lta_storage(
     """Reserve scratch and persistent NRRD capacity before source decode."""
 
     voxel_bytes = math.prod(int(value) for value in plan.volumes[0].source_shape_tyx)
-    base_uint8_volumes = 4 * voxel_bytes
+    frame_count, height, width = map(int, plan.volumes[0].source_shape_tyx)
+    base_uint8_volumes = 3 * voxel_bytes
+    packed_annotation_reserve = frame_count * height * ((width + 7) // 8)
     filter_workspace = (
         4 * voxel_bytes
         if bool(plan.postprocessing.get("enable_3d_void_fill", False))
@@ -158,6 +160,7 @@ def _preflight_lta_storage(
     )
     scratch_estimated = (
         base_uint8_volumes
+        + packed_annotation_reserve
         + filter_workspace
         + keep_replacement
         + worker_union_reserve
@@ -210,7 +213,8 @@ def _preflight_lta_storage(
         "required_bytes_with_headroom": scratch_reservation["required_bytes_with_headroom"],
         "output_required_bytes_with_headroom": output_reservation["required_bytes_with_headroom"],
         "components": {
-            "four_full_uint8_volumes": int(base_uint8_volumes),
+            "three_full_uint8_volumes": int(base_uint8_volumes),
+            "packed_annotation_upper_bound": packed_annotation_reserve,
             "largest_selected_dense_filter_workspace": int(filter_workspace),
             "keep_objects_replacement": int(keep_replacement),
             "bounded_worker_union_reserve": int(worker_union_reserve),
@@ -555,6 +559,17 @@ def _known_background_audit(
 def _restore_authoritative_slices(volume, hard_positive, annotated_frames: Sequence[int]) -> None:
     """Restore complete annotated planes, including their negative pixels."""
 
+    from .lta_union_artifacts import ValidatedUnionArtifact, iter_union_crops
+
+    if isinstance(hard_positive, ValidatedUnionArtifact):
+        hard_positive.revalidate()
+        frames = set(annotated_frames)
+        for frame in frames:
+            volume[frame].fill(0)
+        for frame, (top, left), crop in iter_union_crops(hard_positive):
+            if frame in frames:
+                volume[frame, top:top + crop.shape[0], left:left + crop.shape[1]] = crop
+        return
     for frame in annotated_frames:
         volume[frame] = hard_positive[frame]
 
@@ -612,10 +627,9 @@ def _materialize_source_volume(source: object, *, path: Path):
 
 
 def _hard_positive_volume(source: object, annotations: Sequence[object], *, path: Path):
-    import numpy as np
+    from .lta_union_artifacts import LtaUnionWriter, validate_union_artifact
 
     shape = (int(source.frame_count), int(source.height), int(source.width))
-    volume = np.memmap(path, dtype=np.uint8, mode="w+", shape=shape)
     polygons_by_frame: dict[int, list[object]] = {}
     for annotation in annotations:
         if not annotation.polygons:
@@ -623,15 +637,12 @@ def _hard_positive_volume(source: object, annotations: Sequence[object], *, path
         polygons_by_frame.setdefault(int(annotation.frame_position), []).extend(
             annotation.polygons
         )
-    for frame_index, polygons in sorted(polygons_by_frame.items()):
-        mask = rasterize_polygons_to_shape(
-            polygons,
-            height=shape[1],
-            width=shape[2],
-        )
-        volume[frame_index] |= np.asarray(mask, dtype=np.uint8)
-    volume.flush()
-    return volume
+    with LtaUnionWriter(path, shape=shape, frame_start=0) as writer:
+        for frame_index, polygons in sorted(polygons_by_frame.items()):
+            mask = rasterize_polygons_to_shape(polygons, height=shape[1], width=shape[2])
+            writer.append_chunk(frame_index, mask[None])
+        descriptor = writer.finish()
+    return validate_union_artifact(descriptor)
 
 
 def _source_identity(source: object) -> str:
@@ -1044,9 +1055,12 @@ def _allocate_view_union(view_plan: LtaRuntimeViewPlan, path: Path):
 
 def _load_chain_manifest(result: LtaWorkerResult) -> dict[str, object]:
     path = Path(result.artifact_path).resolve(strict=True)
-    if _sha256_file(path) != result.artifact_sha256:
+    with path.open('rb') as stream:
+        manifest_bytes = stream.read(result.artifact_size_bytes + 1)
+    if (len(manifest_bytes) != result.artifact_size_bytes
+            or hashlib.sha256(manifest_bytes).hexdigest() != result.artifact_sha256):
         raise RuntimeError(f"worker manifest changed after completion: {path}")
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(manifest_bytes.decode("utf-8"))
     if payload.get("status") != "complete" or payload.get("work_id") != result.work_id:
         raise RuntimeError("worker manifest does not match its completed work")
     return payload
@@ -1838,7 +1852,7 @@ def execute_lta_plan(
             source_volume = _materialize_source_volume(source, path=source_cache_path)
         with trace.phase("prepare_authoritative_volume", annotation_count=len(aligned_annotations)):
             hard_positive = _hard_positive_volume(
-                source, aligned_annotations, path=plan.temp_root / "hard_positive.uint8.raw",
+                source, aligned_annotations, path=plan.temp_root / "hard_positive.pack",
             )
         from .runtime import close_memmap_array_without_flush
         close_memmap_array_without_flush(source_volume)
@@ -2236,7 +2250,7 @@ def execute_lta_plan(
                     "temporal_propagation": {
                         "policy": "neighboring_annotated_slice_intervals",
                         "anchor_frame_ranges": [asdict(domain) for domain in domains.values()],
-                        "output_combination": "center_aligned_signed_distance_handoff",
+                        "output_combination": "center_aligned_half_pixel_interface_sdf_handoff",
                         "annotated_slice_indices": annotated_frames,
                         "known_background_slice_indices": list(known_background_frames),
                         "continuation": "nonempty_directional_dogfood_boundaries",

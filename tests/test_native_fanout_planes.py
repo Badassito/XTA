@@ -208,3 +208,87 @@ def test_primary_markers_skip_all_pixel_access_and_siblings_alias_or_batch_empty
         hydrate("m","v",cent,out,conf)
         assert np.array_equal(out,np.broadcast_to(mask.numpy() if cent < 80 else 0,out.shape))
         assert np.array_equal(conf,np.broadcast_to(score.numpy() if cent < 80 else 0,conf.shape))
+
+
+@pytest.mark.parametrize('dtype,strided', [('uint8', False), ('bool', False), ('uint8', True)])
+def test_dense_cpu_cutoff_put_keeps_exact_crop_and_scores(dtype, strided):
+    storage = np.zeros((7, 18), dtype=dtype)
+    mask = storage[:, ::2] if strided else np.zeros((7, 9), dtype=dtype)
+    mask[1, 7] = 1
+    mask[5, 2:4] = 1
+    score = np.arange(63, dtype=np.uint8).reshape(7, 9)
+    writer = MemoryWriter()
+    planes = sink(writer, frames=2)
+    planes.put(70, 0, mask, score, prediction_count=3, frames_with_predictions=1)
+    mask.fill(0)
+    planes.put(70, 1, mask, score, prediction_count=1, frames_with_predictions=0)
+    cropped, observed, metadata = writer.records[70, 8]
+    assert metadata['bbox'] == (1, 6, 2, 8)
+    assert metadata['prediction_count'] == 3 and metadata['frames_with_predictions'] == 1
+    expected = np.zeros((5, 6), np.uint8)
+    expected[0, 5] = 1
+    expected[-1, :2] = 1
+    np.testing.assert_array_equal(cropped, expected)
+    np.testing.assert_array_equal(observed, score[1:6, 2:8])
+    empty = writer.records[70, 9]
+    assert empty[0].shape == empty[1].shape == (0, 0) and empty[2]['bbox'] == (0, 0, 0, 0)
+
+
+
+@pytest.mark.parametrize('lookup_error', ['native-build', 'import', 'attribute'])
+def test_unavailable_native_bounds_scanner_keeps_empty_standalone_journal(tmp_path, monkeypatch, lookup_error):
+    from XTA import native_cpu, sweep_views
+    from XTA.native_cpu_build import NativeCpuBuildError
+
+    error = {'native-build': NativeCpuBuildError, 'import': ImportError, 'attribute': AttributeError}[lookup_error]
+
+    class Unavailable:
+        @property
+        def dense_mask_metadata(self):
+            raise error('test unavailable bounds scanner')
+
+    monkeypatch.setattr(native_cpu, 'kernels', Unavailable())
+    monkeypatch.setattr(sweep_views, 'kernels', Unavailable())
+    shape = (1, 7, 9)
+    writer = sweep_views.NativeTaskFanoutWriter(tmp_path, 'fixture', 'v', shape, (50, 70, 90),
+                                               frame_start=0, expected_frames=1)
+    planes = sink(writer, scores=False)
+    planes.offset = 0
+    for cutoff in (50, 70, 90):
+        planes.put(cutoff, 0, np.zeros(shape[1:], np.uint8), None, prediction_count=1, frames_with_predictions=0)
+    receipt = planes.finish()
+    assert receipt['status'] == 'complete'
+    assert np.all(writer.index[:, 0]['state'] == 1)
+    assert np.all(writer.index[:, 0]['predictions'] == 1)
+
+
+def test_empty_raster_skips_native_bounds_lookup(monkeypatch):
+    from XTA import native_cpu
+
+    class Unexpected:
+        @property
+        def dense_mask_metadata(self):
+            raise AssertionError('zero-sized raster must not look up the native scanner')
+
+    monkeypatch.setattr(native_cpu, 'kernels', Unexpected())
+    writer = MemoryWriter()
+    planes = WorkerCutoffPlanes(writer, floor_cent=50, offset=0, shape=(0, 0), has_scores=False, expected_frames=1)
+    planes.put(70, 0, np.empty((0, 0), np.uint8), None, prediction_count=0, frames_with_predictions=0)
+    assert writer.records[70, 0][2]['bbox'] == (0, 0, 0, 0)
+
+
+def test_native_bounds_scanner_invocation_errors_propagate_without_fallback(monkeypatch):
+    from XTA import native_cpu
+    from XTA.native_cpu_build import NativeCpuBuildError
+
+    failure = NativeCpuBuildError('injected scanner execution error')
+
+    def fail(*_args):
+        raise failure
+
+    monkeypatch.setattr(native_cpu, 'kernels', SimpleNamespace(dense_mask_metadata=fail))
+    writer = MemoryWriter()
+    planes = sink(writer, scores=False)
+    with pytest.raises(NativeCpuBuildError, match='scanner execution error') as caught:
+        planes.put(70, 0, np.ones((7, 9), np.uint8), None, prediction_count=1, frames_with_predictions=1)
+    assert caught.value is failure and not writer.records and planes.reason is None

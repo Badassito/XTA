@@ -280,7 +280,7 @@ def test_new_scope_cannot_downgrade_filtering_by_forging_legacy_selection_metada
     from XTA.sam_policy import select_sam_proposals
     layer, _ = final_fixture(tmp_path)
     bundle = SamEvidenceBundle.open(layer.proposal_evidence_path)
-    selection = select_sam_proposals(bundle)
+    selection = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     selection.pop('mask_filter')
     selection['policy_name'] = 'sam_conservative_v1'
     selection['resolved_policy']['version'] = 1

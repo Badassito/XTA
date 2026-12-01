@@ -9,7 +9,7 @@ import sys
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache-dir", type=Path, help="External build cache (default: XTA_NATIVE_SCHEDULER_CACHE or user cache).")
+    parser.add_argument("--cache-dir", type=Path, help="Build cache (default: XTA_NATIVE_SCHEDULER_CACHE or build/native/native-scheduler).")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
     if (root / "setup.py").is_file():

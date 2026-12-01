@@ -211,7 +211,13 @@ class TiledRunAssembly:
         if set(frames) - set(self.frame_indices):
             raise ValueError("SAM tile returned a frame outside its original hypothesis")
         for frame, mask in frames.items():
-            if mask.shape != (c-a, d-b) or not np.isin(mask, (0, 1)).all():
+            if mask.shape != (c-a, d-b):
+                raise ValueError("SAM tile transfer shape/binary support differs from its context")
+            if mask.dtype == np.uint8:
+                is_binary = int(mask.max(initial=0)) <= 1
+            else:
+                is_binary = mask.dtype == np.bool_ or bool(np.isin(mask, (0, 1)).all())
+            if not is_binary:
                 raise ValueError("SAM tile transfer shape/binary support differs from its context")
             z = self.frame_indices[frame]
             self.raw[z, e-y0:g-y0, f-x0:h-x0] = mask[e-a:g-a, f-b:h-b]

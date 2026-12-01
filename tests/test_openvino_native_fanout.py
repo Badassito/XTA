@@ -384,6 +384,62 @@ def test_real_openvino_cpu_fanout_uses_one_forward_per_rendered_batch(tmp_path, 
         assert sum(value[2]['prediction_count'] for value in records) == expected_stats['prediction_count']
 
 
+def test_batched_fullframe_worker_seals_native_siblings_from_real_openvino_backend(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from XTA import sweep_views
+    from XTA.sweep_view_schedule import SweepViewSchedule
+
+    ov = pytest.importorskip('openvino')
+    from openvino import opset13 as ops
+    batch = 3
+    inputs = ops.parameter([batch, 1, 8, 8], np.float32, name='images')
+    head = np.zeros((batch, 6, 10), np.float32)
+    head[:, :, 0] = [2, 4, 4, 8, .4, 1]
+    head[:, :, 1] = [6, 4, 4, 8, .9, 1]
+    model = ov.Model([ops.constant(head), ops.subtract(inputs, ops.constant(np.float32(.5)))],
+                     [inputs], 'batched_native_fanout')
+    path = tmp_path / 'model.xml'
+    ov.save_model(model, path)
+    runner = workers._OpenVinoCpuSegmenter(
+        str(path), imgsz=8, batch=batch, input_channels=1, requested_precision='fp32',
+        inference_threads=1, physical_cores=1, streams=1, infer_requests=2,
+    )
+    monkeypatch.setenv('XTA_YOLO_SWEEP_ID', 'test-batched-fullframe')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_NATIVE_ROLE', 'produce')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_CUTOFFS_HUNDREDTHS', '15,51,97')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_CUTOFF_HUNDREDTHS', '15')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_WORK_DIR', str(tmp_path))
+    monkeypatch.setenv('XTA_YOLO_SWEEP_OUTPUT_ROOT', str(tmp_path))
+    monkeypatch.delenv('XTA_YOLO_SWEEP_CACHE_DIR', raising=False)
+    cuts = (15, 51, 97)
+    cfg = PredictConfig(imgsz=8, conf=.15, device='cpu', quantize=None, batch=batch)
+    args = SimpleNamespace(augmentation_ratio=1, min_conf=0, min_radius=0, enable_2D_hole_fill=[],
+                           gpu_batch=1, cpu_batch=batch, capture_component_replay=None)
+    plan = SweepViewSchedule(args, cutoff=15, tiles=[], save_options={'nrrd'}, gpu=False, cpu=True,
+                             interpolation=SimpleNamespace(enabled=False, extrapolation_enabled=False))
+    task = _worker_task(tmp_path, 'file')
+    task.update(slice_start=0, slice_count=5, sweep_fanout_eligible=plan.producer)
+    source = np.arange(5 * 8 * 8, dtype=np.uint8).reshape((5, 8, 8))
+    source.tofile(task['source_volume_path'])
+    stats = workers.run_prediction_volume_in_openvino_worker(runner, cfg, task)
+    rec = stats['sweep_native_fanout']
+    assert rec['status'] == 'complete'
+    assert rec['counters']['forward_calls'] == 2
+    assert rec['counters']['rendered_frames'] == 5
+    decision = sweep_views.seal_view_family('tiny', 'transverse', source.shape, cuts, receipts=[rec])
+    assert decision['status'] == 'ready'
+    monkeypatch.delenv('XTA_YOLO_SWEEP_NATIVE_ROLE')
+    for cent in cuts[1:]:
+        reference = workers.run_prediction_volume_in_openvino_worker(runner, replace(cfg, conf=cent / 100), task)
+        mask = np.zeros_like(source)
+        scores = np.zeros_like(source)
+        sweep_views.hydrate('tiny', 'transverse', cent, mask, scores)
+        np.testing.assert_array_equal(mask, np.fromfile(task['result_mask_path'], np.uint8).reshape(source.shape))
+        np.testing.assert_array_equal(scores, np.fromfile(task['result_conf_path'], np.uint8).reshape(source.shape))
+        assert decision['prediction_counts'][cent] == reference['prediction_count']
+        assert decision['frames_with_predictions'][cent] == reference['frames_with_predictions']
+
+
 def test_native_fanout_bypasses_seeded_raw_cache_and_scalar_fallback_still_reuses_it(tmp_path, monkeypatch):
     from XTA.forward_replay import replay_for_model
 

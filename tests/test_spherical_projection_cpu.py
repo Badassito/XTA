@@ -88,6 +88,23 @@ class SphericalCompiledPullTests(unittest.TestCase):
                 # Exact binary pixels also preserve every connected component.
                 np.testing.assert_array_equal(actual, expected)
 
+    def test_nonfinite_or_reversed_radius_bounds_are_rejected_at_both_entries(self):
+        shape = (9, 9, 9)
+        view = build_spherical_view_infos(*shape, targets=('transverse',),
+                                          min_radius=1., patch_size=17, tilted_views=())[0]
+        source = np.ones((view.num_slices, 17, 17), np.uint8)
+        radii = np.asarray(view.spherical_radii, np.float64)
+        rotation = np.asarray(view.spherical_rotation_xyz, np.float64).reshape(3, 3)
+        args = candidate._spherical_cpu_kernel_arguments(source, view, radii, rotation, shape, 4, 0, 81, None)
+        for minimum, maximum in ((float('nan'), 4.), (1., float('nan')),
+                                 (-float('inf'), 4.), (1., float('inf')), (4., 1.)):
+            with self.subTest(minimum=minimum, maximum=maximum):
+                invalid_view = replace(view, spherical_min_radius=minimum, spherical_max_radius=maximum)
+                with self.assertRaisesRegex(ValueError, 'radius bounds must be finite and ordered'):
+                    candidate.prepare_spherical_chunk_native(source, invalid_view, radii, rotation, shape)
+                with self.assertRaisesRegex(ValueError, 'radius bounds must be finite and ordered'):
+                    candidate.kernels.spherical_pull(*args[:17], minimum, maximum, *args[19:])
+
     def test_large_face_lattice_uses_local_patch_indices(self):
         view = build_spherical_view_infos(9, 9, 9, targets=('transverse',),
                                           min_radius=1., patch_size=17, tilted_views=())[0]

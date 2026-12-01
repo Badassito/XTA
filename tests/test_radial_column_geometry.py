@@ -1,7 +1,8 @@
 """Exact Radial column-hoisting dispatch, fallback and optional CUDA parity."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import os
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -9,10 +10,17 @@ from unittest import mock
 import numpy as np
 
 from XTA import cuda_backend as cb
-from tests.test_cylindrical_cuda import resident_engine, shell_views
+from tests.test_cylindrical_cuda import resident_engine as make_resident_engine, shell_views
 
 
 _FAKE_CUPY = SimpleNamespace(asarray=lambda value: value, cuda=SimpleNamespace(Device=nullcontext))
+
+
+def resident_engine(volume, device='cpu', logical_t=None):
+    engine = make_resident_engine(volume, device, logical_t=logical_t)
+    engine._radial_columns_workspace = None
+    engine._radial_columns_lock = threading.Lock()
+    return engine
 
 
 class RadialColumnDispatchTests(unittest.TestCase):
@@ -42,6 +50,7 @@ class RadialColumnDispatchTests(unittest.TestCase):
             with self.subTest(columns=enabled), \
                     mock.patch.object(cb, '_radial_native_kernels', return_value=kernels), \
                     mock.patch.object(cb, '_cupy_external_stream', return_value=engine._stream), \
+                    mock.patch.object(torch.cuda, 'stream', return_value=engine._stream), \
                     mock.patch.object(cb, 'radial_column_geometry_for_shape', return_value=enabled), \
                     mock.patch.object(torch, 'empty', side_effect=allocate), mock.patch('builtins.print'):
                 self.assertIs(engine._render_radial_native_resident_cuda(shell_views()[0], 0), output)
@@ -73,6 +82,8 @@ class RadialColumnDispatchTests(unittest.TestCase):
                 radial_native_f32=scalar, radial_columns_f64=columns, radial_native_columns_f32=sample)
             with mock.patch.object(cb, '_radial_native_kernels', return_value=kernels), \
                     mock.patch.object(cb, '_cupy_external_stream', return_value=nullcontext()), \
+                    mock.patch.object(torch.cuda, 'stream', side_effect=lambda stream: nullcontext()), \
+                    mock.patch.object(torch.Tensor, 'record_stream'), \
                     mock.patch.object(cb, 'radial_column_geometry_for_shape', return_value=enabled), \
                     mock.patch('builtins.print'):
                 result = engine._render_radial_native_resident_cuda(shell_views()[0], 0)
@@ -80,7 +91,7 @@ class RadialColumnDispatchTests(unittest.TestCase):
             self.assertEqual(order, ['columns', 'sample'] if enabled else ['scalar'])
             if enabled:
                 table = columns.call_args.args[2][0]
-                self.assertEqual(tuple(table.shape), (3, 8))
+                self.assertGreaterEqual(table.numel(), 3 * int(shell_views()[0].src_w))
                 self.assertEqual(table.dtype, torch.float64)
                 self.assertIs(sample.call_args.args[2][1], table)
                 self.assertEqual(columns.call_args.kwargs['stream'], sample.call_args.kwargs['stream'])
@@ -100,13 +111,106 @@ class RadialColumnDispatchTests(unittest.TestCase):
             return empty(shape, **kwargs)
         with mock.patch.object(cb, '_radial_native_kernels', return_value=kernels), \
                 mock.patch.object(cb, '_cupy_external_stream', return_value=nullcontext()), \
+                mock.patch.object(torch.cuda, 'stream', side_effect=lambda stream: nullcontext()), \
                 mock.patch.object(cb, 'radial_column_geometry_for_shape', return_value=True), \
                 mock.patch.object(torch, 'empty', side_effect=allocate), mock.patch('builtins.print'):
             for index in (0, 1):
                 engine._render_radial_native_resident_cuda(shell_views()[0], index)
-        self.assertEqual(attempts, [(3, 8)])
+        self.assertEqual([int(np.prod(attempt)) for attempt in attempts], [3 * int(shell_views()[0].src_w)])
         self.assertEqual(scalar.call_count, 2)
         self.assertTrue(engine._radial_column_geometry_disabled)
+
+
+
+    def test_workspace_reuses_capacity_and_preserves_render_stream_handoff(self):
+        import torch
+        engine = resident_engine(np.zeros((11, 13, 15), np.uint8))
+        engine._stream = nullcontext()
+        view = shell_views()[0]
+        widths = (8, 5, 11, 7)
+        allocations = []
+        table_reads = []
+        queued = []
+        active_stream = None
+        empty = torch.empty
+
+        @contextmanager
+        def use_torch_stream(stream):
+            nonlocal active_stream
+            self.assertIsNone(active_stream)
+            active_stream = stream
+            try:
+                yield
+            finally:
+                active_stream = None
+
+        def allocate(shape, **kwargs):
+            output = empty(shape, **kwargs)
+            if kwargs['dtype'] == torch.float64:
+                self.assertIs(active_stream, engine._stream)
+                allocations.append(output)
+            return output
+
+        def write_geometry(grid, block, args, *, stream):
+            geometry, width, _direction, radius, *_ = args
+            self.assertIs(stream, engine._stream)
+            self.assertTrue(engine._radial_columns_lock.locked())
+            self.assertGreaterEqual(geometry.numel(), 3 * int(width))
+            geometry[:3 * int(width)].fill_(float(radius))
+            queued.append('write')
+
+        def sample(grid, block, args, *, stream):
+            _, geometry, output, *_ = args
+            self.assertIs(stream, engine._stream)
+            self.assertTrue(engine._radial_columns_lock.locked())
+            queued.append('sample')
+            table_reads.append(geometry)
+            output.fill_(float(geometry[0]))
+
+        kernels = SimpleNamespace(cp=_FAKE_CUPY, radial_columns_f64=write_geometry, radial_native_columns_f32=sample)
+        with mock.patch.object(cb, '_radial_native_kernels', return_value=kernels), \
+                mock.patch.object(cb, '_cupy_external_stream', return_value=engine._stream), \
+                mock.patch.object(cb, 'radial_column_geometry_for_shape', return_value=True), \
+                mock.patch.object(torch.cuda, 'stream', side_effect=use_torch_stream), \
+                mock.patch.object(torch.Tensor, 'record_stream', autospec=True) as record, \
+                mock.patch.object(torch, 'empty', side_effect=allocate), mock.patch('builtins.print'):
+            for index, width in enumerate(widths):
+                result = engine._render_radial_native_resident_cuda(replace(view, src_w=width), index)
+                self.assertEqual(result.shape[1], width)
+                self.assertTrue(torch.all(result == float(view.radial_radii[index])))
+
+        self.assertEqual(queued, ['write', 'sample'] * len(widths))
+        self.assertEqual(len(allocations), 2)
+        self.assertIs(table_reads[0], table_reads[1])
+        self.assertIs(table_reads[2], table_reads[3])
+        self.assertIsNot(table_reads[0], table_reads[2])
+        self.assertEqual(record.call_count, len(widths))
+        self.assertTrue(all(call.args[-1] is engine._stream for call in record.call_args_list))
+
+    def test_workspace_retirement_requires_successful_render_stream_fence(self):
+        engine = resident_engine(np.zeros((11, 13, 15), np.uint8))
+        table = object()
+        engine._radial_columns_workspace = table
+        engine._azimuthal_texture_ref = None
+        engine._volume_mm = engine._volume_gpu
+        engine._fold_cache = {}
+        engine._tilted_plans = {}
+        engine._fused_azimuthal_taps = {}
+        engine._fused_preflight_validated_families = set()
+        engine._fused_graph_rejected_keys = set()
+        engine._fused_validated_keys = set()
+
+        def fence():
+            self.assertIs(engine._radial_columns_workspace, table)
+
+        engine._stream = SimpleNamespace(synchronize=mock.Mock(side_effect=RuntimeError('test fence failure')))
+        with self.assertRaisesRegex(RuntimeError, 'test fence failure'):
+            engine.release_inference_assets()
+        self.assertIs(engine._radial_columns_workspace, table)
+        engine._stream.synchronize.side_effect = fence
+        retired = engine.release_inference_assets()
+        self.assertIsNone(engine._radial_columns_workspace)
+        self.assertTrue(retired['host_source_preserved'])
 
 
 @unittest.skipUnless(os.environ.get('XTA_TEST_RADIAL_COLUMNS_CUDA') == '1', 'explicit CUDA qualification only')
@@ -131,8 +235,8 @@ class RadialColumnCudaTests(unittest.TestCase):
                             results = []
                             for enabled in (False, True):
                                 with mock.patch.object(cb, 'radial_column_geometry_for_shape', return_value=enabled):
-                                    # Deliberately allocate outside the render stream; scratch
-                                    # record_stream must protect the asynchronous CuPy reads.
+                                    # Invoke from the surrounding Torch stream. The renderer
+                                    # owns scratch allocation on its separate render stream.
                                     results.append(engine._render_radial_native_resident_cuda(view, index))
                             engine._stream.synchronize()
                             self.assertTrue(torch.equal(results[0].view(torch.uint8), results[1].view(torch.uint8)))

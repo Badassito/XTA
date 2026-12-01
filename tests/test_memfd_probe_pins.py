@@ -160,9 +160,9 @@ def test_pin_cleanup_after_fork_lock_reset(tmp_path, monkeypatch):
             assert runtime._MEMFD_OWNER_LOCK is not original
             return 2000
         with monkeypatch.context() as child:
-            for name in ('_MEMMAP_RETIREMENT_LOCK', '_MEMMAP_RETIREMENTS', '_MEMMAP_UNLINK_LOCK',
+            for name in ('_MEMMAP_RETIREMENT_LOCK', '_MEMMAP_RETIREMENTS',
                     '_MEMMAP_UNLINK_EVENT', '_MEMMAP_PENDING_UNLINKS', '_MEMMAP_PENDING_DIRECTORIES',
-                    '_MEMMAP_UNLINK_WORKER', '_MEMFD_OWNER_LOCK'):
+                    '_MEMMAP_UNLINK_WORKER', '_MEMMAP_UNLINK_STARTING', '_MEMFD_OWNER_LOCK'):
                 child.setattr(runtime, name, getattr(runtime, name))
             assert runtime.memfd_ram_headroom(promises((1024, proof)), physical)[1] == 512
         assert_closed(descriptors)

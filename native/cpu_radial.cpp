@@ -460,6 +460,9 @@ public:
             || !std::isfinite(arc_origin) || (tilted && !std::isfinite(tangent))) {
             value_error("Invalid plan-free Radial projection geometry");
         }
+        if (!std::isfinite(min_radius) || !std::isfinite(max_radius) || min_radius > max_radius) {
+            value_error("Radial radius bounds must be finite and ordered");
+        }
         Index height = out_h, width = out_w;
         if (rectangle_width != 0) {
             if (rectangle_width < 0 || rectangle_x < 0 || rectangle_y < 0 || rectangle_y >= out_h
@@ -483,6 +486,11 @@ public:
             result.require<std::uint8_t>();
         }
         GilRelease release;
+        for (Index shell = 0; shell < radii.shape(0); ++shell) {
+            if (!std::isfinite(radii.load<double>(shell))) {
+                throw std::invalid_argument("Radial shell radii must be finite");
+            }
+        }
         constexpr double two_pi = 6.283185307179586476925286766559;
         constexpr double bound_eps = 8.0 * std::numeric_limits<double>::epsilon();
         const Index stack_length = base == 0 ? work_t : (base == 1 ? work_h : work_w);

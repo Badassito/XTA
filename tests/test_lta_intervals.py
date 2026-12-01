@@ -39,6 +39,66 @@ def test_centered_distances_translate_one_branch_without_adding_a_duplicate():
     assert np.array_equal(blend_directional_masks(forward, backward * 0, 0.5), forward)
 
 
+def _thin_to_wide_masks():
+    thin = np.zeros((13, 19), dtype=np.uint8)
+    wide = np.zeros_like(thin)
+    thin[3:10, 7] = 1
+    wide[3:10, 5:10] = 1
+    return thin, wide
+
+
+@pytest.mark.parametrize("fraction, top, bottom", [(0.25, 4, 9), (0.3, 4, 9), (0.5, 3, 10), (0.7, 3, 10)])
+def test_half_pixel_distances_resolve_thin_matching_at_asymmetric_fractions(fraction, top, bottom):
+    thin, wide = _thin_to_wide_masks()
+    # At x=6 and x=8 the thin-side field is -0.5. The wide-side
+    # field is +1.5 along interior rows and +0.5 at the top/bottom.
+    expected = thin.copy()
+    expected[top:bottom, 6:9] = 1
+    np.testing.assert_array_equal(blend_directional_masks(thin, wide, fraction), expected)
+    np.testing.assert_array_equal(blend_directional_masks(wide, thin, 1.0 - fraction), expected)
+
+
+def test_half_pixel_distances_preserve_border_holes_and_unmatched_branches():
+    thin, wide = _thin_to_wide_masks()
+    thin = np.pad(thin[3:10, 7:], ((0, 6), (0, 7)))
+    wide = np.pad(wide[3:10, 7:], ((0, 6), (0, 7)))
+    thin[2:4, 0] = 0
+    thin[1:5, 1] = 1
+    wide[2:4, 0] = 0
+    wide[10:12, 15:17] = 1
+    actual = blend_directional_masks(thin, wide, 0.27)
+    np.testing.assert_array_equal(actual[:, 4:], wide[:, 4:])
+    assert not actual[2:4, 0].any()
+    assert np.all(actual[1:5, 1])
+    assert np.count_nonzero(actual) == 14
+    empty = np.zeros_like(thin)
+    np.testing.assert_array_equal(blend_directional_masks(thin, empty, 0.27), thin)
+    np.testing.assert_array_equal(blend_directional_masks(empty, wide, 0.27), wide)
+    np.testing.assert_array_equal(blend_directional_masks(thin, wide, 0), thin)
+    np.testing.assert_array_equal(blend_directional_masks(thin, wide, 1), wide)
+
+
+def test_directional_handoff_uses_centered_distances_for_a_nonmidpoint(tmp_path):
+    thin, wide = _thin_to_wide_masks()
+    union = np.zeros((11, *thin.shape), dtype=np.uint8)
+    domains = plan_neighbor_anchor_domains([0, 10], len(union))
+    disagreement = []
+    with DirectionalHandoff(tmp_path, union, domains) as handoff:
+        for anchor, mask in ((0, thin), (10, wide)):
+            descriptor = _write_union(tmp_path, f"centered-{anchor}.bits", 3, mask[None])
+            handoff.reduce(
+                descriptor, tile_xyxy=(0, 0, 19, 13), frame_start=3, frame_stop=4,
+                anchor_frame=anchor,
+                windows=({"adapter": {"model_visited_frame_ranges": [(3, 4)]}},),
+            )
+        handoff.compose(observe=lambda *counts: disagreement.append(counts))
+    expected = thin.copy()
+    expected[4:9, 6:9] = 1
+    np.testing.assert_array_equal(union[3], expected)
+    assert np.count_nonzero(union) == 17
+    assert disagreement == [(3, 28, 35)]
+
+
 def test_hollow_component_center_is_exact_across_bounded_bands(monkeypatch):
     from XTA.lta_tracklets import _centered_component
 

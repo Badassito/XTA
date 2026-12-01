@@ -244,6 +244,7 @@ class NativeRingPolicyTests(unittest.TestCase):
                     _ResidentTensorRTRingFatalError=b._ResidentTensorRTRingFatalError,
                     GpuRenderedYoloSource=cuda_backend.GpuRenderedYoloSource,
                     GpuTileRenderedYoloSource=cuda_backend.GpuTileRenderedYoloSource,
+                    kind='tile' if cls is cuda_backend.GpuTileRenderedYoloSource else 'fullframe',
                     view=SimpleNamespace(name='spherical'), gpu_engine=engine, np=np,
                     result_mask=mask, result_conf=None, azimuthal_padding_mask=None,
                     azimuthal_padding_conf=None, retry_with_cpu_render=False)

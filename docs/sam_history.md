@@ -79,114 +79,21 @@ def build_reconciliation():
     }
 ```
 
-## Historical guarded rescue (explicit whole v4 / tiled v5)
+## Retired guarded-rescue selection
 
-These explicitly requested versions resolve to
-`sam_conservative_guarded_rescue_v4` and
-`sam_conservative_tiled_guarded_rescue_v5`. They were defaults before v24.0.2.
-Use `sam_bridge_policy={"version": 4}` (or `5` for tiled evidence) to compare
-their historical behavior. They are separate from the new connected-branch policy.
+Quality versions 4 and 5 and their post-selection guarded-rescue pass are
+retired. Current source rejects explicit requests for those versions or for
+enabling guarded rescue. New runs use the current stock or documented hook
+policies; v6/v7 require their edge contracts instead of falling back to an older
+policy when contracts are missing. Historical artifacts keep their recorded
+metadata, but current execution provides no legacy guarded-rescue replay path.
 
-This is a second **selection** stage over existing complete raw evidence, not
-another interpolation pass or a new model run. Ordinary stock selections are
-kept first and cannot be displaced. Only previously unselected, complete
-families with containment-only candidate rejection can enter rescue. Missing
-observations, unavailable required tile cores, invalid transfers, incomplete
-family inventories, and other safety rejections remain ineligible.
-
-This initial rescue implementation supports **exactly one requested edge per
-group**. Multi-edge groups are excluded with
-`rescue_multibranch_attribution_not_supported`; the exclusion cannot be
-overridden by policy thresholds. Ordinary stock decisions for multi-edge groups
-remain unchanged. Rescue does not salvage individual branches or partition
-branch ownership.
-
-Both directions of the single requested edge need independently original-seeded
-support over every interior slice of its declared write domain. Empty or unknown
-coverage is not agreement. The stronger rescue gates are:
-
-| Rescue measurement | Default requirement |
-| --- | --- |
-| Held-out endpoint recall | At least 0.90 |
-| Endpoint excess in its evaluation region | At most 0.10 |
-| Endpoint excess over the full context against original known family support | At most 0.10; also checked on full halos for tiled runs |
-| Independent forward/backward agreement for the single edge | Aggregate IoU at least 0.95 and every compatible interior-slice IoU at least 0.90 |
-| Independent connection support | Each direction must separately connect the original endpoints through the fixed local contract and attachments; agreement of large masks alone is insufficient |
-| Each anchored component's outside/inside acceptance ratio | At most 0.05; detached components fail except for the bounded nonwriting allowance below |
-| Maximum distance outside acceptance | At most 64 working-canvas pixels |
-| Relevant local acceptance-boundary occupancy | At most 0.25 of the predeclared relevant acceptance-component boundary within the owned branch/original-family acceptance-margin neighborhood; the prediction's bounding box does not set this denominator |
-| Allowed outer-context contact | Observed-family long-axis sides only, with original endpoint, evaluation, and write domains clear of every crop edge by 16 pixels |
-
-Short-axis or ambiguous-axis crop contact fails. A working-canvas edge does not
-prove a physical camera boundary. Crop-edge allowance never widens acceptance
-or the write domain. Rescue still requires the requested local connection,
-rejects unintended observed attachments, and rejects conflicts with previously
-selected groups. Tiled runs check both owned cores and the separately filtered
-full raw-halo union. Their raw halos are never published as additions.
-
-A wholly outside, unanchored component can receive a bounded **nonwriting**
-allowance. Each plane permits at most eight such fragments, each at most
-512 pixels, with a combined area at most 1024 pixels **and** 0.2% of the
-anchored foreground inside acceptance. Every fragment must stay within
-64 working-canvas pixels of acceptance, avoid all crop edges, and have no
-one-pixel contact with the write domain, endpoint evaluation regions,
-or original observed references on the same frame. A larger, distant, crop-censored, protected,
-or partly inside-acceptance detached component still fails. These fragments
-cannot contribute published additions because they lie outside the protected
-write domain. Their raw masks and full halos remain inspectable; this quality
-allowance does not lower or replace the component-radius filter.
-
-The original component-radius filter, write region, coverage rules and topology
-checks are unchanged. Without additional live resource credit, each rescue
-plane retains its 128 MiB workspace bound. An admitted production profile can
-provide a larger workspace, recorded separately from the quality thresholds.
-Planes are conservatively charged at 64 bytes per plane pixel within that
-budget, with at most 256 support
-or acceptance components; further scan limits can refuse evaluation. A group
-refused before generation has no complete raw evidence to rescue. The patch
-therefore does not promise to recover memory-refused groups or qualify a full
-cluster workload.
-
-For a strict comparator using the historical policy identity, an external source
-policy can disable only the additional stage:
-
-```python
-def build_reconciliation():
-    return {
-        "name": "stock_without_guarded_rescue",
-        "mode": "union",
-        "sam_bridge_policy": {"version": 4, "guarded_rescue": False},
-    }
-```
-
-Explicit `sam_bridge_policy={"version": 2}` selects legacy strict whole policy;
-`{"version": 3}` selects legacy strict tiled policy. Automatic rescue does not
-run for a custom `select_proposals` hook or a permissive raw-candidate policy.
-
-Inspect `selection.json` under the scope output. Its `guarded_rescue` entry uses
-`xta.sam_guarded_rescue/1` and records `quality_version`, `enabled`,
-`attempted_group_count`, `rescued_group_ids`, `rescued_run_ids`,
-`rejected_group_count`, `stock_selected_group_ids`, and
-`stock_selected_run_ids`. Per-group and per-run entries preserve `stock_status`
-and `stock_reasons`; a successful addition uses `guarded_rescue_selected`.
-Endpoint, edge-agreement, spill, protected-domain, topology, and conflict reasons
-remain inspectable. `generation.json` records `sam_policy_name`,
-`sam_policy_version`, and the complete `sam_guarded_rescue` summary. The SAM
-console line exposes `rescue_enabled`, `rescued_groups`, `rescued_runs`, and
-`policy_version`, allowing the active cluster policy to be checked directly.
-Spill-plane receipts include `nonwriting_satellites`, their counts/area and
-anchored-inside denominator. Allowed fragments use
-`bounded_nonwriting_satellite_allowed`; aggregate budget failure reports
-`rescue_nonwriting_satellite_plane_budget`.
-`independent_direction_topology` records the separate directional connection
-checks; a failure reports `rescue_independent_direction_local_connection`.
-
-Previously saved selection receipts keep their recorded versions and selected
-contributors. Applying current stock selection to their immutable raw bundle
-creates a new v6/v7 receipt when the saved edge contracts support it; it does
-not rewrite the historical decision. A
-changed parent selection can change ordinary tile admission, so dependent
-consolidated evidence still needs its upstream fingerprint checked or regenerated.
+This selection cleanup does not remove adaptive crop recovery. Enabled TTA
+adaptive retries reject a crop-censored attempt, expand the crop and select only
+the accepted replacement. The implementation remains in sam_crop_retry.py and
+sam_retry_groups.py. LTA retains its separate additive, recentered patch and
+forward-continuation behavior in lta_dynamic_crops.py and
+lta_dynamic_execution.py. Their opt-in settings remain unchanged.
 
 ## Fixed-evidence improvement studies
 

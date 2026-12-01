@@ -22,9 +22,13 @@ def _disabled(task, reason):
 
 def unsupported_worker_fanout(task, shape):
     """A producer receipt also explains why a window had to use ordinary scalar prediction."""
+    name = str(task["view"].name)
+    if task.get("sweep_fanout_eligible") and task.get("kind") == "tile":
+        from .sweep_tile_fanout import tile_product
+        name, _ = tile_product(task)
     return {"status":"unsupported", "supported":False,
             "reason":str(task.get("_sweep_native_decline_reason", "unsupported detector backend")),
-            "model_name":str(task.get("model_name","")), "view_name":str(task["view"].name),
+            "model_name":str(task.get("model_name","")), "view_name":name,
             "native_shape":[int(task["view"].num_slices), int(shape[-2]), int(shape[-1])],
             "slice_count":int(shape[0])}
 
@@ -35,26 +39,54 @@ def open_worker_fanout(task, cfg, *, backend, shape, has_scores, padding_count=0
         return None
     if task.get("sweep_fanout_eligible") is not True:
         return _disabled(task, "scalar configuration outside native fanout contract")
-    if (task.get("kind") != "fullframe" or task.get("augmentation_pass_tasks")
-            or padding_count or int(cfg.batch) != 1 or task.get("device_hole_fill")
+    if task.get("sweep_tile_journal_decline_reason"):
+        return _disabled(task, task["sweep_tile_journal_decline_reason"])
+    if task.get("kind") == "tile" and task.get("canonical_image_spec"):
+        return _disabled(task, "requested tile images require scalar rendering")
+    if (task.get("kind") not in ("fullframe", "tile") or task.get("augmentation_pass_tasks")
+            or task.get("device_hole_fill")
             or task.get("sweep_fanout_hole_fill") or task.get("enable_yolo_hole_fill")
             or float(task.get("streaming_cleanup_min_conf", 0)) != 0
             or float(task.get("streaming_cleanup_min_radius", 0)) != 0):
-        return _disabled(task, "unqualified tile, augmentation, padding or cleanup")
+        return _disabled(task, "unqualified task, augmentation, padding or cleanup")
     if backend == "cuda" and cfg.task != "segment":
         return _disabled(task, "native GPU fanout requires direct instance segmentation")
+    if padding_count and (backend != "cuda" or task.get("kind") != "fullframe"):
+        return _disabled(task, "CPU and tiled azimuthal seam lanes require scalar replay")
+    if padding_count and (not 0 < int(padding_count) < int(cfg.batch)
+                          or getattr(task.get("view"), "family", None) != "azimuthal"):
+        return _disabled(task, "azimuthal seam count is incompatible with batch or view geometry")
+    if (int(cfg.batch) != 1 and backend != "cuda"
+            and not (backend == "openvino_cpu" and task.get("kind") == "fullframe")):
+        return _disabled(task, "batched CPU tiles and unsupported backends require scalar native publication")
     from .sweep_views import SweepViewCapacityError, begin_task_fanout
     frames, h, w = map(int, shape)
+    padding_specs = ()
+    if padding_count:
+        from .geometry import azimuthal_batch_padding_frame_specs
+        padding_specs = azimuthal_batch_padding_frame_specs(
+            task["view"], frames, int(cfg.batch), slice_offset=int(task.get("slice_start", 0)),
+        )
+        if len(padding_specs) != int(padding_count):
+            return _disabled(task, "azimuthal seam destination inventory differs from worker padding")
     full_shape = (int(task["view"].num_slices), h, w)
+    product_name = str(task["view"].name)
+    product_options = {}
+    if task.get("kind") == "tile":
+        from .sweep_tile_fanout import tile_product
+        product_name, identity = tile_product(task)
+        product_options = dict(product_name=product_name, identity=identity)
     try:
         floor_cent = int(os.environ["XTA_YOLO_SWEEP_CUTOFF_HUNDREDTHS"])
         writer = begin_task_fanout(task, cfg, backend=backend, expected_frames=frames,
-                                   padding_count=0, native_shape=full_shape, scalar_owned_cutoff=floor_cent)
+                                   padding_count=len(padding_specs), native_shape=full_shape,
+                                   scalar_owned_cutoff=floor_cent,
+                                   **product_options)
     except (OSError, MemoryError, SweepViewCapacityError) as error:
         return _disabled(task, f"native journal admission: {error}")
     if writer is None:
         return _disabled(task, "native journal not admitted")
-    if os.environ.get("XTA_YOLO_SWEEP_NATIVE_ASYNC_WRITE", "1") != "0":
+    if task.get("kind") != "tile" and os.environ.get("XTA_YOLO_SWEEP_NATIVE_ASYNC_WRITE", "1") != "0":
         # Packing, compression and appends leave the inference thread; one
         # FIFO encoder keeps payload order and index rows byte-identical.
         start = getattr(writer, "start_background_encoding", None)
@@ -62,21 +94,24 @@ def open_worker_fanout(task, cfg, *, backend, shape, has_scores, padding_count=0
             start()
     sink = WorkerCutoffPlanes(writer, floor_cent=floor_cent,
                               offset=int(task.get("slice_start", 0)), shape=(h,w),
-                              has_scores=bool(has_scores), expected_frames=frames)
-    sink.receipt_context = {"model_name":str(task.get("model_name","")), "view_name":str(task["view"].name),
+                              has_scores=bool(has_scores), expected_frames=frames,
+                              padding_specs=padding_specs)
+    sink.receipt_context = {"model_name":str(task.get("model_name","")), "view_name":product_name,
                             "native_shape":list(full_shape)}
     return sink
 
 
 class WorkerCutoffPlanes:
     """Serialize bounded writes; one family failure invalidates the entire task window."""
-    def __init__(self, writer, *, floor_cent, offset, shape, has_scores, expected_frames):
+    def __init__(self, writer, *, floor_cent, offset, shape, has_scores, expected_frames,
+                 padding_specs=()):
         self.writer = writer
         self.floor_cent = floor_cent
         self.offset = offset
         self.shape = shape
         self.has_scores = has_scores
         self.expected_frames = expected_frames
+        self.padding_specs = tuple(padding_specs)
         self._siblings = tuple(v for v in writer.cutoffs if v != floor_cent)
         self._lock = threading.RLock()
         self.reason = None
@@ -168,6 +203,19 @@ class WorkerCutoffPlanes:
             self._floor_seen[index] = True
             self.frames_written += 1
 
+    def record_padding_floor(self, spec):
+        with self._lock:
+            if self.reason is not None:
+                return
+            ordinal = int(spec.azimuthal_padding_ordinal)
+            if not 0 <= ordinal < len(self.padding_specs) or self.padding_specs[ordinal] != spec:
+                from .sweep_views import SweepViewIntegrityError
+                raise SweepViewIntegrityError("GPU seam frame differs from the native task inventory")
+            self.writer.put_scalar_owned_padding(
+                self.floor_cent, int(spec.global_destination_index), ordinal,
+            )
+            self.frames_written += 1
+
     def _finish_floor(self):
         if not self.scalar_owned_floor:
             return
@@ -205,7 +253,8 @@ class WorkerCutoffPlanes:
         self.frames_written += 1
         self.counters["bulk_empty_frames"] = self.counters.get("bulk_empty_frames",0)+1
 
-    def _write(self, cutoff, index, mask, scores, bbox, count, frames, *, allow_alias=False, reused=False):
+    def _write(self, cutoff, index, mask, scores, bbox, count, frames, *, allow_alias=False,
+               reused=False, padding_spec=None):
         if self.reason is not None:
             return
         if self.has_scores and scores is None:
@@ -214,7 +263,16 @@ class WorkerCutoffPlanes:
         with self._lock:
             if self.reason is not None:
                 return
-            if not mask.size and hasattr(self.writer, "put_empty_range"):
+            if padding_spec is not None:
+                self._flush_empty(cutoff)
+                self.writer.put(
+                    int(cutoff), int(padding_spec.global_destination_index), mask,
+                    scores if self.has_scores else None, bbox=bbox,
+                    prediction_count=int(count), frames_with_predictions=int(frames),
+                    is_padding=True, padding_ordinal=int(padding_spec.azimuthal_padding_ordinal),
+                )
+                self.frames_written += 1
+            elif not mask.size and hasattr(self.writer, "put_empty_range"):
                 self._record_empty(cutoff,index,count,frames)
             else:
                 self._flush_empty(cutoff)
@@ -273,6 +331,7 @@ class WorkerCutoffPlanes:
         """Emit one already-restored CPU plane, cropping endpoint-empty rows and columns."""
         if self.reason is not None:
             return
+        scanning_native = False
         try:
             if proto_treated:
                 self.disable("unqualified proto treatment")
@@ -283,13 +342,28 @@ class WorkerCutoffPlanes:
             mask = np.asarray(mask)
             if mask.shape != self.shape or (score is not None and np.shape(score) != self.shape):
                 raise ValueError("native mask or confidence grid mismatch")
-            occupied_y = np.flatnonzero(mask.any(axis=1))
-            if occupied_y.size:
-                occupied_x = np.flatnonzero(mask.any(axis=0))
-                y0, y1 = int(occupied_y[0]), int(occupied_y[-1]) + 1
-                x0, x1 = int(occupied_x[0]), int(occupied_x[-1]) + 1
-            else:
-                y0 = y1 = x0 = x1 = 0
+            y0 = y1 = x0 = x1 = 0
+            scan = None
+            if mask.size and mask.dtype in (np.uint8, np.bool_) and mask.flags.c_contiguous:
+                from .native_cpu import kernels
+                from .native_cpu_build import NativeCpuBuildError
+
+                try:
+                    scan = kernels.dense_mask_metadata
+                except (NativeCpuBuildError, ImportError, AttributeError):
+                    pass  # A source checkout can still write empty journals without this optional scan.
+            if scan is not None:
+                scanning_native = True
+                fields = scan(mask.view(np.uint8)[None, ...], 0, 1)
+                scanning_native = False
+                if fields[0][4]:
+                    y0, y1, x0, x1 = map(int, fields[0][:4])
+            elif mask.size:
+                occupied_y = np.flatnonzero(mask.any(axis=1))
+                if occupied_y.size:
+                    occupied_x = np.flatnonzero(mask.any(axis=0))
+                    y0, y1 = int(occupied_y[0]), int(occupied_y[-1]) + 1
+                    x0, x1 = int(occupied_x[0]), int(occupied_x[-1]) + 1
             cropped = np.ascontiguousarray(mask[y0:y1,x0:x1], dtype=np.uint8)
             values = None if score is None else np.ascontiguousarray(score[y0:y1,x0:x1], dtype=np.uint8)
             if getattr(self.writer, "background_encoding", False):
@@ -300,9 +374,11 @@ class WorkerCutoffPlanes:
                     values = values.copy()
             self._write(cutoff, index, cropped, values, (y0,y1,x0,x1), prediction_count, frames_with_predictions)
         except (OSError, MemoryError, ValueError, RuntimeError) as error:
+            if scanning_native:
+                raise
             self.handle_error(error)
 
-    def consume_empty(self, index, cutoff, count=0, *, frames=None):
+    def consume_empty(self, index, cutoff, count=0, *, frames=None, padding_spec=None):
         if self.reason is not None:
             return
         try:
@@ -311,12 +387,14 @@ class WorkerCutoffPlanes:
                 return
             empty = np.empty((0,0), np.uint8)
             self._write(cutoff,index,empty,empty if self.has_scores else None,(0,0,0,0),count,
-                        int(count > 0) if frames is None else frames, allow_alias=self._warp is not None)
+                        int(count > 0) if frames is None else frames,
+                        allow_alias=self._warp is not None and padding_spec is None,
+                        padding_spec=padding_spec)
         except (OSError, MemoryError, ValueError, RuntimeError) as error:
             self.handle_error(error)
 
     def consume_native(self, index, cutoff, native_mask, native_score, count, *, proto_treated=False,
-                       frames=None, count_foreground=False):
+                       frames=None, count_foreground=False, padding_spec=None):
         """Copy only the bounded native crop; count and bbox cross the device together."""
         if self.reason is not None:
             return
@@ -339,7 +417,7 @@ class WorkerCutoffPlanes:
             if count_foreground:
                 frames = int(y1 > y0)
             if y1 <= y0:
-                self.consume_empty(index,cutoff,n,frames=frames)
+                self.consume_empty(index, cutoff, n, frames=frames, padding_spec=padding_spec)
                 return
             if self.has_scores and native_score is None:
                 raise ValueError("missing observed scores on nonempty native pixels")
@@ -348,7 +426,8 @@ class WorkerCutoffPlanes:
             (mask, score), = self._crops_to_host(
                 ((native_mask, native_score if self.has_scores else None, (y0,y1,x0,x1)),))
             self._write(cutoff,index,mask,score,(y0,y1,x0,x1),n, int(n > 0) if frames is None else frames,
-                        allow_alias=self._warp is not None)
+                        allow_alias=self._warp is not None and padding_spec is None,
+                        padding_spec=padding_spec)
         except (OSError, MemoryError, ValueError, RuntimeError) as error:
             self.handle_error(error)
 
@@ -394,7 +473,7 @@ class WorkerCutoffPlanes:
         return [(host[m:m+h*w].reshape(h,w), None if s is None else host[s:s+h*w].reshape(h,w))
                 for m, s, h, w in layout]
 
-    def consume_result(self, index, cutoff, payload):
+    def consume_result(self, index, cutoff, payload, *, padding_spec=None):
         """Apply the same scalar GPU native warp and score quantization to one sibling."""
         if self.reason is not None:
             return
@@ -402,16 +481,21 @@ class WorkerCutoffPlanes:
             if self._warp is None:
                 raise ValueError("native cutoff warp was not configured")
             if payload.union_gpu is None:
-                self.consume_empty(index,cutoff,int(payload.instance_count),frames=0)
+                self.consume_empty(index, cutoff, int(payload.instance_count), frames=0,
+                                   padding_spec=padding_spec)
                 return
             from .inference import _warp_flattened_native_planes
             if payload.ready_event is not None and payload.union_gpu.is_cuda:
                 import torch
                 torch.cuda.current_stream(payload.union_gpu.device).wait_event(payload.ready_event)
             size,matrix = self._warp
+            if padding_spec is not None and padding_spec.mirror_azimuthal_u:
+                from .geometry import mirror_azimuthal_u_output_to_native_affine
+                matrix = mirror_azimuthal_u_output_to_native_affine(matrix, self.shape[1])
             mask,score = _warp_flattened_native_planes(payload,matrix,size,*self.shape,self.has_scores)
             count = payload.instance_count_device if payload.instance_count_device is not None else payload.instance_count
-            self.consume_native(index,cutoff,mask,score,count,count_foreground=not self.device_counts)
+            self.consume_native(index, cutoff, mask, score, count,
+                                count_foreground=not self.device_counts, padding_spec=padding_spec)
         except (OSError, MemoryError, ValueError, RuntimeError) as error:
             self.handle_error(error)
 
@@ -560,7 +644,7 @@ class WorkerCutoffPlanes:
 
     def finish(self):
         with self._lock:
-            expected = self.expected_frames * (len(self._siblings) + 1)
+            expected = (self.expected_frames + len(self.padding_specs)) * (len(self._siblings) + 1)
             if self.reason is None and self.frames_written != expected:
                 self.disable(f"incomplete native detector products: {self.frames_written}/{expected}")
             detail = {}

@@ -24,7 +24,7 @@ from .lta_dynamic_crops import (DYNAMIC_CROP_POLICY, DYNAMIC_MODEL_SIDE, Dynamic
                                 DynamicObject, NativeMask, _bounds_touch_interior_guard,
                                 _has_split_components, plan_dynamic_crops,
                                 split_dynamic_object, split_depth_budget_reached, touches_interior_guard)
-from .lta_propagation import LtaMaskSeed, LtaSeedProvenance, read_seed_artifact, write_seed_artifact
+from .lta_propagation import LtaMaskSeed, LtaSeedProvenance, write_seed_artifact
 from .lta_scheduler import LtaSessionWork, LtaViewKey
 from .lta_tile_tracking import LtaLineageId
 from .lta_tiles import TilePlan, _rasterize_source_polygon
@@ -77,7 +77,7 @@ class DynamicViewCompletion:
             raise ValueError("unknown dynamic backprojection claim")
 
 
-def _task(objects, crop, window, *, patch, ordinal, root_id, view_plan, cache_ref,
+def _task_with_seeds(objects, crop, window, *, patch, ordinal, root_id, view_plan, cache_ref,
           temp_root, conf, empty_frame_limit, settings, plan_order=0, anchor_domain=None):
     from .lta_execution import _tile_payload
     identity = {"policy": DYNAMIC_CROP_POLICY, "root_id": root_id, "patch": patch,
@@ -108,7 +108,8 @@ def _task(objects, crop, window, *, patch, ordinal, root_id, view_plan, cache_re
                "conf": float(conf), "empty_frame_limit": empty_frame_limit, "relay_generation": 0,
                "relay_min_pixels": 16, "relay_min_probability": 0.5,
                "crop_model_side": DYNAMIC_MODEL_SIDE, "dynamic_crop_policy": DYNAMIC_CROP_POLICY}
-    return DynamicTask(work, payload, tuple(objects), crop, window, patch, ordinal, root_id, anchor_domain)
+    task = DynamicTask(work, payload, tuple(objects), crop, window, patch, ordinal, root_id, anchor_domain)
+    return task, seeds
 
 
 def plan_initial_dynamic_tasks(source, annotations, view_plan, cache_ref, *, temp_root,
@@ -143,16 +144,17 @@ def plan_initial_dynamic_tasks(source, annotations, view_plan, cache_ref, *, tem
         root_id = f"{view_plan.volume_id}::dynamic-anchor-{frame:06d}"
         for group in plan_dynamic_crops(objects, height=view_plan.frame_height, width=view_plan.frame_width,
                                         settings=settings):
-            task = _task(group.objects, group.tile, window, patch=False, ordinal=0, root_id=root_id,
-                         view_plan=view_plan, cache_ref=cache_ref, temp_root=temp_root,
-                         conf=conf, empty_frame_limit=empty_frame_limit, settings=settings,
-                         plan_order=len(tasks), anchor_domain=domain)
+            task, seeds = _task_with_seeds(
+                group.objects, group.tile, window, patch=False, ordinal=0, root_id=root_id,
+                view_plan=view_plan, cache_ref=cache_ref, temp_root=temp_root,
+                conf=conf, empty_frame_limit=empty_frame_limit, settings=settings,
+                plan_order=len(tasks), anchor_domain=domain,
+            )
             # A crop's fixed predecessor root prevents later arrival batching.
             task = replace(task, root_id=task.work.work_id,
                            payload={**task.payload, "chain_work_id": task.work.work_id})
             tasks.append(task)
-            inventory[("dynamic", task.work.tile_index, frame)] = read_seed_artifact(
-                task.payload["seed_artifact_path"], expected_sha256=task.payload["seed_artifact_sha256"])
+            inventory[("dynamic", task.work.tile_index, frame)] = seeds
     if not tasks:
         raise ValueError("dynamic LTA requires directly addressable nonempty native annotations")
     return tuple(tasks), inventory
@@ -329,11 +331,14 @@ def followup_dynamic_tasks(task, masks, *, view_plan, cache_ref, temp_root, conf
                                 direction, "spatial_relay" if patch else "dogfood")
             for group in plan_dynamic_crops(members, height=view_plan.frame_height,
                                             width=view_plan.frame_width, settings=settings):
-                queued.append(_task(group.objects, group.tile, window, patch=patch,
-                                    ordinal=task.ordinal if patch else task.ordinal + 1,
-                                    root_id=task.root_id, view_plan=view_plan, cache_ref=cache_ref,
-                                    temp_root=temp_root, conf=conf, empty_frame_limit=empty_frame_limit,
-                                    settings=settings, anchor_domain=task.anchor_domain))
+                next_task, _ = _task_with_seeds(
+                    group.objects, group.tile, window, patch=patch,
+                    ordinal=task.ordinal if patch else task.ordinal + 1,
+                    root_id=task.root_id, view_plan=view_plan, cache_ref=cache_ref,
+                    temp_root=temp_root, conf=conf, empty_frame_limit=empty_frame_limit,
+                    settings=settings, anchor_domain=task.anchor_domain,
+                )
+                queued.append(next_task)
     return tuple(queued)
 
 

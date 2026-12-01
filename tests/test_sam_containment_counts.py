@@ -6,7 +6,7 @@ import pytest
 from scipy import ndimage
 
 from XTA import sam_policy
-from tests.test_sam_guarded_rescue import _bundle
+from tests.test_sam_policy_contracts import _bundle
 from tools.qualify_sam_policy_throughput import compare_selections
 
 
@@ -67,6 +67,27 @@ def test_full_selection_receipts_match_scipy_reference(tmp_path, monkeypatch, op
     actual = sam_policy.select_sam_proposals(bundle)
     monkeypatch.setattr(sam_policy, "_containment_counts", _reference)
     expected = sam_policy.select_sam_proposals(bundle)
+    assert compare_selections(expected, actual)["exact_quality"]
+
+
+@pytest.mark.parametrize("large_leak", [False, True])
+def test_tiled_core_and_halo_use_same_finite_plane_counts(tmp_path, monkeypatch, large_leak):
+    from tests.test_sam_tiled_evidence_policy import tiled_bundle
+
+    bundle, _ = tiled_bundle(tmp_path, halo_leak="large" if large_leak else "dot")
+    policy = {"sam_bridge_policy": {"version": 3}}
+    calls = []
+    original = sam_policy._containment_counts
+
+    def count(raw, effective, acceptance):
+        calls.append(raw.shape)
+        return original(raw, effective, acceptance)
+
+    monkeypatch.setattr(sam_policy, "_containment_counts", count)
+    actual = sam_policy.select_sam_proposals(bundle, policy)
+    assert len(calls) == 2 * sum(len(row["observed_frames"]) for row in bundle.runs.values())
+    monkeypatch.setattr(sam_policy, "_containment_counts", _reference)
+    expected = sam_policy.select_sam_proposals(bundle, policy)
     assert compare_selections(expected, actual)["exact_quality"]
 
 

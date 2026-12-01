@@ -1385,6 +1385,12 @@ def run_prediction_volume_in_openvino_worker(
     native_fanout = None
     fanout_setup_error = None
     raster_plan = _canonical_raster_plan_for_task(task)
+    if task.get('sweep_tile_replay'):
+        from .sweep_tile_fanout import hydrate_worker_tile
+
+        hydrated = hydrate_worker_tile(task)
+        if hydrated is not None:
+            return hydrated
     render_batch_sink = _canonical_image_sink_for_task(task, backend='openvino_cpu')
     try:
         result_mode = str(task.get('result_mode', 'file'))
@@ -1416,6 +1422,9 @@ def run_prediction_volume_in_openvino_worker(
             if yolo_hole_fill_enabled():
                 if os.environ.get('XTA_YOLO_SWEEP_NATIVE_ROLE') == 'produce':
                     task['_sweep_native_decline_reason'] = 'CPU native fanout excludes YOLO hole filling'
+            elif (task.get('sweep_tile_cpu_output_limit') is not None
+                  and runner.request_count > task['sweep_tile_cpu_output_limit']):
+                task['_sweep_native_decline_reason'] = 'OpenVINO tile output concurrency exceeds its journal RAM grant'
             else:
                 native_fanout = open_worker_fanout(
                     task, cfg, backend='openvino_cpu', shape=result_shape,
@@ -1540,7 +1549,7 @@ def _cpu_inference_worker_main(
     bootstrap_receipt: Optional[Dict[str, object]] = None,
 ) -> None:
     """Persistent socket-local OpenVINO worker process."""
-    from .tta_worker_transport import DetectorActorPort
+    from .tta_worker_transport import DetectorActorPort, DetectorActorResultError, DetectorActorTransportError
     task_queue = result_queue = DetectorActorPort(task_queue, result_queue)
     initialize_runtime_observability()
     if bootstrap_receipt is not None:
@@ -1656,6 +1665,8 @@ def _cpu_inference_worker_main(
                     'cpu_index': int(instance_id), 'task_id': int(task_id),
                     'ok': True, 'stats': stats,
                 }, task=task_local, device=f'cpu:{instance_id}')
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:
                 import traceback
                 runtime_trace_event('worker_error', task=task, device=f'cpu:{instance_id}', error=repr(exc))
@@ -1666,6 +1677,9 @@ def _cpu_inference_worker_main(
                 })
             finally:
                 _close_fd_list(transferred_task_fds)
+    except (DetectorActorTransportError, DetectorActorResultError) as exc:
+        runtime_trace_event('worker_error', device=f'cpu:{instance_id}', error=repr(exc),
+                            fatal=True, phase='actor_receipt')
     finally:
         _close_fd_list(persistent_source_memfds.values())
         persistent_source_memfds.clear()
@@ -1782,6 +1796,12 @@ def run_prediction_volume_in_worker(
     deferred_result: Optional[_DeferredGpuWorkerTaskResult] = None
     gray_capture = None
     raster_plan = _canonical_raster_plan_for_task(task)
+    if task.get('sweep_tile_replay'):
+        from .sweep_tile_fanout import hydrate_worker_tile
+
+        hydrated = hydrate_worker_tile(task)
+        if hydrated is not None:
+            return hydrated
     render_batch_sink = _canonical_image_sink_for_task(task, backend='cuda_cpu_source')
     startup_source_started = None
     startup_source_prepared = False
@@ -2186,6 +2206,11 @@ def run_prediction_volume_in_worker(
         except _ResidentTensorRTRingFatalError:
             raise
         except Exception as exc:
+            if kind == 'tile' and task.get('sweep_fanout_eligible'):
+                from .native_fanout import native_integrity_failure
+
+                if native_integrity_failure(exc):
+                    raise
             # A policy/inverse failure must never silently replay or become a base-only result.
             if task.get('augmentation_pass_tasks'):
                 raise
@@ -2490,6 +2515,11 @@ def _release_gpu_worker_inference_assets(
     ring_count = _resident_trt_pipeline_retirement_ready()
     from .semantic_trt import semantic_trt_retirement_ready, release_semantic_trt_cache
     semantic_ring_count = semantic_trt_retirement_ready()
+    from .batched_resident_trt import (
+        batched_resident_trt_retirement_ready,
+        release_batched_resident_trt_cache,
+    )
+    batched_ring_count = batched_resident_trt_retirement_ready()
     retirement = _gpu_union_retirement_manager()
     if retirement is not None and any(bool(getattr(lane, '_active', False)) for lane in retirement.lanes):
         raise RuntimeError('Cannot retire inference assets while a GPU union retirement lane is active')
@@ -2516,6 +2546,9 @@ def _release_gpu_worker_inference_assets(
     stats['semantic_trt_rings'] = int(release_semantic_trt_cache())
     if stats['semantic_trt_rings'] != semantic_ring_count:
         raise RuntimeError('Semantic TensorRT cache changed across the inference retirement fence')
+    stats['batched_trt_rings'] = int(release_batched_resident_trt_cache())
+    if stats['batched_trt_rings'] != batched_ring_count:
+        raise RuntimeError('Batched TensorRT cache changed across the inference retirement fence')
     from .semantic_cuda import clear_semantic_cuda_cache
     stats['semantic_cuda_workspace_bytes'] = int(clear_semantic_cuda_cache())
     _shutdown_gpu_union_retirement_manager()
@@ -2574,7 +2607,7 @@ def _gpu_inference_worker_main(
 ) -> None:
     """Persistent GPU worker process: pin to one physical GPU, load the model once, serve tasks."""
     global _GPU_WORKER_NUMA_PIN, _GPU_WORKER_NUMA_FULL
-    from .tta_worker_transport import DetectorActorPort
+    from .tta_worker_transport import DetectorActorPort, DetectorActorResultError, DetectorActorTransportError
     task_queue = result_queue = DetectorActorPort(task_queue, result_queue)
     from .semantic_trt import SemanticTrtRingConsumedError, release_semantic_trt_cache
     render_engine = None
@@ -2743,6 +2776,8 @@ def _gpu_inference_worker_main(
                 'type': 'result', 'task_id': int(finished_task_id),
                 'gpu_index': int(gpu_index), 'ok': True, 'stats': finished_stats,
             }, device=f'cuda:{gpu_index}', task_id=finished_task_id, **trace_context)
+        except (DetectorActorTransportError, DetectorActorResultError):
+            raise
         except Exception as exc:  # pragma: no cover - surfaced to scheduler
             import traceback
             runtime_trace_event('worker_error', task_id=finished_task_id,
@@ -2776,7 +2811,22 @@ def _gpu_inference_worker_main(
                     pending_publications.discard(_future)
                     publication_condition.notify_all()
 
-        future.add_done_callback(_done)
+        try:
+            future.add_done_callback(_done)
+        except Exception:
+            # If callback registration fails, nobody else can retire this
+            # result. Settle its writes before releasing the mappings.
+            try:
+                deferred.finish()
+            except Exception as flush_error:
+                runtime_trace_event('worker_error', task_id=finished_task_id,
+                                    device=f'cuda:{gpu_index}', error=repr(flush_error),
+                                    phase='publication', **trace_context)
+            finally:
+                with publication_condition:
+                    pending_publications.discard(future)
+                    publication_condition.notify_all()
+            raise
 
     def _wait_for_deferred_publications() -> None:
         with publication_condition:
@@ -2801,6 +2851,8 @@ def _gpu_inference_worker_main(
                     'ok': True,
                     'stats': stats,
                 })
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:  # pragma: no cover - surfaced to scheduler
                 import traceback
                 result_queue.put({
@@ -2849,6 +2901,8 @@ def _gpu_inference_worker_main(
                     'task_id': task_id, 'gpu_index': int(gpu_index), 'ok': True,
                     'stats': release_stats,
                 })
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:
                 import traceback
                 result_queue.put({
@@ -2873,6 +2927,8 @@ def _gpu_inference_worker_main(
                     'error': repr(exc), 'traceback': traceback.format_exc(),
                     'fallback_allowed': True,
                 })
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:  # pragma: no cover - surfaced to scheduler
                 import traceback
                 result_queue.put({
@@ -2895,6 +2951,8 @@ def _gpu_inference_worker_main(
                     'group_id': str(task.get('d1_group_id', '')), 'ok': True,
                     'artifact': artifact.to_payload(),
                 })
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:  # pragma: no cover - surfaced to scheduler
                 import traceback
                 result_queue.put({
@@ -2916,6 +2974,8 @@ def _gpu_inference_worker_main(
                     'lease_token': str(task.get('d1_group_lease_token', '')),
                     'allocation_released': bool(released),
                 })
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:
                 import traceback
                 result_queue.put({
@@ -2950,6 +3010,8 @@ def _gpu_inference_worker_main(
                     'type': 'aux_result', 'task_id': task_id, 'gpu_index': int(gpu_index),
                     'ok': True, 'stats': dict(aux_stats),
                 })
+            except (DetectorActorTransportError, DetectorActorResultError):
+                raise
             except Exception as exc:  # pragma: no cover - surfaced to the waiting submitter
                 import traceback
                 result_queue.put({
@@ -2997,19 +3059,32 @@ def _gpu_inference_worker_main(
                     'kind': str(task.get('kind', '')), 'model_name': str(task.get('model_name', '')),
                     'task_type': task_type, 'slice_start': task.get('slice_start'),
                     'slice_count': task.get('slice_count')}
+                # A completed flush can publish inline when its callback is added.
+                try:
+                    result_queue.put({
+                        'type': 'compute_released', 'task_id': int(task_id),
+                        'gpu_index': int(gpu_index), 'ok': True,
+                        'stats': {
+                            'worker_compute_seconds': float(compute_seconds),
+                            'slice_count': int(task_local.get('slice_count', 0)),
+                            'kind': str(task_local.get('kind', '')),
+                            'd1_view_complete': bool(completed.stats.get('d1_view_complete', False)),
+                            'd1_covered_slices': int(completed.stats.get('d1_covered_slices', 0)),
+                            'd1_total_slices': int(completed.stats.get('d1_total_slices', 0)),
+                        },
+                    })
+                except DetectorActorTransportError as exc:
+                    runtime_trace_event('worker_error', task=task, device=f'cuda:{gpu_index}',
+                                        error=repr(exc), fatal=True, phase='compute_receipt')
+                    # A partial packet cannot be repaired on this stream. Settle the
+                    # D2H ownership without attempting any additional publication.
+                    try:
+                        completed.finish()
+                    except Exception as flush_error:
+                        runtime_trace_event('worker_error', task=task, device=f'cuda:{gpu_index}',
+                                            error=repr(flush_error), phase='publication')
+                    return
                 _schedule_deferred_publication(int(task_id), completed, trace_context)
-                result_queue.put({
-                    'type': 'compute_released', 'task_id': int(task_id),
-                    'gpu_index': int(gpu_index), 'ok': True,
-                    'stats': {
-                        'worker_compute_seconds': float(compute_seconds),
-                        'slice_count': int(task_local.get('slice_count', 0)),
-                        'kind': str(task_local.get('kind', '')),
-                        'd1_view_complete': bool(completed.stats.get('d1_view_complete', False)),
-                        'd1_covered_slices': int(completed.stats.get('d1_covered_slices', 0)),
-                        'd1_total_slices': int(completed.stats.get('d1_total_slices', 0)),
-                    },
-                })
                 if not overlap_announced:
                     overlap_announced = True
                     manager = _gpu_union_retirement_manager()
@@ -3041,6 +3116,8 @@ def _gpu_inference_worker_main(
                 'error': repr(exc), 'traceback': traceback.format_exc(),
             })
             return
+        except (DetectorActorTransportError, DetectorActorResultError):
+            raise
         except Exception as exc:  # pragma: no cover - per-task failure surfaced to main
             import traceback
             runtime_trace_event('worker_error', task=task, device=f'cuda:{gpu_index}', error=repr(exc))
@@ -3050,6 +3127,9 @@ def _gpu_inference_worker_main(
             })
         finally:
             _close_fd_list(transferred_task_fds)
+    except (DetectorActorTransportError, DetectorActorResultError) as exc:
+        runtime_trace_event('worker_error', device=f'cuda:{gpu_index}', error=repr(exc),
+                            fatal=True, phase='actor_receipt')
     finally:
         try:
             _wait_for_deferred_publications()
@@ -3059,6 +3139,8 @@ def _gpu_inference_worker_main(
             shutdown_radial_owners()
             release_semantic_trt_cache()
             _shutdown_resident_trt_pipeline_cache()
+            from .batched_resident_trt import shutdown_batched_resident_trt_cache
+            shutdown_batched_resident_trt_cache()
             _shutdown_gpu_union_retirement_manager()
             _close_fd_list(persistent_source_memfds.values())
             persistent_source_memfds.clear()

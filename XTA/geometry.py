@@ -27,6 +27,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Mapping,
     Optional,
     Sequence,
     TYPE_CHECKING,
@@ -3747,7 +3748,7 @@ def render_intensity_frame_on_grid(
     M_out_to_src: np.ndarray,
     output_height: int,
     output_width: int,
-    view_frames: Optional[np.ndarray] = None,
+    view_frames: np.ndarray | Mapping[int, np.ndarray] | None = None,
     mirror_azimuthal_u: bool = False,
 ) -> np.ndarray:
     """Render intensity data through the canonical TTA grid sampler.
@@ -3803,6 +3804,14 @@ def render_intensity_frame_on_grid(
         borderValue=0,
     )
 
+@dataclass(frozen=True)
+class NativeCategoricalFrame:
+    """One binary plane from the canonical categorical view renderer."""
+
+    index: int
+    pixels: np.ndarray
+
+
 def render_categorical_frame_on_grid(
     mask_u8: np.ndarray,
     view: ViewInfo,
@@ -3812,7 +3821,7 @@ def render_categorical_frame_on_grid(
     M_out_to_src: np.ndarray,
     output_height: int,
     output_width: int,
-    view_frames: Optional[np.ndarray] = None,
+    view_frames: np.ndarray | NativeCategoricalFrame | None = None,
     mirror_azimuthal_u: bool = False,
 ) -> np.ndarray:
     """Render categorical data on the same grid with nearest/threshold rules."""
@@ -3831,6 +3840,7 @@ def render_categorical_frame_on_grid(
             grid_w=out_w,
         )
 
+    native_is_binary = isinstance(view_frames, NativeCategoricalFrame)
     native_frame = np.ascontiguousarray(
         get_categorical_view_frame_by_index(
             mask_u8, view, int(frame_idx), view_frames=view_frames,
@@ -3855,6 +3865,8 @@ def render_categorical_frame_on_grid(
             atol=2e-6,
         )
     ):
+        if native_is_binary:
+            return native_frame.copy()
         return np.ascontiguousarray(np.asarray(native_frame) > 0, dtype=np.uint8)
     rendered = cv2.warpAffine(
         native_frame,
@@ -3864,6 +3876,9 @@ def render_categorical_frame_on_grid(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=0,
     )
+    if native_is_binary:
+        # Nearest sampling with zero border preserves the native 0/1 values.
+        return rendered
     return np.ascontiguousarray(np.asarray(rendered) > 0, dtype=np.uint8)
 
 def render_fullframe_frame_for_job(
@@ -3892,7 +3907,7 @@ def render_tile_frame_for_job(
     view: ViewInfo,
     tile_job: TileJob,
     frame_idx: int,
-    view_frames: Optional[np.ndarray] = None,
+    view_frames: np.ndarray | Mapping[int, np.ndarray] | None = None,
     *,
     mirror_azimuthal_u: bool = False,
 ) -> np.ndarray:
@@ -3920,7 +3935,7 @@ def render_categorical_tile_for_job(
     view: ViewInfo,
     tile_job: TileJob,
     frame_idx: int,
-    view_frames: Optional[np.ndarray] = None,
+    view_frames: np.ndarray | NativeCategoricalFrame | None = None,
     *,
     mirror_azimuthal_u: bool = False,
 ) -> np.ndarray:
@@ -4182,7 +4197,7 @@ def get_view_frame_by_index(
     volume_rgb: np.ndarray,
     view: ViewInfo,
     index: int,
-    view_frames: Optional[np.ndarray] = None,
+    view_frames: np.ndarray | Mapping[int, np.ndarray] | None = None,
 ) -> np.ndarray:
     if view_frames is not None:
         return np.asarray(view_frames[int(index)])
@@ -4236,9 +4251,13 @@ def get_categorical_view_frame_by_index(
     mask_u8: np.ndarray,
     view: ViewInfo,
     index: int,
-    view_frames: Optional[np.ndarray] = None,
+    view_frames: np.ndarray | NativeCategoricalFrame | None = None,
 ) -> np.ndarray:
     """Return one native binary ground-truth frame for every physical view family."""
+    if isinstance(view_frames, NativeCategoricalFrame):
+        if int(index) != view_frames.index:
+            raise IndexError(f'Cached categorical frame {view_frames.index} cannot serve index {index}')
+        return view_frames.pixels
     if view_frames is not None:
         return np.ascontiguousarray(np.asarray(view_frames[int(index)]) > 0, dtype=np.uint8)
 

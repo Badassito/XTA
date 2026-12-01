@@ -236,12 +236,27 @@ def resolve_sam_device_profile(
     capability = tuple(int(value) for value in torch_module.cuda.get_device_capability(device))
     attention = resolve_sam_attention_backend(capability, attention_backend)
     profile = str(requested).strip().lower()
-    if profile == "auto":
+    automatic = profile == "auto"
+    if automatic:
+        model_name = " ".join(name.lower().split()).removeprefix("nvidia ")
+        datacenter_capability = {
+            "a30": (8, 0),
+            "a40": (8, 6),
+            "l4": (8, 9),
+            "l40": (8, 9),
+            "l40s": (8, 9),
+            "rtx 6000 ada": (8, 9),
+            "rtx 6000 ada generation": (8, 9),
+        }.get(model_name)
         if capability == (8, 0) and "a100" in name.lower():
             profile = "a100"
+        elif capability[0] >= 9:
+            profile = "h100"
+        elif datacenter_capability == capability:
+            profile = "ampere_ada"
         else:
-            profile = "h100" if capability[0] >= 9 else "egpu"
-    if profile in {"h100", "a100"}:
+            profile = "egpu"
+    if profile in {"h100", "a100"} or (automatic and profile == "ampere_ada"):
         if profile == "h100" and capability[0] < 9:
             raise ValueError(
                 f"the h100 profile requires Hopper or newer; cuda:{device} "
@@ -667,8 +682,10 @@ def _resize_sam_rgb_u8(pixels, side, torch_module, device):
     """Pillow's separable bicubic convention, including per-axis uint8 clamp."""
     # Keep the transfer NCHW-contiguous: CUDA antialiased resize otherwise
     # allocates an uncounted second full input for the PIL HWC stride layout.
-    tensor = torch_module.from_numpy(pixels).permute(2, 0, 1).contiguous()[None].to(
-        device=device, dtype=torch_module.float32)
+    tensor = torch_module.from_numpy(pixels).permute(2, 0, 1).contiguous()
+    if pixels.shape[:2] == (side, side):
+        return tensor.to(device=device)
+    tensor = tensor[None].to(device=device, dtype=torch_module.float32)
     for size in ((pixels.shape[0], side), (side, side)):
         tensor = torch_module.nn.functional.interpolate(tensor, size=size,
             mode="bicubic", align_corners=False, antialias=True).round_().clamp_(0, 255)
@@ -735,8 +752,9 @@ def prepare_sam_video_frames(predictor, resource, *, torch_module=None, cuda_quo
             pixels = normalized = device_lookup = None
         else:
             target, table = images.numpy(), lookup.numpy()
+            same_size = (height, width) == (side, side)
             for index, frame in enumerate(resource):
-                pixels = np.asarray(frame.resize((side, side)))
+                pixels = np.asarray(frame if same_size else frame.resize((side, side)))
                 for channel in range(3):
                     np.take(table[channel], pixels[:, :, channel], out=target[index, channel])
         resource._xta_prepared_video_frames = _PreparedSamVideoFrames(images, model, resource_ref,

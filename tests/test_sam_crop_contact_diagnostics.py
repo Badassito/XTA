@@ -63,13 +63,13 @@ def test_added_contacts_do_not_change_historical_selection_or_rejection_reasons(
     group,masks,raw=fixture_group(min_radius=1.)
     raw[2][0,0]=True
     bundle=build_bundle(tmp_path,[(fixture_run("F",group),raw)],group=group,masks=masks)
-    result=policy.select_sam_proposals(bundle)
+    result=policy.select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     contacts=result["run_receipts"]["F"]["measurements"]["containment"][2]["crop_contacts"]
     assert contacts["raw"]["unique_crop_edge_pixels"]==1
     assert contacts["effective"]["unique_crop_edge_pixels"]==0
     assert result["selected_run_ids"]==["F"]
     monkeypatch.setattr(policy,"_crop_contact_diagnostic",lambda *args:{"deliberate_non_decision_metadata":True})
-    replay=policy.select_sam_proposals(bundle)
+    replay=policy.select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert replay["selected_run_ids"]==result["selected_run_ids"]
     assert replay["run_receipts"]["F"]["reasons"]==result["run_receipts"]["F"]["reasons"]
     assert replay["group_receipts"]==result["group_receipts"]
@@ -79,7 +79,7 @@ def test_surviving_spur_contact_keeps_existing_acceptance_rejection(tmp_path):
     group,masks,raw=fixture_group(min_radius=1.)
     raw[2][0:5,6]=True
     bundle=build_bundle(tmp_path,[(fixture_run("F",group),raw)],group=group,masks=masks)
-    result=policy.select_sam_proposals(bundle)
+    result=policy.select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     frame=result["run_receipts"]["F"]["measurements"]["containment"][2]
     assert frame["crop_contacts"]["effective"]["unique_crop_edge_pixels"]==1
     assert frame["outside"]==1
@@ -89,7 +89,7 @@ def test_surviving_spur_contact_keeps_existing_acceptance_rejection(tmp_path):
 
 def test_tiled_full_halo_contact_is_separate_from_clean_owned_core(tmp_path):
     bundle,_=tiled_bundle(tmp_path,halo_leak="large")
-    result=policy.select_sam_proposals(bundle)
+    result=policy.select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 3}})
     measurements=result["run_receipts"]["F"]["measurements"]
     assert measurements["containment"][2]["crop_contacts"]["effective"]["unique_crop_edge_pixels"]==0
     assert measurements["tile_halo_containment"][2]["crop_contacts"]["effective"]["unique_crop_edge_pixels"]==3

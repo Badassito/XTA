@@ -144,6 +144,9 @@ default), which admits one concurrent cutoff per three source-volume sizes of
 available memory, capped by the job's cgroup headroom. When memory is known,
 each concurrent child budgets about 40% of its share for dense workspaces and
 40% for transient parent work. Inference counts toward the dense budget.
+An explicit process count warns if its estimated footprint exceeds available
+memory and retains that choice; device and CPU-slot restrictions still apply.
+The estimate and warning are recorded in `consumer_execution`.
 Smaller explicit limits still apply. Where physical-core topology is available,
 active children use disjoint CPU masks that keep SMT siblings together.
 Existing augmentation, interpolation and output worker overrides are divided
@@ -152,16 +155,42 @@ that can backproject on CUDA run in cutoff order when they share GPUs.
 `manifest.json` records the decision in `consumer_execution`. The Slicer
 bundle is assembled after those branches settle.
 
+After detector work drains, packed final unions use the cutoff's available
+slice workers within its assigned CPU share. An explicit
+`YOLO_TTA_STREAMING_VIEW_FINALIZATION_SLICE_WORKERS` still limits that work.
+Telemetry records the chosen count in `tta.preprojected_union.workers`.
+
 For SDF or SAM, the shared native masks let later children bypass
 the detector on covered views. Tracking, bridge decisions, interpolation and
 publication of their results remain independent per cutoff. The same applies
 where a policy needs branch-specific processing. An uncaptured view runs the
-existing scalar pipeline. Current fast paths target **batch 1, full-frame**
-direct CUDA instance inference (including eligible TensorRT rings) and
-OpenVINO CPU inference. Hybrid CPU/GPU selection, tiling, external augmentation,
+existing scalar pipeline. Eligible full-frame CUDA instance inference and pure
+OpenVINO CPU inference can share batched detector outputs across cutoffs. CUDA
+frame specifications distinguish actual observations, wrapped/mirrored Azimuthal
+seam observations and synthetic filler; only the filler is discarded. Static
+batch-one engines retain their existing path. See [TensorRT batches](tensorrt_batches.md).
+Hybrid CPU/GPU selection, external augmentation,
 additional detector cleanup gates, image capture and unsupported backends can
 select the scalar route. The run records the reason. A singleton range has no
 sibling work to share.
+
+With `--enable_tile`, eligible CUDA workers decode each requested cutoff's
+tile mask, observed scores and prediction counts from one detector forward.
+Later cutoffs replay their own captured results. The full-frame pass still
+runs at every cutoff. Each cutoff processes its own tiles and joins
+their contributions with its own parent and bridges. A tile the producer
+cannot capture falls back independently. CPU batched tiles and tiled Azimuthal
+seam observations retain their scalar fallback. The sweep reports
+`produced_tile_tasks`, `consumed_tile_tasks`, `scalar_tile_tasks` and
+`tile_fallbacks` in `upstream_fanout`. Whole-view fallback counts include the
+full-frame passes. The existing raw-forward cache can also avoid repeated
+model evaluations when a tile takes the scalar route.
+
+Tile journals share the native journal disk quota. The family retains them
+until all cutoff processes settle. When the journal itself is on tmpfs, its
+configured capacity must also fit the producer's available RAM alongside its
+worker buffers. A smaller `XTA_YOLO_SWEEP_NATIVE_GIB` or disk-backed
+`--temp` can make sharing eligible on a smaller allocation.
 
 **Checking a partial run.** Read `fanout_progress.json` at the sweep root.
 `rendered_frames`, `forward_calls` and `mask_decodes` count work reported by the
@@ -196,6 +225,15 @@ Eligible scalar fallback uses its separate transient raw-forward cache
 (`XTA_YOLO_SWEEP_CACHE_GIB`, default 64 GiB). Its reuse still depends on
 matching device, precision, renderer, batch and available space. Source/model
 fingerprints are reused across cutoffs.
+
+Grouped GPU augmentation can reuse the unmodified pass through that raw cache
+on a qualified resident, full-frame Cartesian source. Each `--angle` variant
+has a separate input identity. The proof binds the actual resident source and
+immutable shared sweep backing; native depth resizing, partial inputs, tiles
+and other view families remain outside this base-pass optimization. Transformed
+policy copies still execute independently, as do each cutoff's mask decoding,
+inverse restoration, interpolation and outputs. This does not enable D1 or
+the fused TensorRT route for augmented policy copies.
 
 The top-level `manifest.json` records family status, accepted cutoff receipts
 and forward-cache statistics. Each `confidence_cutoffs/conf_NNN/manifest.json`

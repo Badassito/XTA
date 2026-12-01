@@ -96,11 +96,14 @@ def test_large_parallel_cleanup_is_charged_above_the_two_gib_control_floor(produ
 
 @pytest.mark.parametrize('overrides', [dict(packed_native_source=False),
     dict(cleanup_is_simple=False), dict(interpolation_enabled=True)])
-def test_dense_sam_and_unqualified_cleanup_keep_the_existing_estimate(production, overrides):
+def test_unqualified_packing_preserves_the_largest_dense_phase_estimate(production, overrides):
     helper, _ = production
     native, output = shapes()
     kwargs = arguments() | overrides
-    assert helper(view(), math.prod(native), math.prod(output), **kwargs) == math.prod(output)+4*GIB
+    expected = math.prod(output)
+    if kwargs['interpolation_enabled']:
+        expected = max(expected, 2*math.prod(native))
+    assert helper(view(), math.prod(native), math.prod(output), **kwargs) == expected+4*GIB
     assert helper(view(), math.prod(native), math.prod(output),
                   interpolation_enabled=False) == math.prod(output)+4*GIB
 
@@ -149,7 +152,10 @@ def test_actual_submission_exclusions_never_reduce_the_reservation(production, m
         namespace['angle_variant_streaming_cleanup_active'] = False
         namespace['args'].min_conf = namespace['args'].min_radius = 1.
     exec(compile(ast.Module(body=assignments, type_ignores=[]), '<production transient submission>', 'exec'), namespace)
-    assert namespace['transient_bytes'] == math.prod(output)+4*GIB
+    expected = math.prod(output)
+    if change in ('interpolation', 'extrapolation'):
+        expected = max(expected, 2*math.prod(native))
+    assert namespace['transient_bytes'] == expected+4*GIB
 
 
 def test_actual_submission_reduces_only_the_shared_predicate_terminal_path(production):

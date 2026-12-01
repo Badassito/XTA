@@ -249,9 +249,10 @@ class _FakeWorkerPool:
 
 class _Finalization:
     def __init__(self, layers):
-        self.terminal_union = np.logical_or.reduce(
-            tuple(np.asarray(layer.volume) != 0 for layer in layers)
-        ).astype(np.uint8)
+        from XTA.lta_union_artifacts import ValidatedUnionArtifact, read_union_array
+        arrays = tuple(read_union_array(layer.volume) if isinstance(layer.volume, ValidatedUnionArtifact)
+                       else np.asarray(layer.volume) for layer in layers)
+        self.terminal_union = np.logical_or.reduce(arrays).astype(np.uint8)
         self.terminal_union_foreground_voxels = int(self.terminal_union.sum())
         self.postprocessing = {"execution_order": []}
         self.closed = False
@@ -947,7 +948,9 @@ class LtaProductionExecutionTests(unittest.TestCase):
             )
             view_union = _allocate_view_union(view, root / "view-union.raw")
             try:
-                self.assertFalse(np.asarray(hard_positive, dtype=bool).any())
+                from XTA.lta_union_artifacts import read_union_array
+                self.assertEqual(hard_positive.path.stat().st_size, 0)
+                self.assertFalse(read_union_array(hard_positive).any())
                 self.assertFalse(np.asarray(view_union, dtype=bool).any())
             finally:
                 for volume in (hard_positive, view_union):
@@ -1039,7 +1042,7 @@ class LtaProductionExecutionTests(unittest.TestCase):
                     {"anchor_frame": 0, "frame_start": 0, "frame_stop": 3},
                     {"anchor_frame": 3, "frame_start": 1, "frame_stop": 4},
                 ],
-                "output_combination": "center_aligned_signed_distance_handoff",
+                "output_combination": "center_aligned_half_pixel_interface_sdf_handoff",
                 "annotated_slice_indices": [0, 3],
                 "known_background_slice_indices": [],
                 "continuation": "nonempty_directional_dogfood_boundaries",

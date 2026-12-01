@@ -7,7 +7,7 @@ import pytest
 from XTA import sam_resources as resources
 from XTA.sam_image_prefetch import _try_image_profile
 from XTA.sam_policy import select_sam_proposals
-from tests.test_sam_guarded_rescue import _bundle
+from tests.test_sam_policy_contracts import _bundle
 from tests.test_sam_selection_resources import Pool
 
 GIB = resources.GIB

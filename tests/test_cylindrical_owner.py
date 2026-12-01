@@ -46,10 +46,11 @@ class RadialOwnerContractTests(unittest.TestCase):
         kwargs = dict(d1_active=True, cpu_workers=False, kind='fullframe', interpolation=0,
                       tiled=False, angle_count=1, min_conf=0, min_radius=0, batch=1, gray=True)
         with mock.patch.dict('os.environ', {'YOLO_TTA_RADIAL_OWNER':'1'}):
-            self.assertTrue(owner.radial_owner_eligible(view, **kwargs))
+            for batch in (1, 3, 8, 11, 16):
+                self.assertTrue(owner.radial_owner_eligible(view, **{**kwargs, 'batch': batch}))
             for key, value in [('d1_active',False), ('cpu_workers',True), ('kind','tile'),
                                ('interpolation',1), ('tiled',True), ('angle_count',2),
-                               ('min_conf',.1), ('min_radius',1), ('batch',2), ('gray',False), ('retain_native',True)]:
+                               ('min_conf',.1), ('min_radius',1), ('batch',0), ('gray',False), ('retain_native',True)]:
                 self.assertFalse(owner.radial_owner_eligible(view, **{**kwargs,key:value}))
             self.assertFalse(owner.radial_owner_eligible(replace(view, tta_angle_deg=10), **kwargs))
         with mock.patch.dict('os.environ', {'YOLO_TTA_RADIAL_OWNER':'0'}):

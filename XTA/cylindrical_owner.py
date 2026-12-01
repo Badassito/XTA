@@ -73,7 +73,7 @@ def radial_gpu_bitset_compaction_enabled():
                             'YOLO_TTA_PACKED_OWNER_PUBLICATION'))
 
 
-def radial_runtime_provenance():
+def radial_runtime_provenance(*, excluded_source_modules=()):
     from . import outputs, nrrd_compression
     from .cuda_d1 import (
         d1_confidence_gpu_mask_enabled,
@@ -83,6 +83,8 @@ def radial_runtime_provenance():
     for name in ('pipeline', 'workers', 'inference', 'cuda_d1', 'cylindrical_owner',
                  'cylindrical_bitset_compaction', 'outputs',
                  'packed_publication', 'publication_memory', 'nrrd_spans', 'topology_runs', 'topology'):
+        if name in excluded_source_modules:
+            continue
         module = sys.modules.get('XTA.' + name)
         raw_path = getattr(module, '__file__', None)
         if raw_path:
@@ -107,7 +109,7 @@ def radial_owner_eligible(view, *, d1_active, cpu_workers, kind, interpolation, 
     return bool(radial_owner_enabled() and d1_active and not cpu_workers and kind == 'fullframe'
         and view.family == 'radial' and int(interpolation) == 0 and not tiled and angle_count == 1
         and float(view.tta_angle_deg) == 0. and float(min_conf) == 0. and float(min_radius) == 0.
-        and int(batch) == 1 and gray and not retain_native)
+        and int(batch) >= 1 and gray and not retain_native)
 
 
 def is_radial_owner_task(task):
@@ -429,7 +431,7 @@ def consume_radial_device_union(task, accumulator, *, target=None):
     if task.get('d1_group_id') or task.get('d1_view_shadow_required'):
         raise ValueError('Radial owner currently requires a single owner without native shadow consumers')
     if (task.get('kind', 'fullframe') != 'fullframe'
-            or int(task.get('prediction_batch', 1)) != 1
+            or int(task.get('prediction_batch', 1)) < 1
             or float(task.get('streaming_cleanup_min_conf', 0)) != 0.
             or float(task.get('streaming_cleanup_min_radius', 0)) != 0.
             or float(task['view'].tta_angle_deg) != 0.):

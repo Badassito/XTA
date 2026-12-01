@@ -12,7 +12,8 @@
 
 namespace xta_scheduler {
 
-class DeviceStages {
+template<class Clock>
+class DeviceStageState {
     struct Device {
         Id inference = 0, stage = 0, stage_purpose = 0;
         Id provisional = 0, provisional_purpose = 0, provisional_resident = 0;
@@ -46,7 +47,7 @@ class DeviceStages {
     }
     static Id now() {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
+            Clock::now().time_since_epoch()).count();
     }
     void changed() { ++change_epoch_; }
     Id token() { check(next_token_ > 0, "Native device-stage token overflow"); return next_token_++; }
@@ -185,7 +186,11 @@ class DeviceStages {
     }
 public:
     Id epoch() const { return change_epoch_; }
-    void refresh_deadlines() { refresh(now()); }
+    Id refresh_deadlines() {
+        const Id timestamp = now();
+        refresh(timestamp);
+        return timestamp;
+    }
     Id claim_count() const {
         Id total = 0;
         for (const auto& item : devices_) {
@@ -195,9 +200,14 @@ public:
         }
         return total;
     }
-    Id next_deadline_ns() const {
-        Id result = 0, timestamp = now();
-        const auto take = [&](Id value) { if (value > timestamp && (!result || value < result)) result = value; };
+    Id next_deadline_ns(Id refreshed_through) const {
+        // Compare with the last dispatch refresh, so a timer that crossed during
+        // dispatch wakes the next pass. Elapsed age and cooldown thresholds can
+        // remain in state after refresh and must not keep waking the dispatcher.
+        Id result = 0;
+        const auto take = [&](Id value) {
+            if (value > refreshed_through && (!result || value < result)) result = value;
+        };
         if (handoff_ >= 0) take(handoff_deadline_);
         for (const auto& r : requests_) {
             take(r.expires);
@@ -206,11 +216,13 @@ public:
         if (backlog_ && !requests_.empty()) take(retry_after_);
         return result;
     }
-    bool can_infer(Id device) {
+    bool can_infer(Id device) const {
         if (device < 0) return true;
-        refresh(now()); const auto& d = devices_[device];
-        return !d.retired_control && !d.resident && !d.provisional && !d.stage &&
-               !d.aux_token && reserved_ != device;
+        if (reserved_ == device) return false;
+        const auto it = devices_.find(device);
+        if (it == devices_.end()) return true;
+        const auto& d = it->second;
+        return !d.retired_control && !d.resident && !d.provisional && !d.stage && !d.aux_token;
     }
     void begin_infer(Id device) {
         if (device < 0) return;
@@ -421,5 +433,7 @@ public:
         throw std::runtime_error("Unknown native device-stage operation: " + op);
     }
 };
+
+using DeviceStages = DeviceStageState<std::chrono::steady_clock>;
 
 }  // namespace xta_scheduler

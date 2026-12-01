@@ -761,7 +761,9 @@ def rasterize_yolo_labels(src: SourceVolume, *, warnings: WarningLog, workers: i
             polygons = read_yolo_polygons_normalized(label_path, warnings=warnings)
         if not polygons:
             return
-        frame_mask = np.zeros((h, w), dtype=np.uint8)
+        # Only our own zeroed mask is safe to mutate before drawing succeeds.
+        # Supplied allocators can expose prefilled or strided storage.
+        frame_mask = mask[frame_i0] if allocator is None else np.zeros((h, w), dtype=np.uint8)
         for polygon in polygons:
             pts: List[List[int]] = []
             for x_n, y_n in polygon:
@@ -775,7 +777,8 @@ def rasterize_yolo_labels(src: SourceVolume, *, warnings: WarningLog, workers: i
                 continue
             poly = np.asarray(pts, dtype=np.int32)
             cv2.fillPoly(frame_mask, [poly], 1)
-        mask[frame_i0] = frame_mask
+        if allocator is not None:
+            mask[frame_i0] = frame_mask
 
     parallel_for_indices(t, _rasterize_frame, workers=workers, desc="Rasterizing YOLO labels into in-memory mask volume")
     warnings.add("mask_volume_loaded_in_memory", f"{mask.shape}, {mask.nbytes / GIB:.2f} GiB")
@@ -800,6 +803,8 @@ def derive_annotation_states(src: SourceVolume, mask_u8: np.ndarray, *,
             f"Annotation-state derivation requires matching 3D image/mask frames: "
             f"image={src.volume.shape}, mask={mask.shape}"
         )
+    if src.label_source not in {"nrrd", "yolo"}:
+        return (int(ANNOTATION_UNANNOTATED),) * int(mask.shape[0])
     states = np.full((int(mask.shape[0]),), ANNOTATION_UNANNOTATED, dtype=np.uint8)
     if src.label_source == "nrrd":
         known = (slice(None) if src.matched_frame_indices is None
@@ -1132,12 +1137,23 @@ def resize_to_approximately_cube(
     warnings: WarningLog,
     work_dir: Optional[Path] = None,
     workers: int = 1,
-    destinations: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    destinations: Optional[Tuple[np.ndarray, Optional[np.ndarray]]] = None,
+    implicit_empty_mask: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int, int]]:
     source_shape = tuple(int(x) for x in volume_u8.shape)
     target = shared_media.compute_cube_resize_shape(*source_shape)
+    if implicit_empty_mask and destinations is not None and destinations[1] is not None:
+        raise ValueError('An implicit empty mask does not use a mask destination')
     if source_shape == target:
         warnings.add("cubic_resize_skipped", f"source_shape={source_shape} already within 5% cube tolerance")
+        if implicit_empty_mask:
+            if destinations is None:
+                image = np.ascontiguousarray(volume_u8, dtype=np.uint8)
+            else:
+                image = destinations[0]
+                shared_media._validate_processing_cube_destination(image, volume_u8, target)
+                np.copyto(image, volume_u8)
+            return image, np.broadcast_to(np.uint8(0), target), target
         if destinations is not None:
             for source, destination in zip((volume_u8, mask_u8), destinations):
                 shared_media._validate_processing_cube_destination(destination, source, target)
@@ -1157,15 +1173,18 @@ def resize_to_approximately_cube(
         reserve_bytes=0,
         destination=destinations[0] if destinations is not None else None,
     )
-    resized_mask = shared_media.resize_categorical_volume_to_processing_cube_uint8(
-        np.asarray(mask_u8, dtype=np.uint8),
-        target,
-        resolved_work_dir / "categorical_cube.uint8",
-        workers=max(1, int(workers)),
-        prefer_memory=True,
-        reserve_bytes=0,
-        destination=destinations[1] if destinations is not None else None,
-    )
+    if implicit_empty_mask:
+        resized_mask = np.broadcast_to(np.uint8(0), target)
+    else:
+        resized_mask = shared_media.resize_categorical_volume_to_processing_cube_uint8(
+            np.asarray(mask_u8, dtype=np.uint8),
+            target,
+            resolved_work_dir / "categorical_cube.uint8",
+            workers=max(1, int(workers)),
+            prefer_memory=True,
+            reserve_bytes=0,
+            destination=destinations[1] if destinations is not None else None,
+        )
     warnings.add("cubic_resize_applied", f"{source_shape} -> {target}; smaller axes are within 5% of longest axis")
     return resized_volume, resized_mask, target
 
@@ -1649,6 +1668,11 @@ def write_v18_pta_manifest(
         }
         for record in records
     ]
+    for volume in volume_records:
+        source = volume["source_shape_t_y_x"]
+        target = volume["processing_shape_t_y_x"]
+        if source[0] != target[0] and source[1:] == target[1:]:
+            volume["host_cube_intensity_resize"] = shared_media.GRAY8_T_RESIZE_SEMANTICS
     cuda_intensity_selected = "cuda" in str(
         augmentation_stats.runtime_backend
     ).lower()
@@ -2391,6 +2415,7 @@ def prepare_loaded_source(
     if bool(getattr(args, "save_binary", False)) and not label_enabled:
         warnings.add("binary_disabled_for_unlabeled_volume", f"{src.stem}: --save binary requires labels or an NRRD segmentation")
 
+    implicit_empty_mask = src.label_source not in {"yolo", "nrrd"}
     mask_block: Optional[SharedBlock] = None
     plane_summary: Optional[MaskPlaneSummary] = None
     if src.label_source == "yolo":
@@ -2406,10 +2431,7 @@ def prepare_loaded_source(
         src.mask_plane_summary = None
         warnings.add("mask_volume_loaded_in_memory", f"{src.stem}: {mask.shape}, {mask.nbytes / GIB:.2f} GiB")
     else:
-        if allocator is not None:
-            mask, mask_block = allocator(tuple(source_shape))
-        else:
-            mask = np.zeros_like(src.volume, dtype=np.uint8)
+        mask = np.broadcast_to(np.uint8(0), source_shape)
         warnings.add("label_operations_disabled_for_unlabeled_volume", f"{src.stem}: blank in-memory mask is used only to satisfy image reslicing code paths")
 
     if tuple(int(x) for x in mask.shape) != source_shape:
@@ -2598,9 +2620,11 @@ def prepare_loaded_source(
                 volume_destination, cube_volume_block = allocator(target_shape)
                 if cube_volume_block is not None:
                     cube_blocks.append(cube_volume_block)
-                mask_destination, cube_mask_block = allocator(target_shape)
-                if cube_mask_block is not None:
-                    cube_blocks.append(cube_mask_block)
+                mask_destination = None
+                if not implicit_empty_mask:
+                    mask_destination, cube_mask_block = allocator(target_shape)
+                    if cube_mask_block is not None:
+                        cube_blocks.append(cube_mask_block)
                 destinations = (volume_destination, mask_destination)
             volume_for_render, mask_for_render, processing_shape = resize_to_approximately_cube(
                 src.volume,
@@ -2608,6 +2632,7 @@ def prepare_loaded_source(
                 warnings=warnings,
                 work_dir=out_dir / ".v18_work" / src.stem,
                 workers=max(1, int(workers)),
+                **({'implicit_empty_mask': True} if implicit_empty_mask else {}),
                 **({'destinations': destinations} if destinations is not None else {}),
             )
             if semantic_coverage is not None and tuple(processing_shape) != tuple(source_shape):
@@ -2678,8 +2703,10 @@ def prepare_loaded_source(
     with runtime_telemetry().span('pta.prepare.share_render_arrays'):
         volume_for_render, volume_render_block = ensure_shared_uint8(
             volume_for_render, cube_volume_block or (src.volume_block if volume_for_render is src.volume else None), allocator)
-        mask_for_render, mask_render_block = ensure_shared_uint8(
-            mask_for_render, cube_mask_block or (mask_block if mask_for_render is mask else None), allocator)
+        mask_render_block = None
+        if not implicit_empty_mask:
+            mask_for_render, mask_render_block = ensure_shared_uint8(
+                mask_for_render, cube_mask_block or (mask_block if mask_for_render is mask else None), allocator)
     semantic_coverage_render_block: Optional[SharedBlock] = None
     if semantic_coverage is not None:
         semantic_coverage, semantic_coverage_render_block = ensure_shared_uint8(
@@ -2801,6 +2828,7 @@ def prepare_loaded_source(
                     geometries = extract_cpr_geometries(
                         mask_for_render,
                         raster_size=int(args.imgsz),
+                        mask_folds=bool(getattr(args, "cpr_mask_folds", True)),
                         warn=lambda message: warnings.add("cpr_centerline_unavailable", f"{src.stem}: {message}"),
                         workers=max(1, int(workers)),
                         cancel=cpr_cancel,

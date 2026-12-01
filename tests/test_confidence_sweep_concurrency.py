@@ -254,6 +254,22 @@ def test_auto_limit_admits_consumers_by_source_volume_memory(harness, monkeypatc
     assert all(_observed(harness.output, cent)['memory_caps'] == [15, 30, 30] for cent in (60, 70, 80))
 
 
+def test_explicit_parallelism_warns_and_keeps_requested_count(harness, monkeypatch, capfd):
+    per_consumer = sweep._CONSUMER_SOURCE_VOLUME_FACTOR * 2 * 3 * 4
+    monkeypatch.setattr(sweep, '_available_memory', lambda: (per_consumer, ('fixture',)))
+    monkeypatch.setattr(sweep, '_consumer_cpu_slots', lambda limit: [])
+    plan = {str(cent): {'sleep': 1.} for cent in (60, 70)}
+    family = _read(harness.run('explicit-memory', (50, 60, 70), parallel=2, plan=plan))
+    execution = family['consumer_execution']
+    assert execution['limit'] == 2
+    assert execution['estimated_bytes_per_consumer'] == per_consumer
+    assert execution['available_memory_bytes'] == per_consumer
+    assert execution['memory_share_bytes'] == per_consumer // 2
+    assert 'Proceeding with the explicit setting' in execution['memory_warning']
+    assert f"Warning: {execution['memory_warning']}" in capfd.readouterr().out
+    assert max(_observed(harness.output, cent)['peak_active'] for cent in (60, 70)) == 2
+
+
 def test_unknown_memory_keeps_auto_sequential(harness, monkeypatch, capfd):
     monkeypatch.setattr(sweep, '_available_memory', lambda: (None, ()))
     family = _read(harness.run('unknown-memory', (50, 60, 70)))
@@ -373,6 +389,7 @@ def test_shared_interpolation_gpu_serializes_consumers(monkeypatch, config, back
     (None, 0, 10**15, 3),
     (None, 0, 1, 1),
     (8, 0, None, 3),
+    (8, 0, 4, 3),  # memory is bytes, and an explicit estimate overrun warns
     (2, 0, None, 2),
     (1, 0, None, 1),
     (8, 1, 10**15, 1),
@@ -684,3 +701,31 @@ def test_sweep_work_storage_records_whether_temp_is_memory_backed(monkeypatch, t
 
     monkeypatch.setattr(runtime, 'path_is_memory_backed', unknown)
     assert sweep._work_storage(tmp_path)['memory_backed'] is None
+
+
+@pytest.mark.parametrize("explicit,allocation,stage_workers,expand,want", [
+    (None, 16, 16, True, 16), ("3", 16, 16, True, 3),
+    ("32", 4, 16, True, 4), (None, 24, 5, True, 5),
+    (None, 24, 32, True, 16), (None, 16, 16, False, 1),
+])
+def test_drained_packed_union_respects_slot_and_stage_limits(monkeypatch, explicit, allocation, stage_workers, expand, want):
+    from XTA import workspace
+
+    monkeypatch.setattr(workspace, "_cpu_count", lambda: 16)
+    monkeypatch.setenv(sweep._CONSUMER_LOGICAL_CPUS_ENV, str(allocation))
+    stage = "YOLO_TTA_STREAMING_VIEW_FINALIZATION_SLICE_WORKERS"
+    if explicit is None:
+        monkeypatch.delenv(stage, raising=False)
+    else:
+        monkeypatch.setenv(stage, explicit)
+    assert sweep.preprojected_union_workers(1, stage_workers, expand) == want
+
+
+@pytest.mark.parametrize("slot,expected", [([2, 7, 9], "3"), ([], "4")])
+def test_packed_union_allocation_reaches_child_with_and_without_affinity(monkeypatch, slot, expected):
+    from XTA import workspace
+
+    monkeypatch.setattr(workspace, "_cpu_count", lambda: 16)
+    env = {}
+    sweep._set_consumer_environment(env, {"limit": 4}, slot)
+    assert env[sweep._CONSUMER_LOGICAL_CPUS_ENV] == expected

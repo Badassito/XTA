@@ -128,6 +128,48 @@ def test_native_crop_bytes_match_original_strip_encoder(family, monkeypatch, wit
     assert int(writer.index[0, 0]['chunks']) == 2
 
 
+@pytest.mark.parametrize('overrides', [{}, {'prediction_count': 11, 'frames_with_predictions': 0}])
+def test_chained_background_alias_inherits_final_counts(family, monkeypatch, overrides):
+    import threading
+
+    shape = (1, 4, 5)
+    plane = np.zeros(shape[1:], dtype=np.uint8)
+    plane[1:3, 2:4] = 1
+
+    def put_chain(writer):
+        writer.put(50, 0, plane.copy(), plane * 63, prediction_count=7)
+        writer.put_alias(60, 0, source_cutoff=50, **overrides)
+        writer.put_alias(70, 0, source_cutoff=60)
+        writer.put_alias(80, 0, source_cutoff=70)
+
+    synchronous = _writer(shape)
+    put_chain(synchronous)
+    expected = _journal(synchronous.finish())
+
+    entered = threading.Event()
+    release = threading.Event()
+    writer = _writer(shape)
+    writer.start_background_encoding()
+    run = writer._run_encoder_job
+
+    def hold_first_crop(job):
+        if job[0] == 'crop':
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError('test did not release the encoder')
+        run(job)
+
+    monkeypatch.setattr(writer, '_run_encoder_job', hold_first_crop)
+    try:
+        put_chain(writer)
+        assert entered.wait(10)
+        assert np.all(writer.index[:, 0]['state'] == 3)
+    finally:
+        release.set()
+    actual = _journal(writer.finish())
+    assert actual == expected
+
+
 def test_background_encode_failure_surfaces_on_next_call_and_abort_discards(family):
     shape = (3, 4, 5)
     writer = _writer(shape)
@@ -308,3 +350,47 @@ def test_crop_transfer_converts_masks_exactly_like_uint8_cast():
     assert crops[1][1] is None and np.array_equal(crops[1][0], raw[0:2, 0:3].numpy())
     raw.fill_(0)
     assert crops[1][0].max() == 3  # private storage
+
+
+@pytest.mark.parametrize('started', [False, True])
+def test_background_encoder_start_failure_poison_releases_queue_and_allows_abort(family, monkeypatch, started):
+    import threading
+
+    writer = _writer((1, 4, 5))
+    writer.start_background_encoding()
+    release = threading.Event()
+    real_start = threading.Thread.start
+    threads = []
+    original_main = writer._encoder_main
+
+    def guarded_main():
+        if release.wait(10):
+            original_main()
+
+    def interrupted_start(thread):
+        if thread.name != 'xta-native-fanout-encoder':
+            return real_start(thread)
+        if started:
+            real_start(thread)
+            threads.append(thread)
+        raise RuntimeError('injected encoder thread start failure')
+
+    monkeypatch.setattr(writer, '_encoder_main', guarded_main)
+    monkeypatch.setattr(threading.Thread, 'start', interrupted_start)
+    try:
+        with pytest.raises(RuntimeError, match='injected encoder thread start failure'):
+            writer.put(50, 0, np.ones((4, 5), np.uint8))
+        # Assert before invoking the drain, so the pre-fix path fails instead
+        # of hanging indefinitely with an unconsumed job.
+        assert not writer._encoder_jobs and writer._encoder_pending_bytes == 0
+        assert writer._encoder_thread is None
+        with pytest.raises(RuntimeError, match='encoder failed to start'):
+            writer.finish()
+        receipt = writer.abort('native encoder could not start')
+        assert receipt['status'] == 'fallback'
+        assert not (Path(receipt['path']) / 'payload.bin').exists()
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()

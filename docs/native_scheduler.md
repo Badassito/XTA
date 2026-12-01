@@ -29,8 +29,10 @@ dispatch.
 
 Use an XTA wheel built for your CPython ABI and platform, or launch from a
 complete source checkout. The wheel includes `XTA._prepared_scheduler`. A
-source launch builds or reuses the required extension in a cache outside the
-checkout. Source builds require setuptools, matching CPython development
+source launch verifies a matching artifact in the ignored
+`build/native/native-scheduler` directory, then checks the legacy user cache.
+When no artifact is available it can build into the bundled directory.
+Source builds require setuptools, matching CPython development
 headers, and a C++17 toolchain. On Windows this means MSVC Build Tools and a
 Windows SDK. On Linux the build uses a C++ compiler and pthread support.
 
@@ -39,15 +41,21 @@ extension path and authenticates a cache hit against the current build inputs
 and interpreter ABI.
 
 ```powershell
-python -X utf8 -B tools/build_native_scheduler.py --cache-dir ../Scratch/Temp/xta-native-scheduler
+python -X utf8 -B tools/build_native_scheduler.py
 ```
 
-Set `XTA_NATIVE_SCHEDULER_CACHE` to use that cache at launch. To select one
+Copy the keyed directory and receipt with the source. Explicit
+`--cache-dir DIRECTORY` and `XTA_NATIVE_SCHEDULER_CACHE` select another cache.
+To select one
 prebuilt source artifact, set `XTA_NATIVE_SCHEDULER_BINARY` to the printed
 extension path and retain its `native_scheduler_build.json` receipt. TTA
 refuses an invalid artifact or incompatible ABI. Use a valid wheel or rebuild
 with the runtime interpreter and current checkout. Use a fresh external cache
-directory if the previous build receipt or binary fails validation. See the
+directory if the previous build receipt or binary fails validation. Source
+launches prefer verified caches over an unvalidated extension beside the Python
+package; installed wheels still use their packaged extension. The paired local
+Linux build and turnover workflow is described in [native CPU deployment](native_cpu.md).
+See the
 [packaging checks](maintenance.md#packaging-checks).
 
 ## Tickets, receipts, and retirement
@@ -139,11 +147,19 @@ repartitions capacity atomically only when the proposed partition can hold
 all live charges and outstanding host declarations. Existing tickets and
 charges carry across the accepted change.
 
+Full-frame external-policy groups use a separately reserved file-result lane.
+Their dense canvas, inference and retirement-pressure limits stay independent;
+unused result credit cannot fund another dense canvas. Result credit remains
+held through the authenticated final receipt and the synchronous science
+callbacks that consume the raw mappings. Dense credit remains until its last
+owner retires. Ordinary file/seam work keeps its existing accounting, and tiles
+continue to use their independent result lane.
+
 Projection retirement pressure arms when adopted dense backings reach 75%
 of configured dense capacity. It disarms at or below 62.5%. The scheduler
 counts detector backings after scientific adoption and SAM backings after
-validated readiness. File-result and seam escrow stay in ordinary byte
-accounting.
+validated readiness. Ordinary file-result and seam escrow stay in ordinary
+byte accounting; policy-group result reservations remain in their separate lane.
 
 ## Detector backing handles
 

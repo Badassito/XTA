@@ -27,8 +27,19 @@ struct ShellSearch {
     Index inner = 0, outer = 0;
     double inner_radius = 0., outer_radius = 0.;
 
-    Index nearest(const Buffer& radii, double radius) {
+    template<bool UseHint>
+    Index nearest(const Buffer& radii, const ShellIndexHint& hint, double radius) {
         if (!(lower < radius && radius <= upper)) {
+            if constexpr (UseHint) {
+                const auto bracket = hint.bracket(radii, radius);
+                if (bracket.outer >= 0) {
+                    outer = bracket.outer;
+                    inner = outer - 1;
+                    lower = inner_radius = bracket.inner_radius;
+                    upper = outer_radius = bracket.outer_radius;
+                    return radius - inner_radius <= outer_radius - radius ? inner : outer;
+                }
+            }
             lower = -std::numeric_limits<double>::infinity();
             upper = std::numeric_limits<double>::infinity();
             Index lo = 0, hi = radii.shape(0);
@@ -113,19 +124,14 @@ Index source_pixel(Index pixel, Index native_length, Index source_length) {
     return scaled >= double(source_length) ? source_length - 1 : Index(scaled);
 }
 
-void project(const ShellSource& source, const Buffer& radii, const Buffer& rotation,
-             const Buffer& boxes, const Projection& cfg, const Buffer& output) {
+template<bool UseHint>
+void project_pixels(const ShellSource& source, const Buffer& radii, const Buffer& boxes,
+                    const Projection& cfg, const Buffer& output, const ShellIndexHint& shell_hint,
+                    const double (&matrix)[3][3]) {
     const auto source_h = source.shape(1);
     const auto source_w = source.shape(2);
     const auto dz = ((double(cfg.z) + 0.5) - double(cfg.out_t) / 2.0) * double(cfg.work_t) / double(cfg.out_t);
     const auto width = cfg.rectangle_width ? cfg.rectangle_width : cfg.out_w;
-    if (cfg.first == cfg.stop) return;
-    double matrix[3][3];
-    for (Index axis = 0; axis < 3; ++axis) {
-        for (Index component = 0; component < 3; ++component) {
-            matrix[axis][component] = rotation.load<double>(axis, component);
-        }
-    }
     const double dz_rotation[] = {dz * matrix[2][0], dz * matrix[2][1], dz * matrix[2][2]};
     const double dz_squared = dz * dz;
     ShellSearch shell_search;
@@ -151,7 +157,7 @@ void project(const ShellSource& source, const Buffer& radii, const Buffer& rotat
 
                 Index shell = -1;
                 if (cfg.use_boxes) {
-                    shell = shell_search.nearest(radii, radius);
+                    shell = shell_search.nearest<UseHint>(radii, shell_hint, radius);
                     if (boxes.load<std::int64_t>(shell, 1) <= boxes.load<std::int64_t>(shell, 0)
                         || boxes.load<std::int64_t>(shell, 3) <= boxes.load<std::int64_t>(shell, 2)) {
                         continue;
@@ -184,7 +190,7 @@ void project(const ShellSource& source, const Buffer& radii, const Buffer& rotat
                 const auto pr = source_pixel(row, cfg.native_h, source_h);
                 const auto pc = source_pixel(column, cfg.native_w, source_w);
                 if (!cfg.use_boxes) {
-                    shell = shell_search.nearest(radii, radius);
+                    shell = shell_search.nearest<UseHint>(radii, shell_hint, radius);
                 } else if (pr < boxes.load<std::int64_t>(shell, 0) || pr >= boxes.load<std::int64_t>(shell, 1)
                            || pc < boxes.load<std::int64_t>(shell, 2) || pc >= boxes.load<std::int64_t>(shell, 3)) {
                     continue;
@@ -196,6 +202,24 @@ void project(const ShellSource& source, const Buffer& radii, const Buffer& rotat
         x = cfg.rectangle_x;
         ++y;
     }
+}
+
+void project(const ShellSource& source, const Buffer& radii, const Buffer& rotation,
+             const Buffer& boxes, const Projection& cfg, const Buffer& output) {
+    const ShellIndexHint shell_hint(radii, output, cfg.stop - cfg.first, "Spherical shell radii must be finite");
+    double matrix[3][3];
+    for (Index axis = 0; axis < 3; ++axis) {
+        for (Index component = 0; component < 3; ++component) {
+            const auto value = rotation.load<double>(axis, component);
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("Spherical rotation must be finite");
+            }
+            matrix[axis][component] = value;
+        }
+    }
+    if (cfg.first == cfg.stop) return;
+    if (shell_hint.usable()) project_pixels<true>(source, radii, boxes, cfg, output, shell_hint, matrix);
+    else project_pixels<false>(source, radii, boxes, cfg, output, shell_hint, matrix);
 }
 
 void validate(const ShellSource& source, const Buffer& radii, const Buffer& rotation,
@@ -215,6 +239,9 @@ void validate(const ShellSource& source, const Buffer& radii, const Buffer& rota
         || cfg.rectangle_width < 0 || cfg.rectangle_x < 0
         || cfg.rectangle_y < 0 || cfg.rectangle_y >= cfg.out_h) {
         value_error("Invalid Spherical projection geometry");
+    }
+    if (!std::isfinite(cfg.minimum) || !std::isfinite(cfg.maximum) || cfg.minimum > cfg.maximum) {
+        value_error("Spherical radius bounds must be finite and ordered");
     }
     // The final floating lattice coordinate must safely convert to Index.
     if (double(cfg.intervals) >= std::ldexp(1.0, std::numeric_limits<Index>::digits)) {

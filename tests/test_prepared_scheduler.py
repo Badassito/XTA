@@ -132,6 +132,16 @@ class PreparedSchedulerTests(unittest.TestCase):
             with local:
                 registered.add(os.readlink(f"/proc/self/fd/{local.fileno()}"))
                 self.owner.register_worker(worker, 5, os.getpid(), CPU, 1, local)
+        owned = set()
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{fd}")
+            except FileNotFoundError:
+                continue
+            if target in registered:
+                self.assertFalse(os.get_inheritable(int(fd)), "native worker socket is inheritable")
+                owned.add(target)
+        self.assertEqual(owned, registered)
         barrier = threading.Barrier(5, timeout=3)
         survivors = []
 

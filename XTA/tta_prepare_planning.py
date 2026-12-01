@@ -90,16 +90,22 @@ def _parent_prepare_transient_bytes(view, processing_bytes, source_bytes, *,
     transient = 2 * GIB
     if 'tilted' in name:
         transient = int(source_bytes) + 4 * GIB
-    elif interpolation_enabled:
-        transient = 2 * int(processing_bytes) + 4 * GIB
+    if interpolation_enabled:
+        # A tilted parent performs both phases. Their workspaces are used
+        # sequentially, but neither phase may exceed the admitted window.
+        transient = max(transient, 2 * int(processing_bytes) + 4 * GIB)
     return transient + int(confidence_workspace_bytes)
 
 
 def _policy_parent_prepare_transient_bytes(tasks, source_bytes, workers, *,
                                           interpolation_distance, retain_confidence,
                                           extrapolation_distance=0, sam_image_phase_bytes=0,
-                                          source_projection=False):
-    """Charge the same capture scratch before policy parent dispatch begins."""
+                                          source_projection=False, source_shape=None,
+                                          component_layers=False, tiled=False,
+                                          interpolation_passes=1, cleanup_is_simple=False):
+    """Charge the same capture and packed-parent scratch before policy parent dispatch."""
+    from .packed_tilted_projection import terminal_native_source_packing_eligible
+
     largest = 2 * GIB
     plans = {}
     for task in tasks:
@@ -115,8 +121,17 @@ def _policy_parent_prepare_transient_bytes(tasks, source_bytes, workers, *,
         workspace = 0 if plan is None else int(plan.workspace_bytes)
         interpolates = (int(extrapolation_distance) > 0 or
             _view_uses_interpolation(task['view'], int(interpolation_distance)))
-        transient = _parent_prepare_transient_bytes(task['view'], math.prod(shape),
-            source_bytes, interpolation_enabled=interpolates, confidence_workspace_bytes=workspace)
+        processing_bytes = math.prod(shape)
+        packed = (source_shape is not None and cleanup_is_simple and not interpolates
+            and (task.get('result_mode') == 'direct_union' or task.get('bounded_parent_admission', False))
+            and terminal_native_source_packing_eligible(task['view'], native_bytes=processing_bytes,
+                retire_dense=True, component_layers=component_layers, tiled=tiled, prepublished=False,
+                interpolate=interpolation_distance, interpolation_passes=interpolation_passes,
+                extrapolate=extrapolation_distance))
+        transient = _parent_prepare_transient_bytes(task['view'], processing_bytes,
+            source_bytes, interpolation_enabled=interpolates, confidence_workspace_bytes=workspace,
+            packed_native_source=packed, native_shape=shape, source_shape=source_shape,
+            cleanup_workers=workers, cleanup_is_simple=cleanup_is_simple)
         if sam_image_phase_bytes and (int(extrapolation_distance) > 0 or int(interpolation_distance) > 0):
             from .sam_resources import sam_parent_image_reservation_bytes
             transient += sam_parent_image_reservation_bytes(transient,

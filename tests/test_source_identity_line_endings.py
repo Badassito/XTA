@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
+import json
 from pathlib import Path
 
 import pytest
@@ -50,6 +51,46 @@ def test_crlf_and_lf_copies_share_one_source_identity(tmp_path):
     crlf.write_bytes(text.replace(b"\n", b"\r\n"))
     assert source_sha256(lf) == source_sha256(crlf) == hashlib.sha256(text).hexdigest()
     assert sha256_file(lf) != sha256_file(crlf)
+
+
+def test_native_scheduler_normalizes_source_line_endings_but_hashes_binary_bytes(tmp_path, monkeypatch):
+    from XTA import native_scheduler_build as build
+
+    source_root = tmp_path / "source"
+    monkeypatch.setattr(build, "_SOURCE_ROOT", source_root)
+    sources = {}
+    for name in build._BUILD_INPUTS:
+        path = source_root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        sources[path] = (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
+        path.write_bytes(sources[path])
+    identity = build._build_identity()
+
+    artifact = tmp_path / "artifact"
+    binary = artifact / "XTA" / identity["filename"]
+    binary.parent.mkdir(parents=True)
+    binary_bytes = b"fixture\0native\r\nextension\xff"
+    binary.write_bytes(binary_bytes)
+    receipt = {**identity, "binary_sha256": hashlib.sha256(binary_bytes).hexdigest()}
+    (artifact / build._RECEIPT).write_text(json.dumps(receipt), encoding="utf-8")
+    assert build.validate_native_scheduler_binary(binary) == binary.resolve()
+
+    for path, lf_bytes in sources.items():
+        path.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+    assert build._build_identity() == identity
+    assert build.validate_native_scheduler_binary(binary) == binary.resolve()
+
+    binary.write_bytes(binary_bytes.replace(b"\r\n", b"\n"))
+    with pytest.raises(build.NativeSchedulerBuildError, match="digest differs"):
+        build.validate_native_scheduler_binary(binary)
+    binary.write_bytes(binary_bytes)
+
+    changed_source = source_root / "native/prepared_scheduler.cpp"
+    with changed_source.open("ab") as source:
+        source.write(b"\r\nstatic_assert(true);\r\n")
+    assert build._build_identity() != identity
+    with pytest.raises(build.NativeSchedulerBuildError, match="digest differs"):
+        build.validate_native_scheduler_binary(binary)
 
 
 @pytest.mark.parametrize("module_name,attribute", SELF_IDENTITIES)

@@ -14,7 +14,7 @@ from XTA.sam_replay import replay_sam_directional_nrrds
 from tests.test_sam_evidence_policy import fixture_group, fixture_run, build_bundle
 from tools import compare_reconciliation, export_reconciliation_evidence
 
-LEGACY_POLICY = {'sam_bridge_policy': {'version': 4}}
+LEGACY_POLICY = {'sam_bridge_policy': {'version': 2}}
 
 
 def _fixture(path, *, gate=False):
@@ -39,8 +39,7 @@ def _read(path):
 
 def test_directional_replay_preserves_good_overlap_and_empty_reverse(tmp_path):
     bundle, raw = _fixture(tmp_path)
-    result = replay_sam_directional_nrrds(bundle, tmp_path / 'replay', memory_mib=1)
-    assert result['selection']['legacy_contract_fallback']['resolved_quality_version']==4
+    result = replay_sam_directional_nrrds(bundle, tmp_path / 'replay', policy=LEGACY_POLICY, memory_mib=1)
     assert len(result['layers']) == 2
     assert result['selection']['selected_run_ids'] == ['good']
     assert result['coordinate_space'] == 'view_native'
@@ -55,7 +54,7 @@ def test_directional_replay_preserves_good_overlap_and_empty_reverse(tmp_path):
     assert result['layers'][1]['empty_segment']
     assert result['layers'][0]['sam_run_ids'] == ['good']
     with pytest.raises(FileExistsError):
-        replay_sam_directional_nrrds(bundle, tmp_path / 'replay')
+        replay_sam_directional_nrrds(bundle, tmp_path / 'replay', policy=LEGACY_POLICY)
 
 
 def test_filtered_online_iterators_and_offline_nrrds_match_without_changing_raw_evidence(tmp_path):
@@ -101,7 +100,7 @@ def test_old_selection_receipt_keeps_exact_unfiltered_candidate_meaning(tmp_path
 def test_no_generated_runs_still_exports_two_empty_directional_slots(tmp_path):
     with SamEvidenceWriter(tmp_path / 'bundle', {'shape_tyx': [3, 5, 7], 'pass_index': 1}) as writer:
         bundle = writer.commit()
-    result = replay_sam_directional_nrrds(bundle, tmp_path / 'replay', memory_mib=1)
+    result = replay_sam_directional_nrrds(bundle, tmp_path / 'replay', policy=LEGACY_POLICY, memory_mib=1)
     assert len(result['layers']) == 2
     assert all(layer['empty_segment'] for layer in result['layers'])
 
@@ -110,7 +109,7 @@ def test_changed_gate_cli_fails_equivalence_and_explicit_frozen_is_labelled(tmp_
     bundle, _ = _fixture(tmp_path, gate=True)
     snapshot = tmp_path / 'gate.json'
     snapshot.write_text(json.dumps({'parent': 'changed'}))
-    args = ['--sam_bundle', str(bundle.directory), '--sam_policy', 'stock',
+    args = ['--sam_bundle', str(bundle.directory), '--sam_policy', 'permissive',
             '--gate_snapshot', str(snapshot), '--output', str(tmp_path / 'changed')]
     assert compare_reconciliation.main(args) == 2
     report = json.loads((tmp_path / 'changed' / 'comparison.json').read_text())
@@ -139,7 +138,7 @@ def test_export_retains_original_online_measurements_and_reexports_portably(tmp_
     from XTA.sam_evidence import export_sam_evidence
     from XTA.sam_policy import select_sam_proposals
     bundle, _ = _fixture(tmp_path)
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, LEGACY_POLICY)
     encoded = json.dumps(receipt).encode('utf-8')
     (bundle.directory.parent / 'selection.json').write_bytes(encoded)
     result = export_sam_evidence(bundle, tmp_path / 'portable')
@@ -159,7 +158,7 @@ def test_replay_budget_and_failed_publication_preserve_source(tmp_path, monkeypa
     from XTA import sam_replay
     bundle, _ = _fixture(tmp_path)
     with pytest.raises(ValueError, match='budget'):
-        replay_sam_directional_nrrds(bundle, tmp_path / 'small', memory_mib=.0001)
+        replay_sam_directional_nrrds(bundle, tmp_path / 'small', policy=LEGACY_POLICY, memory_mib=.0001)
     assert not (tmp_path / 'small').exists()
     def fail(*args, **kwargs):
         raise OSError('controlled publication failure')
@@ -180,7 +179,7 @@ def test_replay_cli_in_fresh_process_imports_no_model_runtime(tmp_path):
         "raise SystemExit(status)"
     )
     result = subprocess.run([sys.executable, '-B', '-c', code, '--sam_bundle', str(bundle.directory),
-                             '--sam_policy', 'stock', '--output', str(tmp_path / 'clean_process')],
+                             '--sam_policy', 'permissive', '--output', str(tmp_path / 'clean_process')],
                             cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -226,14 +225,14 @@ def test_replay_budget_covers_selection_before_allocating_topology(tmp_path, mon
         raise AssertionError('selection allocation began before budget validation')
     monkeypatch.setattr(sam_replay, 'select_sam_proposals', selection_must_not_run)
     with pytest.raises(ValueError, match='budget.*topology'):
-        replay_sam_directional_nrrds(bundle, tmp_path / 'too-small', memory_mib=.01)
+        replay_sam_directional_nrrds(bundle, tmp_path / 'too-small', policy=LEGACY_POLICY, memory_mib=.01)
     assert not (tmp_path / 'too-small').exists()
 
 
 def test_operational_memory_budget_does_not_change_quality_policy_identity(tmp_path):
     bundle, _ = _fixture(tmp_path)
-    small = replay_sam_directional_nrrds(bundle, tmp_path / 'small', memory_mib=.02)
-    large = replay_sam_directional_nrrds(bundle, tmp_path / 'large', memory_mib=1)
+    small = replay_sam_directional_nrrds(bundle, tmp_path / 'small', policy=LEGACY_POLICY, memory_mib=.02)
+    large = replay_sam_directional_nrrds(bundle, tmp_path / 'large', policy=LEGACY_POLICY, memory_mib=1)
     assert small['selection']['policy_hash'] == large['selection']['policy_hash']
     assert small['selection']['selected_run_ids'] == large['selection']['selected_run_ids']
 
@@ -244,7 +243,7 @@ def test_replay_rejects_evidence_outside_declared_canvas_without_truncation(tmp_
     bundle = build_bundle(tmp_path, [(fixture_run('valid-track', group), raw)],
         group=group, masks=masks, scope={'shape_tyx': scope_shape})
     with pytest.raises(ValueError, match='outside.*canvas'):
-        replay_sam_directional_nrrds(bundle, tmp_path / 'truncated', memory_mib=1)
+        replay_sam_directional_nrrds(bundle, tmp_path / 'truncated', policy=LEGACY_POLICY, memory_mib=1)
     assert not (tmp_path / 'truncated').exists()
 
 
@@ -333,7 +332,7 @@ def test_programmatic_sam_comparison_rejects_unknown_policy_before_output(tmp_pa
     assert not (tmp_path / 'unknown').exists()
 
 
-@pytest.mark.parametrize('flag', (['--sam_policy', 'stock'], ['--gate_snapshot', 'current.json'], ['--frozen_evidence']))
+@pytest.mark.parametrize('flag', (['--sam_policy', 'permissive'], ['--gate_snapshot', 'current.json'], ['--frozen_evidence']))
 def test_sam_comparison_flags_cannot_silently_change_legacy_mode(tmp_path, flag):
     with mock.patch.object(compare_reconciliation, 'compare') as compare:
         with pytest.raises(SystemExit) as error:

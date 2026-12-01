@@ -28,33 +28,24 @@ _send_locks_guard = threading.Lock()
 
 
 def _load_native():
+    from .native_scheduler_build import BINARY_ENV, build_native_scheduler, find_native_scheduler_binary, is_source_checkout
+
     global _native_module
     with _load_lock:
         if _native_module is not None:
             return _native_module
         module_name = "XTA._prepared_scheduler"
-        explicit = os.environ.get("XTA_NATIVE_SCHEDULER_BINARY")
-        if explicit:
-            from .native_scheduler_build import validate_native_scheduler_binary
-            path = validate_native_scheduler_binary(explicit)
-        else:
-            try:
-                module = importlib.import_module(module_name)
-            except ModuleNotFoundError as error:
-                if error.name != module_name:
-                    raise
-                from .native_scheduler_build import build_native_scheduler
+        if os.environ.get(BINARY_ENV) or is_source_checkout():
+            path = find_native_scheduler_binary()
+            if path is None:
                 path = build_native_scheduler()
-            else:
-                if module.ABI_VERSION != 1:
-                    raise RuntimeError("Unsupported native prepared scheduler ABI")
-                _native_module = module
-                return module
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Cannot load native prepared scheduler binary at {path}")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load native prepared scheduler binary at {path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        else:
+            module = importlib.import_module(module_name)
         if module.ABI_VERSION != 1:
             raise RuntimeError("Unsupported native prepared scheduler ABI")
         sys.modules[module_name] = module
@@ -163,9 +154,12 @@ class PreparedWorkScheduler:
         )
 
     def configure_capacity(self, byte_capacity, ticket_capacity, inference_byte_capacity, preparation_window,
-                           *, pressure_byte_capacity=None):
+                           *, pressure_byte_capacity=None, file_result_byte_capacity=0):
+        if file_result_byte_capacity and getattr(self._native, "FILE_RESULT_ESCROW", None) != 1:
+            raise RuntimeError("The native scheduler does not support file-result escrow. Rebuild it for this checkout.")
         self._native.configure(self._owner, byte_capacity, ticket_capacity, inference_byte_capacity, preparation_window,
-                               byte_capacity if pressure_byte_capacity is None else pressure_byte_capacity)
+                               byte_capacity if pressure_byte_capacity is None else pressure_byte_capacity,
+                               file_result_byte_capacity)
 
     def configure_tile_results(self, byte_capacity, ticket_capacity, largest_result):
         """Bound independent array-backed tile results through scientific cleanup."""
@@ -187,11 +181,13 @@ class PreparedWorkScheduler:
 
     def declare_parent(self, parent_id, expected_tasks, byte_cost, priority=0, exclusive_worker_kind=0,
                        task_headroom=0, *, allow_oversize_host=False, retirement_pressure_bytes=None,
-                       descriptor_only=False, admission_reserve=0):
+                       descriptor_only=False, admission_reserve=0, file_result_bytes=0):
+        if file_result_bytes and getattr(self._native, "FILE_RESULT_ESCROW", None) != 1:
+            raise RuntimeError("The native scheduler does not support file-result escrow. Rebuild it for this checkout.")
         return self._native.declare_parent(self._owner, parent_id, expected_tasks, byte_cost, priority,
                                            exclusive_worker_kind, task_headroom, allow_oversize_host,
                                            byte_cost if retirement_pressure_bytes is None else retirement_pressure_bytes,
-                                           descriptor_only, admission_reserve)
+                                           descriptor_only, admission_reserve, file_result_bytes)
 
     def update_host_reserve(self, parent_id, generation, reserve):
         """Refresh the free bytes a pending restore must leave for another preparation lane."""

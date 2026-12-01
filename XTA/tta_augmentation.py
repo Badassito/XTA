@@ -155,9 +155,10 @@ class SpatialReplay:
             prepared.append(value)
         if not prepared:
             return []
-        restored = F.grid_sample(torch.cat(prepared, dim=1), self.inverse_grid.unsqueeze(0),
+        stacked = prepared[0] if len(prepared) == 1 else torch.cat(prepared, dim=1)
+        restored = F.grid_sample(stacked, self.inverse_grid.unsqueeze(0),
                                  mode='nearest', padding_mode='zeros', align_corners=True)
-        restored = restored * self.valid[None, None]
+        restored.mul_(self.valid[None, None])
         return [restored[0, i].contiguous() for i in range(len(prepared))]
 
     def pack_validity_tensor(self) -> Any:

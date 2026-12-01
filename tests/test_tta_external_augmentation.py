@@ -175,6 +175,38 @@ def test_identity_round_trip_and_packbits(shape):
     np.testing.assert_array_equal(actual, valid.numpy())
 
 
+@pytest.mark.parametrize('with_scores', [False, True])
+def test_restore_strided_planes_matches_reference_without_mutating_inputs(with_scores):
+    height, width = 5, 7
+    mask_storage = torch.arange(width * height, dtype=torch.float32).reshape(width, height)
+    mask_storage[1, 1] = -0.0
+    mask = mask_storage.T
+    score_storage = torch.arange(24, dtype=torch.float16).reshape(4, 6) / 24
+    scores = score_storage[::2, ::2].T
+    planes = [mask, scores] if with_scores else [mask]
+    assert all(not plane.is_contiguous() for plane in planes)
+
+    y, x = torch.meshgrid(torch.arange(height), torch.arange(width), indexing='ij')
+    inverse = _normalized_grid(torch.stack((x + 0.6, y - 0.25), dim=-1), height, width)
+    valid = (x + 2 * y) % 3 != 0
+    originals = [value.clone() for value in (mask_storage, score_storage, inverse, valid)]
+
+    prepared = [mask[None, None]]
+    if with_scores:
+        prepared.append(F.interpolate(scores.float()[None, None], (height, width), mode='nearest'))
+    expected = F.grid_sample(torch.cat(prepared, dim=1), inverse[None],
+                             mode='nearest', padding_mode='zeros', align_corners=True)
+    expected = expected * valid[None, None]
+    actual = SpatialReplay(None, inverse, valid).restore_planes(planes)
+
+    assert len(actual) == len(planes)
+    for index, plane in enumerate(actual):
+        assert plane.is_contiguous()
+        assert torch.equal(plane.view(torch.uint8), expected[0, index].contiguous().view(torch.uint8))
+    for value, original in zip((mask_storage, score_storage, inverse, valid), originals):
+        assert torch.equal(value.contiguous().view(torch.uint8), original.contiguous().view(torch.uint8))
+
+
 @pytest.mark.parametrize('dx,dy', [(4,0), (-3,2), (0,-4), (0,0)])
 def test_translation_has_unknown_cropped_band(dx,dy):
     h,w=24,32

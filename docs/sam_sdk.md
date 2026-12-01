@@ -557,7 +557,7 @@ host copies, concatenation and encoding workspace and stays in ordinary RAM
 admission accounting. CPU compression overlaps YOLO execution; the remaining
 compression/publication tail is deferred after compute credit returns and keeps
 its host buffers and publication future owned until settlement.
-One SQLite database per physical view stores lossless 8×256×256 chunks. Optional
+One private directory per physical view stores immutable packets of lossless 8×256×256 chunks. Optional
 `imagecodecs` supplies Zstd level 1. If unavailable, automatic selection tries
 `deflate>=0.9.0`, then ISA-L, then standard-library zlib, all producing the same
 zlib wire format at level 1. Known old, unknown and prerelease libdeflate bindings
@@ -566,12 +566,13 @@ Encoder resolution is cached per process, including unavailable optional imports
 a bounded CPU roundtrip proves the selected encoder before use. Explicit `zlib`
 in the Python API retains the standard-library baseline. The root is fresh per run
 and retires with run-scratch cleanup.
-Opening an initialized store validates the header and identity without taking
-the schema-creation write lock. Actual packet publication remains transactional;
-parallel encoders do not hold that lock while compressing.
-An incomplete view checks its frame count without taking the sealing write lock.
-Potentially complete views repeat identity and coverage checks and validate the
-content digest inside the final transaction.
+Writers encode each packet into a private file, claim its frame addresses,
+and publish it with an atomic rename. Disjoint packets do not share a database
+or a write lock. A complete view publishes an immutable seal with packet
+index digests after verifying coverage. Readers open only the packets needed
+for a crop and verify each decoded chunk. Atomic directory rename publishes a
+complete header or seal without replacing the winner of a concurrent race.
+A declined capture retains source rendering.
 
 Startup prints the encoder implementation and version before GPU workers start.
 `sam.gray_cache.encoder.auto` records the actual process-local selection and
@@ -830,8 +831,11 @@ path accepts small intensity differences. `YOLO_TTA_SAM_GPU_IMAGES=0` also selec
 the exact CPU input-preparation path.
 
 When a lazy Transverse source has unchanged XY geometry and only its time axis
-needs resizing, bounded batches reuse the exact OpenCV temporal resize for
-multiple requested frames. Native planes, crop outputs, resize slabs and remap
+needs resizing, CPU batches read only the native time taps for the requested
+frames and spatial region. Eager and streaming gray8 cubes and CPU demand crops
+use the same center-aligned float32 temporal blend and round-to-nearest-even
+gray8 output. PTA uses the same host intensity resize and nearest-neighbor
+sampling for categorical masks. Native planes, crop outputs and affine remap
 workspace share the existing render cap and live resource allowance. A source
 already materialized by another view, cached partial pixels, unsupported geometry
 or insufficient capacity retains the ordinary rendering path. The

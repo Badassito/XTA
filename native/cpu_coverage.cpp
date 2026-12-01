@@ -1,4 +1,9 @@
 #include "cpu_cvol_source.hpp"
+#include "cpu_simd.hpp"
+
+#if XTA_SIMD_X86
+#include <immintrin.h>
+#endif
 
 namespace xta::cpu {
 namespace {
@@ -101,11 +106,98 @@ PyObject *pull_tilted_encoded(PyObject *, PyObject *args) {
     });
 }
 
-inline int popcount_byte(std::uint8_t byte) {
+inline int popcount_byte(std::uint8_t byte) noexcept {
     unsigned value = byte;
     value -= (value >> 1) & 0x55;
     value = (value & 0x33) + ((value >> 2) & 0x33);
     return (value + (value >> 4)) & 0x0f;
+}
+
+U count_bits(const char* data, U count) noexcept {
+    U result = 0;
+    for (U i = 0; i < count; ++i) result += popcount_byte(static_cast<std::uint8_t>(data[i]));
+    return result;
+}
+
+U count_nonzero(const char* data, U count) noexcept {
+    U result = 0;
+    for (U i = 0; i < count; ++i) result += data[i] != 0;
+    return result;
+}
+
+using ByteCounter = U (*)(const char*, U) noexcept;
+
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2
+U count_bits_avx2(const char* data, U count) noexcept {
+    const auto nibble_counts = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+    const auto nibble = _mm256_set1_epi8(15);
+    const auto zero = _mm256_setzero_si256();
+    auto sums = zero;
+    for (; count >= 32; data += 32, count -= 32) {
+        const auto bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
+        const auto low = _mm256_shuffle_epi8(nibble_counts, _mm256_and_si256(bytes, nibble));
+        const auto high = _mm256_shuffle_epi8(
+            nibble_counts, _mm256_and_si256(_mm256_srli_epi16(bytes, 4), nibble));
+        sums = _mm256_add_epi64(sums, _mm256_sad_epu8(_mm256_add_epi8(low, high), zero));
+    }
+    U lanes[4];
+    std::memcpy(lanes, &sums, sizeof(lanes));
+    return lanes[0] + lanes[1] + lanes[2] + lanes[3] + count_bits(data, count);
+}
+
+XTA_SIMD_AVX512
+U count_bits_avx512(const char* data, U count) noexcept {
+    const auto nibble_counts = _mm512_broadcast_i32x4(
+        _mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+    const auto nibble = _mm512_set1_epi8(15);
+    const auto zero = _mm512_setzero_si512();
+    auto sums = zero;
+    for (; count >= 64; data += 64, count -= 64) {
+        const auto bytes = _mm512_loadu_si512(data);
+        const auto low = _mm512_shuffle_epi8(nibble_counts, _mm512_and_si512(bytes, nibble));
+        const auto high = _mm512_shuffle_epi8(
+            nibble_counts, _mm512_and_si512(_mm512_srli_epi16(bytes, 4), nibble));
+        sums = _mm512_add_epi64(sums, _mm512_sad_epu8(_mm512_add_epi8(low, high), zero));
+    }
+    U lanes[8];
+    std::memcpy(lanes, &sums, sizeof(lanes));
+    U total = 0;
+    for (const U lane : lanes) total += lane;
+    return total + count_bits(data, count);
+}
+
+XTA_SIMD_AVX2
+U count_nonzero_avx2(const char* data, U count) noexcept {
+    U result = 0;
+    for (; count >= 32; data += 32, count -= 32) {
+        const auto bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
+        const auto zeros = _mm256_cmpeq_epi8(bytes, _mm256_setzero_si256());
+        result += _mm_popcnt_u32(~static_cast<std::uint32_t>(_mm256_movemask_epi8(zeros)));
+    }
+    return result + count_nonzero(data, count);
+}
+
+XTA_SIMD_AVX512
+U count_nonzero_avx512(const char* data, U count) noexcept {
+    U result = 0;
+    for (; count >= 64; data += 64, count -= 64) {
+        const auto bytes = _mm512_loadu_si512(data);
+        result += _mm_popcnt_u64(_mm512_cmpneq_epi8_mask(bytes, _mm512_setzero_si512()));
+    }
+    return result + count_nonzero(data, count);
+}
+#endif
+
+ByteCounter byte_counter(bool packed, U count, [[maybe_unused]] simd::Tier tier) noexcept {
+#if XTA_SIMD_X86
+    if (tier == simd::Tier::avx512 && count >= 64)
+        return packed ? count_bits_avx512 : count_nonzero_avx512;
+    if (tier != simd::Tier::baseline && count >= 32)
+        return packed ? count_bits_avx2 : count_nonzero_avx2;
+#endif
+    return packed ? count_bits : count_nonzero;
 }
 
 PyObject *encoded_input_totals(PyObject *, PyObject *args) {
@@ -113,11 +205,13 @@ PyObject *encoded_input_totals(PyObject *, PyObject *args) {
         Args a(args, 3);
         Buffer bytes(a[0], "encoded", 1), index(a[1], "records", 2);
         CvolSource source(bytes, index, a.flag(2));
+        const bool contiguous = bytes.stride(0) == 1;
+        const auto tier = simd::selected();
         I total = 0, foreground = 0;
         {
             GilRelease release;
             for (I i = 0; i < index.shape(0); ++i) {
-                if (!source.field<std::uint8_t>(i, 0))
+                if (!source.has_payload(i))
                     continue;
                 U offset = source.field<U>(i, 8), count = source.field<U>(i, 16),
                   length = U(bytes.shape(0));
@@ -131,12 +225,24 @@ PyObject *encoded_input_totals(PyObject *, PyObject *args) {
                     U width = right - left, stride = (width + 7) / 8;
                     if (count % stride)
                         throw std::invalid_argument("Truncated packed CVOL row");
+                    if (count == 0) continue;
+                    if (contiguous && width % 8 == 0) {
+                        foreground += byte_counter(true, count, tier)(bytes.ptr(offset), count);
+                        continue;
+                    }
                     const unsigned mask = (1u << ((width - 1) % 8 + 1)) - 1;
+                    const auto popcount = byte_counter(true, stride - 1, tier);
                     for (U row = offset; row < offset + count; row += stride) {
-                        for (U j = 0; j + 1 < stride; ++j)
-                            foreground += popcount_byte(bytes.load<std::uint8_t>(row + j));
+                        if (contiguous) {
+                            foreground += popcount(bytes.ptr(row), stride - 1);
+                        } else {
+                            for (U j = 0; j + 1 < stride; ++j)
+                                foreground += popcount_byte(bytes.load<std::uint8_t>(row + j));
+                        }
                         foreground += popcount_byte(bytes.load<std::uint8_t>(row + stride - 1) & mask);
                     }
+                } else if (contiguous && count) {
+                    foreground += byte_counter(false, count, tier)(bytes.ptr(offset), count);
                 } else {
                     for (U j = offset; j < offset + count; ++j)
                         foreground += bytes.load<std::uint8_t>(j) != 0;

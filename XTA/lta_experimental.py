@@ -771,6 +771,14 @@ def run_mask_seed_session(
             # the unchanged observation code below.
             drain_markers = (None,) * _DEFERRED_FRAME_DEPTH
             for propagation_leg, reverse, order in orders:
+                # The prompt never contributes to an empty streak. Keep the
+                # check when the threshold can be reached, including on the
+                # final frame where it still produces a termination receipt.
+                non_prompt_count = len(order) - int(local_prompt in order)
+                leg_empty_frame_limit = resolved_empty_frame_limit
+                if leg_empty_frame_limit is not None and leg_empty_frame_limit > non_prompt_count:
+                    leg_empty_frame_limit = None
+                deferred_transfers = None
                 consecutive_empty = 0
                 empty_streak_start = None
                 for requested_frame in (*order, *drain_markers):
@@ -827,7 +835,7 @@ def run_mask_seed_session(
                                 f"ids={ids}, masks={getattr(video_masks, 'shape', None)}"
                             )
                         if deferred_transfers is None and _defer_frame_transfers(
-                                _scores, video_masks, empty_frame_limit=resolved_empty_frame_limit,
+                                _scores, video_masks, empty_frame_limit=leg_empty_frame_limit,
                                 torch_module=torch):
                             deferred_transfers = deque()
                         if deferred_transfers is not None:
@@ -917,7 +925,7 @@ def run_mask_seed_session(
                     # its identity can be audited, but it never contributes to
                     # an empty-propagation streak.
                     if (
-                        resolved_empty_frame_limit is not None
+                        leg_empty_frame_limit is not None
                         and local_frame != local_prompt
                     ):
                         all_objects_empty = not any(
@@ -933,7 +941,7 @@ def run_mask_seed_session(
                         else:
                             consecutive_empty = 0
                             empty_streak_start = None
-                        if consecutive_empty >= resolved_empty_frame_limit:
+                        if consecutive_empty >= leg_empty_frame_limit:
                             if empty_streak_start is None:  # pragma: no cover - guarded above
                                 raise RuntimeError("empty-frame streak has no start frame")
                             if reverse:

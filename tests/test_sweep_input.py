@@ -1,4 +1,5 @@
 """Once-per-sweep native gray8 decoding and failed producer handling."""
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -81,6 +82,14 @@ def test_resized_input_reuses_exact_scalar_cube(tmp_path, streaming):
                                        streaming=streaming, resize=build, workers=1)
     np.testing.assert_array_equal(first, reference)
     np.testing.assert_array_equal(second, reference)
+    assert build.call_count == 1
+    receipt = tmp_path / 'cube.gray8.json'
+    metadata = json.loads(receipt.read_text(encoding='utf-8'))
+    assert metadata.pop('gray8_t_resize_semantics') == media.GRAY8_T_RESIZE_SEMANTICS
+    receipt.write_text(json.dumps(metadata), encoding='utf-8')
+    with pytest.raises(RuntimeError, match='sampling policy changed'):
+        open_or_resize_sweep_cube(tmp_path, source_path, source, target,
+                                  streaming=streaming, resize=build, workers=1)
     assert build.call_count == 1
 
 

@@ -263,3 +263,117 @@ class RetinaWorkspace:
                  i(self.ih), i(self.iw), idx, count_ptr, boxes, owners, mask, self._score_ptr), stream=stream,
             )
         return self.mask, self.scores
+
+
+_BATCH_SOURCE = _SOURCE + r"""
+#define BATCH_COMPACT(NAME, T) \
+extern "C" __global__ void NAME(const T* head, int channels, int anchors, \
+    float threshold, int* indices, int* count) { \
+    const size_t frame = blockIdx.y; \
+    const int anchor = blockIdx.x * blockDim.x + threadIdx.x; \
+    if (anchor < anchors && value(head + frame * channels * anchors, 4 * anchors + anchor) >= threshold) { \
+        const int selected = atomicAdd(count + frame, 1); \
+        indices[frame * anchors + selected] = anchor; \
+    } \
+}
+BATCH_COMPACT(batch_compact_f16, half)
+BATCH_COMPACT(batch_compact_f32, float)
+
+#define BATCH_MARK(NAME, T) \
+extern "C" __global__ void NAME(const T* head, int channels, int anchors, \
+    const int* indices, const int* count, int ph, int pw, int ih, int iw, int4* boxes, int* owners) { \
+    const size_t frame = blockIdx.y; \
+    mark_cells(head + frame * channels * anchors, anchors, indices + frame * anchors, count + frame, \
+               0, ph, pw, ih, iw, boxes + frame * anchors, owners + frame * ph * pw); \
+}
+BATCH_MARK(batch_mark_f16, half)
+BATCH_MARK(batch_mark_f32, float)
+
+#define BATCH_DECODE(NAME, H, P) \
+extern "C" __global__ void NAME(const H* head, const P* proto, int channels, int anchors, \
+    int masks, int proto_h, int proto_w, int ph, int pw, int py, int px, int ih, int iw, \
+    const int* indices, const int* count, const int4* boxes, const int* owners, float* mask, float* scores) { \
+    const size_t frame = blockIdx.y; \
+    const size_t output_start = frame * ih * iw; \
+    decode_cells(head + frame * channels * anchors, proto + frame * masks * proto_h * proto_w, \
+                 anchors, masks, 5, proto_h, proto_w, ph, pw, py, px, ih, iw, \
+                 indices + frame * anchors, count + frame, boxes + frame * anchors, \
+                 owners + frame * ph * pw, mask + output_start, \
+                 scores == nullptr ? nullptr : scores + output_start); \
+}
+BATCH_DECODE(batch_decode_f16_f16, half, half)
+BATCH_DECODE(batch_decode_f16_f32, half, float)
+BATCH_DECODE(batch_decode_f32_f16, float, half)
+BATCH_DECODE(batch_decode_f32_f32, float, float)
+"""
+
+
+@lru_cache(maxsize=16)
+def _batch_kernels(device_id):
+    import cupy
+
+    names = ('batch_compact_f16', 'batch_compact_f32', 'batch_mark_f16', 'batch_mark_f32',
+             'batch_decode_f16_f16', 'batch_decode_f16_f32', 'batch_decode_f32_f16', 'batch_decode_f32_f32')
+    with cupy.cuda.Device(device_id):
+        module = cupy.RawModule(code=_BATCH_SOURCE, options=('--std=c++11',), name_expressions=names)
+        return cupy, {name: module.get_function(name) for name in names}
+
+
+def decode_retina_batch(head, proto, image_hw, proto_crop, threshold, *, track_confidence):
+    """Enqueue the scalar Retina algorithm once per stage for a whole detector batch."""
+    import torch
+    from .cuda_backend import _cupy_external_stream
+
+    if (head.ndim != 3 or proto.ndim != 4 or not head.is_cuda or head.device != proto.device
+            or head.dtype not in (torch.float16, torch.float32)
+            or proto.dtype not in (torch.float16, torch.float32)):
+        raise ValueError('Batched Retina requires compatible BCHW CUDA tensors')
+    batch, channels, anchors = map(int, head.shape)
+    proto_batch, masks, proto_h, proto_w = map(int, proto.shape)
+    ih, iw = map(int, image_hw)
+    crop_y, crop_x = proto_crop
+    py, px = crop_y.start, crop_x.start
+    ph, pw = crop_y.stop - py, crop_x.stop - px
+    if (batch != proto_batch or not 1 < batch <= 65535 or channels != 5 + masks
+            or min(anchors, masks, ph, pw, ih, iw) <= 0
+            or max(channels * anchors, ih * iw, masks * proto_h * proto_w) > np.iinfo(np.int32).max):
+        raise ValueError('Batched Retina does not support this detector shape')
+    device = head.device
+    htag = 'f16' if head.dtype == torch.float16 else 'f32'
+    ptag = 'f16' if proto.dtype == torch.float16 else 'f32'
+    cp, kernels = _batch_kernels(device.index)
+    # AutoBackend can overwrite or resize bindings at the next forward. The copies and all
+    # temporary tensors below are produced and consumed on this same Torch CUDA stream.
+    head = head.clone(memory_format=torch.contiguous_format)
+    proto = proto.clone(memory_format=torch.contiguous_format)
+    indices = torch.empty((batch, anchors), dtype=torch.int32, device=device)
+    counts = torch.zeros((batch,), dtype=torch.int32, device=device)
+    boxes = torch.empty((batch, anchors, 4), dtype=torch.int32, device=device)
+    owners = torch.zeros((batch, ph, pw), dtype=torch.int32, device=device)
+    union = torch.zeros((batch, ih, iw), dtype=torch.float32, device=device)
+    scores = torch.zeros_like(union) if track_confidence else None
+    torch_stream = torch.cuda.current_stream(device)
+    stream = _cupy_external_stream(cp, torch_stream)
+    with cp.cuda.Device(device.index):
+        head_ptr, proto_ptr, idx_ptr, count_ptr, box_ptr, owner_ptr, mask_ptr = (
+            cp.asarray(value) for value in (head, proto, indices, counts, boxes, owners, union))
+        score_ptr = cp.asarray(scores) if scores is not None else np.uintp(0)
+        i = np.int32
+        kernels['batch_compact_' + htag](
+            ((anchors + 255) // 256, batch), (256,),
+            (head_ptr, i(channels), i(anchors), np.float32(threshold), idx_ptr, count_ptr), stream=stream,
+        )
+        kernels['batch_mark_' + htag](
+            (min(128, anchors), batch), (128,),
+            (head_ptr, i(channels), i(anchors), idx_ptr, count_ptr,
+             i(ph), i(pw), i(ih), i(iw), box_ptr, owner_ptr), stream=stream,
+        )
+        kernels[f'batch_decode_{htag}_{ptag}'](
+            ((ph * pw + 127) // 128, batch), (128,),
+            (head_ptr, proto_ptr, i(channels), i(anchors), i(masks), i(proto_h), i(proto_w),
+             i(ph), i(pw), i(py), i(px), i(ih), i(iw), idx_ptr, count_ptr, box_ptr,
+             owner_ptr, mask_ptr, score_ptr), stream=stream,
+        )
+    ready = torch.cuda.Event(blocking=False)
+    ready.record(torch_stream)
+    return union, scores, counts, ready

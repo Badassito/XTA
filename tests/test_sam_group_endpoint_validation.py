@@ -69,7 +69,7 @@ def test_complete_selection_matches_fresh_checks(tmp_path, kind, cache_bytes):
     with mock.patch.object(sam_policy, '_group_endpoint_validation', return_value=None):
         expected = sam_policy.select_sam_proposals(bundle, policy, reader_cache_bytes=cache_bytes)
     actual = sam_policy.select_sam_proposals(bundle, policy, reader_cache_bytes=cache_bytes)
-    for key in ('selected_run_ids', 'run_receipts', 'group_receipts', 'branch_selection', 'guarded_rescue'):
+    for key in ('selected_run_ids', 'run_receipts', 'group_receipts', 'branch_selection'):
         assert actual.get(key) == expected.get(key)
 
 
@@ -111,9 +111,9 @@ def test_multi_run_tiled_selection_matches_original_infrastructure(tmp_path, opt
     with mock.patch.object(sam_policy, '_infrastructure',
             lambda *args, **kwargs: original_infrastructure(*args)), \
             mock.patch.object(sam_policy, '_group_endpoint_validation', return_value=None):
-        expected = sam_policy.select_sam_proposals(bundle, reader_cache_bytes=0)
-    actual = sam_policy.select_sam_proposals(bundle, reader_cache_bytes=0)
-    for key in ('selected_run_ids', 'run_receipts', 'group_receipts', 'guarded_rescue'):
+        expected = sam_policy.select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 3}}, reader_cache_bytes=0)
+    actual = sam_policy.select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 3}}, reader_cache_bytes=0)
+    for key in ('selected_run_ids', 'run_receipts', 'group_receipts'):
         assert actual[key] == expected[key]
 
 

@@ -262,6 +262,7 @@ class QatNativeBindingFakeProviderTests(unittest.TestCase):
             'partial': ('consumed=', 'partial_consumption_failures'),
             'timeout': ('timeout=1', 'timeouts'),
             'bad_framing': ('framing_invalid=1', 'failures'),
+            'failure_unchanged_lengths': ('framing_invalid=0', 'failures'),
             'extended_gzip': ('framing_invalid=1', 'failures'),
             'lost_session': ('session_hw_status=QZ_NO_INST_ATTACH', 'failures'),
             'bad_bound': ('invalid bound', None),

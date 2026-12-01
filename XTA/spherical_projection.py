@@ -267,6 +267,8 @@ def _project_spherical_encoded_block(source, view, radii, rotation, shape, first
         if cancel_event is not None and cancel_event.is_set():
             raise CancelledError('Spherical CPU block retired before publication')
 
+    from .native_cpu import kernels
+
     check_cancelled()
     if cpu_pull is None:
         cpu_pull = _select_spherical_cpu_pull(source, view, radii, rotation, shape, bboxes)
@@ -299,23 +301,23 @@ def _project_spherical_encoded_block(source, view, radii, rotation, shape, first
         region = plane if rectangular else plane[:, x0:x1]
         scan_voxels += region.size
         check_cancelled()
-        rows = np.flatnonzero(np.any(region, axis=1))
-        if not rows.size:
+        source_plane = region[np.newaxis]
+        meta = kernels.dense_mask_metadata(source_plane, 0, 1)
+        ry0, ry1, rx0, rx1, foreground = map(int, meta[0])
+        if not foreground:
             records.append(RadialEncodedSlice(z, 0, 0, 0, 0, 0, offset, 0))
-            del plane, flat, region
+            del plane, flat, region, source_plane
             continue
-        ry0, ry1 = int(rows[0]), int(rows[-1]) + 1
-        columns = np.flatnonzero(np.any(region[ry0:ry1], axis=0))
-        rx0, rx1 = int(columns[0]), int(columns[-1]) + 1
-        crop = region[ry0:ry1, rx0:rx1]
-        foreground = int(np.count_nonzero(crop))
-        data = (np.packbits(crop, axis=1, bitorder='little').reshape(-1) if packed
-                else np.array(crop, dtype=np.uint8, order='C', copy=True).reshape(-1))
+        if packed:
+            data = np.empty((ry1 - ry0) * ((rx1 - rx0 + 7) // 8), dtype=np.uint8)
+            kernels.dense_mask_encode(source_plane, 0, meta, data)
+        else:
+            data = np.array(region[ry0:ry1, rx0:rx1], dtype=np.uint8, order='C', copy=True).reshape(-1)
         records.append(RadialEncodedSlice(z, y0 + ry0, y0 + ry1, x0 + rx0, x0 + rx1,
                                           foreground, offset, int(data.size)))
         payloads.append(data)
         offset += int(data.size)
-        del plane, flat, region, crop
+        del plane, flat, region, source_plane
     check_cancelled()
     payload = (np.concatenate(payloads) if len(payloads) > 1 else payloads[0]
                if payloads else np.empty(0, dtype=np.uint8))

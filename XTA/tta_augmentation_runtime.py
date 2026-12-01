@@ -459,6 +459,11 @@ def predict_policy_source(model: Any, source: Any, *, task: dict[str, Any], cfg:
                 batch = GpuPrefetchedYoloBatch(original_batch, gpu_tensor=active_tensor)
                 local_source = PolicyTensorBatchSource(batch=batch, paths=paths, info=info, specs=local_specs,
                                                        real_count=real_count, name=str(sibling['view'].name), replay=replay)
+                if i == 0:
+                    base_identity = getattr(source, '_xta_policy_base_forward_identity', None)
+                    if base_identity is not None:
+                        # Each one-batch source starts its predictor index at zero.
+                        local_source._xta_forward_identity = (base_identity, batch_start, real_count)
                 local_source._tta_announce_prediction = batch_start == 0
                 mask, conf, pad_mask, pad_conf = targets[i]
                 kwargs = {**predict_kwargs, 'source_label': f'{sibling["view"].name}/{sibling["job_id"]}',

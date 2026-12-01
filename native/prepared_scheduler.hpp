@@ -164,6 +164,7 @@ struct Parent {
     Id generation = 0, worker = -1, submitted = 0, completed = 0, task_bytes = 0, unread_finals = 0;
     bool funded = false, preparing = false, published = false, retired = false, postprocess_adopted = false;
     bool tile_result = false;
+    Id file_result_bytes = 0;
     std::set<Decision> planned_tasks;
 };
 struct Task {
@@ -201,6 +202,7 @@ class Scheduler {
     const Id run_;
     Id capacity_, tickets_, inference_capacity_, preparation_window_, pressure_capacity_;
     Id used_ = 0, funded_ = 0, inf_bytes_ = 0, inf_parents_ = 0, retained_parent_bytes_ = 0;
+    Id file_result_capacity_ = 0, file_result_used_ = 0;
     Id tile_capacity_ = 0, tile_ticket_capacity_ = 0, tile_maximum_ = 0;
     Id tile_used_ = 0, tile_funded_ = 0, tile_inference_ = 0;
     Id sequence_ = 0, generations_ = 0, issued_ = 0, installed_ = 0, finals_ = 0;
@@ -309,6 +311,7 @@ class Scheduler {
             const Id free = capacity_ - used_;
             if ((!singleton_restore && (p.admission_reserve > free ||
                  p.bytes + p.headroom > free - p.admission_reserve)) ||
+                p.file_result_bytes > file_result_capacity_ - file_result_used_ ||
                 (inf_parents_ > 0 && p.bytes > inference_capacity_ - inf_bytes_)) {
                 ++it;
                 continue;
@@ -325,6 +328,7 @@ class Scheduler {
             ++funded_;
             ++inf_parents_;
             used_ += p.bytes + p.headroom;
+            file_result_used_ += p.file_result_bytes;
             inf_bytes_ += p.bytes;
             grant(p);
             it = pending_parents_.erase(it);
@@ -415,10 +419,11 @@ class Scheduler {
     }
     void dispatch_loop() noexcept {
         Lock lock(mutex_);
+        Id refreshed_through = 0;
         try {
             for (;;) {
                 auto ready = [&] { return dirty_ || stopping_ || !fault_.empty(); };
-                auto deadline = stages_.next_deadline_ns();
+                auto deadline = stages_.next_deadline_ns(refreshed_through);
                 if (deadline > 0) {
                     changed_.wait_until(lock, std::chrono::steady_clock::time_point(
                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -428,7 +433,7 @@ class Scheduler {
                 }
                 if (stopping_ || !fault_.empty()) return;
                 dirty_ = false;
-                stages_.refresh_deadlines();
+                refreshed_through = stages_.refresh_deadlines();
                 fund_parents();
                 fund_tile_results();
                 update_stage_policy();
@@ -564,12 +569,15 @@ public:
     }
     ~Scheduler() { close_run(); }
     template <class StateLock = Lock>
-    void configure(Id bytes, Id tickets, Id inference_bytes, Id preparation_window, Id pressure_capacity) {
+    void configure(Id bytes, Id tickets, Id inference_bytes, Id preparation_window, Id pressure_capacity,
+                   Id file_result_capacity = 0) {
         StateLock lock(mutex_);
         healthy();
         require(parents_.empty(), "cannot reconfigure capacity after declaring work");
         require(bytes >= 0 && tickets > 0 && inference_bytes >= 0 && inference_bytes <= bytes &&
-                preparation_window > 0 && pressure_capacity >= bytes, "invalid scheduler capacities");
+                preparation_window > 0 && pressure_capacity >= bytes && file_result_capacity >= 0,
+                "invalid scheduler capacities");
+        file_result_capacity_ = file_result_capacity;
         capacity_ = bytes;
         tickets_ = tickets;
         inference_capacity_ = inference_bytes;
@@ -630,7 +638,8 @@ public:
     }
     template <class StateLock = Lock>
     Id declare_parent(Id id, Id expected, Id bytes, Id priority, Id exclusive, Id headroom,
-                      bool allow_oversize_host, Id pressure_bytes, bool descriptor_only, Id admission_reserve) {
+                      bool allow_oversize_host, Id pressure_bytes, bool descriptor_only, Id admission_reserve,
+                      Id file_result_bytes = 0) {
         StateLock lock(mutex_);
         healthy();
         require(id >= 0 && expected >= 0 && bytes >= 0 && headroom >= 0 && exclusive >= 0 && exclusive <= 3 &&
@@ -641,6 +650,8 @@ public:
         require(admission_reserve >= 0 && (!admission_reserve || expected == 0),
                 "unallocated restore headroom requires a host parent");
         require(pressure_bytes >= 0 && pressure_bytes <= bytes, "invalid postprocess dense pressure bytes");
+        require(file_result_bytes >= 0 && file_result_bytes <= file_result_capacity_ &&
+                (!file_result_bytes || expected > 0), "invalid parent file-result reservation");
         require(allow_oversize_host || (bytes <= capacity_ && headroom <= capacity_ - bytes),
                 "parent exceeds scheduler capacity");
         require(!exclusive || std::any_of(workers_.begin(), workers_.end(), [&](const auto &entry) {
@@ -648,8 +659,9 @@ public:
         }), "exclusive parent has no compatible worker");
         require(!parents_.count(id), "duplicate parent identity");
         Id generation = next_generation();
-        parents_.emplace(id, Parent{id, expected, bytes, priority, exclusive, headroom, allow_oversize_host,
-                                    pressure_bytes, descriptor_only, admission_reserve, generation});
+        auto &p = parents_.emplace(id, Parent{id, expected, bytes, priority, exclusive, headroom,
+            allow_oversize_host, pressure_bytes, descriptor_only, admission_reserve, generation}).first->second;
+        p.file_result_bytes = file_result_bytes;
         pending_parents_.emplace(priority, ++sequence_, id);
         wake();
         return generation;
@@ -789,9 +801,13 @@ public:
         healthy();
         auto &p = parent(id);
         require(!p.tile_result && p.published && !p.retired && p.generation == generation &&
-                remaining >= 0 && remaining < p.bytes,
+                remaining >= 0 && remaining <= p.bytes && (remaining < p.bytes || p.file_result_bytes),
                 "invalid parent component retirement receipt");
+        require(!p.file_result_bytes || (p.postprocess_adopted && !p.unread_finals),
+                "file-result retirement requires the completed science receipt");
         used_ -= p.bytes - remaining;
+        file_result_used_ -= p.file_result_bytes;
+        p.file_result_bytes = 0;
         const Id dense_remaining = std::min(p.pressure_bytes, remaining);
         if (p.postprocess_adopted) retained_parent_bytes_ -= p.pressure_bytes - dense_remaining;
         p.pressure_bytes = dense_remaining;
@@ -811,6 +827,8 @@ public:
             --tile_funded_;
         } else {
             used_ -= p.bytes + p.headroom;
+            file_result_used_ -= p.file_result_bytes;
+            p.file_result_bytes = 0;
             if (p.postprocess_adopted) retained_parent_bytes_ -= p.pressure_bytes;
             update_retirement_pressure();
             --funded_;
@@ -869,6 +887,7 @@ public:
         Id active = 0;
         for (const auto &entry : workers_) active += entry.second->active;
         return {{"bytes_used", used_}, {"byte_capacity", capacity_}, {"inference_byte_capacity", inference_capacity_},
+                {"file_result_bytes", file_result_used_}, {"file_result_byte_capacity", file_result_capacity_},
                 {"oversize_host_bytes", std::max<Id>(0, used_ - capacity_)}, {"tickets_used", funded_},
                 {"retained_parent_bytes", retained_parent_bytes_}, {"retirement_pressure", last_pressure_},
                 {"pressure_byte_capacity", pressure_capacity_},

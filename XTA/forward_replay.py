@@ -90,10 +90,49 @@ def _known_model_digest(stamp, startup_directory):
     return _file_identity(stamp[0], content_digest=True)["sha256"]
 
 
+def _policy_base_render_proof(source, task, render_path):
+    from .cuda_backend import GpuRenderedYoloSource, _GpuWorkerRenderEngine
+    from .geometry import physical_view_name
+
+    # Only this full-frame iterator's ordinary Cartesian path always reads
+    # the resident plane directly and uses its job's fixed Torch affine.
+    # Other renderers can change algorithms after a per-frame device failure.
+    if (type(source) is not GpuRenderedYoloSource or render_path != "gpu_resident"
+            or task.get("kind") != "fullframe" or task.get("native_resize") is not None
+            or source.view is not task.get("view") or source.job is not task.get("job")
+            or source.view.family != "orthogonal"
+            or physical_view_name(source.view) not in ("transverse", "sagittal", "coronal")):
+        return None
+    engine = source.engine
+    if (type(engine) is not _GpuWorkerRenderEngine or engine._mode != "resident"
+            or engine._radial_source_t is not None):
+        return None
+    path = task["source_volume_path"]
+    shape = tuple(task["source_shape"])
+    volume = engine._volume_gpu
+    if (len(shape) != 3 or engine._volume_key != (str(path), shape, shape[0])
+            or engine._logical_t != shape[0] or volume is None or not volume.is_cuda
+            or tuple(volume.shape) != shape or volume.dtype != engine.torch.uint8
+            or not volume.is_contiguous() or str(task.get("source_dtype")) != "uint8"):
+        return None
+    # Only use the immutable volume published by sweep_input. Branch-local
+    # cubes or a replaced backing cannot borrow the original acquisition key.
+    work = os.environ.get("XTA_YOLO_SWEEP_WORK_DIR")
+    actual = Path(engine._volume_mm.filename).resolve(strict=True)
+    if (not work or actual.parent != Path(work).resolve(strict=True)
+            or actual.name not in ("source.gray8", "cube.gray8")
+            or actual != Path(path).resolve(strict=True)
+            or not actual.with_suffix(".gray8.json").is_file()):
+        return None
+    return (_file_stamp(actual), source.slice_offset, source.nf, source.bs,
+            source.out_size, source.fp16, source.channel_format)
+
+
 def bind_worker_replay_source(source, task, render_path):
     """Only unmodified built-in render jobs receive transfer-free logical input identities."""
     stamp = task.get("sweep_source_stamp")
-    if not stamp or task.get("augmentation_pass_tasks") or not replay_enabled():
+    policy_group = bool(task.get("augmentation_pass_tasks"))
+    if not stamp or not replay_enabled() or (policy_group and render_path == "openvino_cpu"):
         return
     try:
         rendering = {key: task.get(key) for key in (
@@ -109,11 +148,22 @@ def bind_worker_replay_source(source, task, render_path):
         rendering["backend"] = (type(source).__module__, type(source).__name__, str(render_path),
                                  str(getattr(engine, "_mode", "")))
         rendering["source"] = stamp
+        if task.get("gray8_t_resize_semantics"):
+            rendering["gray8_t_resize_semantics"] = task["gray8_t_resize_semantics"]
         resize = task.get("native_resize")
         rendering["native_resize"] = ({k: resize.get(k) for k in ("shape", "dtype")}
                                       if resize is not None else None)
-        source._xta_forward_identity = _digest(rendering)
-    except (TypeError, ValueError, AttributeError):
+        if policy_group:
+            # The group carries a private identity for its unmodified input. A
+            # transformed batch must never inherit it through base_source.
+            proof = _policy_base_render_proof(source, task, render_path)
+            if proof is None:
+                return
+            rendering["realized_cartesian_render"] = proof
+            source._xta_policy_base_forward_identity = _digest(rendering)
+        else:
+            source._xta_forward_identity = _digest(rendering)
+    except (KeyError, OSError, TypeError, ValueError, AttributeError):
         return
 
 
@@ -463,7 +513,8 @@ class ForwardReplay:
             from .forward_replay_sparse import pack_instance_packet
             started = time.perf_counter_ns()
             packed = pack_instance_packet(*arrays, floor_hundredths=int(floor),
-                                          input_shape_hw=input_shape_hw, proto_support=proto_support)
+                                          input_shape_hw=input_shape_hw, proto_support=proto_support,
+                                          host_header=True)
             self.note("sparse_pack_host_ns", time.perf_counter_ns()-started)
             if packed is not None:
                 stored = self.store(key, packed)

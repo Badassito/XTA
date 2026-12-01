@@ -170,7 +170,9 @@ class RadialTorchNumericalTests(unittest.TestCase):
         self.assertEqual(calls[0][:2], ((1, 1), (32, 8)))
         self.assertIs(calls[0][2][0], source_ref)
         self.assertTrue(all(isinstance(arg, np.generic) for arg in calls[0][2][2:]))
-        self.assertEqual(len(calls[0][2]), 18)
+        self.assertEqual(len(calls[0][2]), 19)
+        self.assertIsInstance(calls[0][2][-1], np.float64)
+        self.assertEqual(calls[0][2][-1], np.float64(volume.shape[0] / engine._logical_t))
         self.assertEqual(int(calls[0][2][6]), 0)  # Full-source time-window origin.
         self.assertEqual(int(calls[0][2][7]), volume.shape[0])
         self.assertIs(calls[0][3], render_stream)

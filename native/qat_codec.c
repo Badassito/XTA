@@ -946,12 +946,14 @@ static PyObject *qat_compress_gzip(
     timeout = compress_rc == QZ_TIMEOUT
         || (extended_status & QZ_TIMEOUT_MASK) != 0;
     partial = source_length != source_expected;
-    framing_invalid = destination_length > destination_capacity
-        || destination_length < 18
-        || output_buffer[0] != 0x1f
-        || output_buffer[1] != 0x8b
-        || output_buffer[2] != 0x08
-        || (output_buffer[3] & 0x04U) != 0;
+    /* An unsuccessful compression need not initialize any output bytes. */
+    framing_invalid = compress_rc == QZ_OK && !timeout && !partial
+        && (destination_length > destination_capacity
+            || destination_length < 18
+            || output_buffer[0] != 0x1f
+            || output_buffer[1] != 0x8b
+            || output_buffer[2] != 0x08
+            || (output_buffer[3] & 0x04U) != 0);
     success = compress_rc == QZ_OK
         && hardware_session
         && !software_execution

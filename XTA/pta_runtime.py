@@ -35,6 +35,7 @@ def build_runtime_options(config: PtaConfig) -> argparse.Namespace:
         nrrd_z_start_index=getattr(public, "nrrd_z_start_index", None),
         task=public.task,
         enable_cpr=bool(getattr(public, "enable_cpr", False)),
+        cpr_mask_folds=bool(getattr(public, "cpr_mask_folds", True)),
         enable_2D_hole_fill=bool(preprocessing.enable_2d_hole_fill),
         enable_3d_void_fill=bool(preprocessing.enable_3d_void_fill),
         gaussian_smoothing=(
@@ -88,9 +89,10 @@ def build_runtime_options(config: PtaConfig) -> argparse.Namespace:
 def run(config: PtaConfig, *, argv: Sequence[str] | None = None) -> None:
     """Enter the PTA engine with an already validated configuration."""
 
-    from .native_cpu import load_native_cpu
+    from .native_cpu import load_native_cpu, report_native_cpu_dispatch
 
     load_native_cpu()
+    report_native_cpu_dispatch()
     from . import pta
 
     arguments = None if argv is None else [str(value) for value in argv]

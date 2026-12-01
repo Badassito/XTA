@@ -135,7 +135,7 @@ def test_small_island_outside_acceptance_and_write_is_removed_before_containment
     original = raw[2].copy()
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
     fingerprint = bundle.evidence_fingerprint
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == ['F']
     measurement = receipt['run_receipts']['F']['measurements']
     assert measurement['raw_first_observed_violation'] == 2
@@ -152,7 +152,7 @@ def test_retained_large_outside_island_still_rejects_whole_run(tmp_path):
     raw = _raw()
     raw[2][1:6, 1:6] = True  # Radius three exceeds configured radius two.
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == []
     measurement = receipt['run_receipts']['F']['measurements']
     assert measurement['raw_containment'][2]['outside'] == 25
@@ -165,7 +165,7 @@ def test_zero_radius_leaves_outside_noise_visible_to_containment(tmp_path):
     raw = _raw()
     raw[2][2, 2] = True
     bundle = _bundle(tmp_path, [('F', raw, 'forward')], threshold=0.)
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == []
     measurement = receipt['run_receipts']['F']['measurements']
     assert measurement['containment'][2]['outside'] == 1
@@ -177,7 +177,7 @@ def test_full_raw_radius_is_applied_before_thin_write_domain_clipping(tmp_path):
     write = np.zeros(SHAPE, dtype=bool)
     write[20:35, 27] = True  # Candidate alone is one pixel thick.
     bundle = _bundle(tmp_path, [('F', raw, 'forward')], threshold=3., write=write)
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == ['F']
     assert np.array_equal(_planes(bundle, receipt)[2], write)
     assert np.array_equal(effective_raw_mask(bundle, 'F', 2, receipt), raw[2])
@@ -187,7 +187,7 @@ def test_attached_thin_leaking_spur_is_retained_and_therefore_rejected(tmp_path)
     raw = _raw()
     raw[2][27, 35:79] = True
     bundle = _bundle(tmp_path, [('F', raw, 'forward')], threshold=3.)
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == []
     effective = effective_raw_mask(bundle, 'F', 2, receipt)
     assert np.array_equal(effective, raw[2])
@@ -208,7 +208,7 @@ def test_removed_small_required_branch_cannot_inherit_raw_connection_claim(tmp_p
              dict(edge_id='A-C', source_id='A', target_id='C')]
     bundle = _bundle(tmp_path, [('F', raw, 'forward')], threshold=1.,
                      reference={'A': parent, 'B': daughter, 'C': small}, endpoints=endpoints, edges=edges)
-    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2,
         'min_endpoint_recall': 0., 'max_endpoint_excess': 1.,
     }})
     assert receipt['selected_run_ids'] == []
@@ -225,7 +225,7 @@ def test_rejecting_one_overlap_owner_preserves_other_after_component_filter(tmp_
     bad[2][1:6, 1:6] = True
     good[2][45, 60] = True
     bundle = _bundle(tmp_path, [('F1', bad, 'forward'), ('F2', good, 'forward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == ['F2']
     selected = _planes(bundle, receipt)
     assert selected[2][27, 27]
@@ -248,7 +248,7 @@ def test_online_packed_and_directional_nrrd_replay_never_restore_removed_noise(t
     forward[2][2, 2] = forward[2][45, 60] = True
     reverse[2][3, 3] = reverse[2][46, 61] = True
     bundle = _bundle(tmp_path, [('F', forward, 'forward'), ('R', reverse, 'backward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert receipt['selected_run_ids'] == ['F', 'R']
     assert np.array_equal(selected_sam_plane(bundle, receipt, 2, SHAPE), _body())
     crops = [row for direction in ('forward', 'backward')
@@ -257,7 +257,7 @@ def test_online_packed_and_directional_nrrd_replay_never_restore_removed_noise(t
     for _, _, native_frame, _, plane in crops:
         expected = _body() if native_frame in (1, 2, 3) else np.zeros(SHAPE, dtype=bool)
         assert plane.shape == SHAPE and np.array_equal(plane, expected)
-    exported = replay_sam_directional_nrrds(bundle, tmp_path / 'nrrd', memory_mib=1)
+    exported = replay_sam_directional_nrrds(bundle, tmp_path / 'nrrd', policy={'sam_bridge_policy': {'version': 2}}, memory_mib=1)
     for layer in exported['layers']:
         output = _read_nrrd(tmp_path / 'nrrd' / layer['path'])
         assert np.array_equal(output[2], _body())
@@ -271,10 +271,10 @@ def test_radius_override_replays_original_evidence_without_mutation(tmp_path):
     raw[2][43:48, 59:64] = True  # Radius three survives two, disappears at three.
     bundle = _bundle(tmp_path, [('F', raw, 'forward')], threshold=2.)
     original = bundle.evidence_fingerprint
-    first = select_sam_proposals(bundle)
+    first = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     assert _planes(bundle, first)[2][45, 61]
     second = select_sam_proposals(bundle, policy={
-        'sam_bridge_policy': {'component_min_radius': 3.},
+        'sam_bridge_policy': {'version': 2, 'component_min_radius': 3.},
     })
     assert second['selected_run_ids'] == ['F']
     assert not _planes(bundle, second)[2][45, 61]
@@ -292,7 +292,7 @@ def test_legacy_receipt_uses_original_unfiltered_owned_candidates(tmp_path):
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
     legacy = {'selected_run_ids': ['F']}
     assert _planes(bundle, legacy)[2][45, 60]
-    assert not _planes(bundle, select_sam_proposals(bundle))[2][45, 60]
+    assert not _planes(bundle, select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}}))[2][45, 60]
 
 
 def _resign_filter(spec):
@@ -311,7 +311,7 @@ def _resign_filter(spec):
 def test_resigned_malformed_filter_contract_cannot_silently_change_geometry(tmp_path, field, value):
     raw = _raw()
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
-    receipt = select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     altered = json.loads(json.dumps(receipt))
     altered['mask_filter'][field] = value
     _resign_filter(altered['mask_filter'])
@@ -322,7 +322,7 @@ def test_resigned_malformed_filter_contract_cannot_silently_change_geometry(tmp_
 def test_filter_threshold_mutation_without_matching_fingerprint_fails_closed(tmp_path):
     raw = _raw()
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
-    altered = select_sam_proposals(bundle)
+    altered = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     altered['mask_filter']['thresholds_by_group']['family'] = 0.
     with pytest.raises(ValueError, match='fingerprint'):
         _planes(bundle, altered)
@@ -332,7 +332,7 @@ def test_quality_v2_receipt_missing_filter_is_not_legacy_unfiltered(tmp_path):
     raw = _raw()
     raw[2][45, 60] = True
     bundle = _bundle(tmp_path, [('F', raw, 'forward')])
-    altered = select_sam_proposals(bundle)
+    altered = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     altered.pop('mask_filter')
     with pytest.raises(ValueError, match='missing.*filter'):
         selected_sam_plane(bundle, altered, 2, SHAPE)
@@ -345,7 +345,7 @@ def test_new_scope_cannot_restore_removed_pixels_by_downgrading_online_receipt(t
                      scope={'selection_receipt_required': True})
     with pytest.raises(ValueError, match='retained online selection'):
         load_sam_online_selection(bundle)
-    altered = select_sam_proposals(bundle)
+    altered = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     altered.pop('mask_filter')
     altered['resolved_policy']['version'] = 1
     altered['policy_name'] = 'legacy_v1'

@@ -171,4 +171,4 @@ def test_modern_reselection_replay_reserves_current_branch_workspace_before_sele
                 policy={'sam_bridge_policy':{'version':6}},memory_mib=1)
         with pytest.raises(RuntimeError,match='selection reached'):
             replay_sam_directional_nrrds(bundle,tmp_path/'legacy',
-                policy={'sam_bridge_policy':{'version':4}},memory_mib=1)
+                policy={'sam_bridge_policy':{'version':2}},memory_mib=1)

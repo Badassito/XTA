@@ -309,27 +309,35 @@ _KERNEL_SOURCE = r'''
 __device__ __forceinline__ int spherical_clip(int value, int length) {
     return value < 0 ? 0 : (value >= length ? length - 1 : value);
 }
-__device__ __forceinline__ float spherical_logical_voxel(
-    const unsigned char* source, int t, int y, int x,
-    int native_t, int logical_t, int height, int width) {
-    const unsigned long long stride = (unsigned long long)height * width;
-    const unsigned long long spatial = (unsigned long long)y * width + x;
-    if (native_t == logical_t) return (float)source[(unsigned long long)t * stride + spatial];
-    double rf = __dadd_rn(__dmul_rn(__dadd_rn((double)t, 0.5),
-                                   __ddiv_rn((double)native_t, (double)logical_t)), -0.5);
-    int t0 = spherical_clip((int)floor(rf), native_t);
-    int t1 = spherical_clip(t0 + 1, native_t);
-    float alpha = __double2float_rn(fmin(1.0, fmax(0.0, rf - (double)t0)));
-    float f0 = (float)source[(unsigned long long)t0 * stride + spatial];
-    if (t0 == t1 || alpha == 0.0f) return f0;
-    float f1 = (float)source[(unsigned long long)t1 * stride + spatial];
-    float value = __fadd_rn(f0, __fmul_rn(alpha, __fsub_rn(f1, f0)));
+struct SphericalDepthTaps {
+    unsigned long long first, second;
+    float alpha;
+};
+__device__ __forceinline__ SphericalDepthTaps spherical_depth_taps(
+    int t, int nt, int lt, double native_ratio, unsigned long long stride) {
+    if (nt == lt) {
+        auto first = (unsigned long long)t * stride;
+        return {first, first, 0.0f};
+    }
+    // Reconstruct exactly the same logical gray8 voxel before interpolation.
+    double mapped = __dadd_rn(__dmul_rn(__dadd_rn((double)t, 0.5), native_ratio), -0.5);
+    int t0 = spherical_clip((int)floor(mapped), nt);
+    int t1 = spherical_clip(t0 + 1, nt);
+    float alpha = __double2float_rn(fmin(1.0, fmax(0.0, mapped - (double)t0)));
+    return {(unsigned long long)t0 * stride, (unsigned long long)t1 * stride, alpha};
+}
+__device__ __forceinline__ float spherical_voxel(
+    const unsigned char* source, SphericalDepthTaps taps, unsigned long long spatial) {
+    float a = (float)source[taps.first + spatial];
+    if (taps.alpha == 0.0f || taps.first == taps.second) return a;
+    float b = (float)source[taps.second + spatial];
+    float value = __fadd_rn(a, __fmul_rn(taps.alpha, __fsub_rn(b, a)));
     return (float)__float2uint_rn(fminf(255.0f, fmaxf(0.0f, value)));
 }
 extern "C" __global__ void spherical_native_f32(
     const unsigned char* source, const double* directions, const bool* valid,
     float* output, int native_t, int logical_t, int height, int width,
-    unsigned long long count, unsigned long long output_offset, double radius) {
+    unsigned long long count, unsigned long long output_offset, double radius, double native_ratio) {
     unsigned long long q = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (q >= count) return;
     if (!valid[q]) { output[output_offset + q] = 0.0f; return; }
@@ -350,6 +358,8 @@ extern "C" __global__ void spherical_native_f32(
         int ti = t0 + it;
         float wt = it ? dt : __fsub_rn(1.0f, dt);
         if (wt == 0.0f || ti < 0 || ti >= logical_t) continue;
+        const SphericalDepthTaps depth = spherical_depth_taps(
+            ti, native_t, logical_t, native_ratio, (unsigned long long)height * width);
         #pragma unroll
         for (int iy = 0; iy < 2; ++iy) {
             int yi = y0 + iy;
@@ -360,7 +370,8 @@ extern "C" __global__ void spherical_native_f32(
                 int xi = x0 + ix;
                 float wx = ix ? dx : __fsub_rn(1.0f, dx);
                 if (wx == 0.0f || xi < 0 || xi >= width) continue;
-                float voxel = spherical_logical_voxel(source, ti, yi, xi, native_t, logical_t, height, width);
+                const unsigned long long spatial = (unsigned long long)yi * width + xi;
+                float voxel = spherical_voxel(source, depth, spatial);
                 value = __fadd_rn(value, __fmul_rn(voxel, __fmul_rn(__fmul_rn(wt, wy), wx)));
             }
         }
@@ -427,7 +438,8 @@ def _launch_spherical_cuda(engine, view, radius, shape, key, kernels, dtype):
                 ((count + 255) // 256,), (256,),
                 (source_ref, cp.asarray(directions), cp.asarray(valid), output_ref,
                  np.int32(source.shape[0]), *(np.int32(size) for size in shape),
-                 np.uint64(count), np.uint64(row0 * int(view.src_w)), dtype(radius)), stream=stream,
+                 np.uint64(count), np.uint64(row0 * int(view.src_w)), dtype(radius),
+                 *((np.float64(int(source.shape[0]) / shape[0]),) if dtype is np.float64 else ())), stream=stream,
             )
     return output
 

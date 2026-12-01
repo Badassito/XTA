@@ -214,8 +214,8 @@ class NativePullScheduler:
                 try:
                     self._executor.submit(self._run, lane, index, promise)
                 except BaseException as error:
-                    # Submission failure owns no running reader. Preserve the
-                    # result error and let stream cleanup return its credit.
+                    # Readers check the promise under our condition before
+                    # borrowing the lane. Poison even a queued invocation.
                     self._active -= 1
                     lane.running -= 1
                     promise.set_exception(error)
@@ -223,6 +223,12 @@ class NativePullScheduler:
             self._dispatching = False
 
     def _run(self, lane, index, promise):
+        with self._condition:
+            # ThreadPoolExecutor enqueues work before trying to start a thread.
+            # A dispatched promise is RUNNING and cannot be cancelled. Only
+            # the submit failure marks it done before this reader starts.
+            if promise.done():
+                return
         error = None
         try:
             result = lane.operation(index)

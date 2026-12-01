@@ -15,6 +15,7 @@ import threading
 _native_cpu_module = None
 _native_cpu_binary_digest = None
 _native_cpu_load_lock = threading.Lock()
+_native_cpu_dispatch_reported_pid = None
 
 
 def _after_fork() -> None:
@@ -70,7 +71,7 @@ def load_native_cpu():
                 tool = SOURCE_ROOT / "tools" / "build_native_cpu.py"
                 instruction += (
                     f' For this source checkout, run "{Path(sys.executable)}" -B "{tool}".'
-                    f" Use {ARTIFACTS_ENV} to share an outside-checkout artifact directory."
+                    f" The default cache is build/native/native-cpu. Use {ARTIFACTS_ENV} to select another location."
                 )
             raise NativeCpuBuildError(f"Native CPU kernels unavailable. {instruction}\n{error}") from error
         sys.modules[MODULE] = module
@@ -89,6 +90,29 @@ def native_cpu_provenance(domain: str) -> dict[str, str]:
         "compiler": module.COMPILER,
         "fp_contract": module.FP_CONTRACT,
     }
+
+
+def native_cpu_dispatch_info():
+    """Report the loaded module's SIMD ceiling without loading a runtime."""
+    module = _native_cpu_module
+    query = getattr(module, "simd_info", None) if module is not None else None
+    return query() if callable(query) else None
+
+
+def report_native_cpu_dispatch() -> None:
+    """Emit one startup diagnostic per process after native preflight."""
+    global _native_cpu_dispatch_reported_pid
+    info = native_cpu_dispatch_info()
+    if info is None:
+        return
+    pid = os.getpid()
+    with _native_cpu_load_lock:
+        if _native_cpu_dispatch_reported_pid == pid:
+            return
+        _native_cpu_dispatch_reported_pid = pid
+    print(f"Native CPU SIMD dispatch: {info['selected']} "
+          f"(available: {', '.join(info['available'])}; "
+          f"compiled: {', '.join(info['compiled'])}).", flush=True)
 
 
 _default_load_native_cpu = load_native_cpu

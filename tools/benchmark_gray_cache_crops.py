@@ -71,8 +71,9 @@ def _measure(gray, path, spec, data, plan, cache_bytes, *, diagnostic=False):
     try:
         with gray.GrayCacheReader(path,spec,max_cache_bytes=cache_bytes) as reader:
             admission = time.perf_counter()-admission_started
-            if diagnostic:
-                reader._connection.set_trace_callback(statements.append)
+            connection = getattr(reader, '_connection', None)
+            if diagnostic and connection is not None:
+                connection.set_trace_callback(statements.append)
             profiler = cProfile.Profile() if diagnostic else None
             if profiler:
                 profiler.enable()
@@ -218,14 +219,19 @@ def main(argv=None):
         heat_requested_seconds=args.heat_seconds,fixtures=[],rows=[])
     cases = []
     for codec in ('raw','zlib'):
-        path = output/(codec+'.sqlite')
+        path = gray.gray_cache_path(output/codec,spec)
         with gray.GrayCacheWriter(path,spec,codec,min_free_bytes=0) as writer:
             for first in (0,8):
                 if not writer.write_frames(range(first,first+8),data[first:first+8]):
                     raise RuntimeError('Synthetic fixture packet publication declined')
             if not writer.seal():
                 raise RuntimeError('Synthetic fixture did not seal')
-        report['fixtures'].append(dict(codec=codec,path=str(path),bytes=path.stat().st_size,sha256=_digest(path)))
+        files = sorted((file for file in path.rglob('*') if file.is_file()), key=lambda file: file.as_posix()) if path.is_dir() else [path]
+        digest = hashlib.sha256()
+        for file in files:
+            digest.update(bytes.fromhex(_digest(file)))
+        report['fixtures'].append(dict(codec=codec,path=str(path),bytes=sum(file.stat().st_size for file in files),
+            sha256=digest.hexdigest()))
         for pattern in ('hot_small','cross_tile','full_plane'):
             for cache_bytes in (0,32*1024**2):
                 cases.append((path,_requests(pattern,args.workload_scale),

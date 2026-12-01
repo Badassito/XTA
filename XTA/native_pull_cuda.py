@@ -672,7 +672,7 @@ class NativePullCudaSession:
                 raise NativePullCudaUnsafeFailure('CUDA native packed output failed during device execution', self) from exc
             stats = dict(backend='cuda_native_device_rowpacked', kernel_calls=calls,
                 destination_voxels_visited=totals[0], contribution_addresses=totals[1],
-                indexed_input_byte_reads=totals[2] if self.encoded_input else totals[1],
+                indexed_input_byte_reads=totals[2] if self.encoded_input or self.cropped_input else totals[1],
                 device_bytes=self.device_bytes, encoded_host_bytes=self.encoded_host_bytes,
                 dense_d2h_bytes=0, payload_d2h_bytes=block.payload.nbytes,
                 metadata_d2h_bytes=metadata_bytes + 24, encoded_blocks=int(bool(count)),

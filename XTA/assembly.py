@@ -1609,7 +1609,9 @@ def materialize_nrrd_global_layer(
             recomposition_op=str(recomposition_op),
             low_quality_recomposition_op=str(low_quality_recomposition_op),
             mirror_low_quality=bool(mirror_low_quality),
-            segment_extent_ijk=None,  # deferred: computed by the sink worker before the header
+            segment_extent_ijk=(
+                _nrrd_empty_segment_extent() if known_has_foreground is False else None
+            ),
             segment_extent_shape_tyx=(int(shape[0]), int(shape[1]), int(shape[2])),
             segment_extent_source='deferred_live_volume_scan',
             live_array=source_arr,

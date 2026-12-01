@@ -240,8 +240,7 @@ def test_fork_reset_replaces_inherited_worker_state_in_child_process():
     script = textwrap.dedent('''
         from pathlib import Path
         from XTA import runtime
-        old_locks = (runtime._MEMMAP_RETIREMENT_LOCK,
-                     runtime._MEMMAP_UNLINK_LOCK, runtime._MEMFD_OWNER_LOCK)
+        old_locks = (runtime._MEMMAP_RETIREMENT_LOCK, runtime._MEMFD_OWNER_LOCK)
         old_event = runtime._MEMMAP_UNLINK_EVENT
         runtime._MEMMAP_PENDING_UNLINKS[(Path('sentinel'), 1, 1)] = (0.0, False)
         runtime._reset_memmap_retirement_after_fork()
@@ -251,8 +250,7 @@ def test_fork_reset_replaces_inherited_worker_state_in_child_process():
         assert runtime._MEMMAP_UNLINK_WORKER is None
         assert runtime._MEMMAP_UNLINK_EVENT is not old_event
         assert all(new is not old for new, old in zip(
-            (runtime._MEMMAP_RETIREMENT_LOCK, runtime._MEMMAP_UNLINK_LOCK,
-             runtime._MEMFD_OWNER_LOCK), old_locks))
+            (runtime._MEMMAP_RETIREMENT_LOCK, runtime._MEMFD_OWNER_LOCK), old_locks))
     ''')
     result = subprocess.run(
         [sys.executable, '-B', '-c', script],
@@ -297,3 +295,51 @@ def test_fork_child_does_not_delete_parent_owned_retirement(tmp_path):
         timeout=20, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_completed_mapping_tries_owned_path_inline_before_background_retry(tmp_path, monkeypatch):
+    path = tmp_path / 'owned.dat'
+    path.write_bytes(b'owns inode')
+    identity = path.lstat()
+    state = dict(owner_pid=os.getpid(), owner_key=None,
+                 unlink_paths=[(path, int(identity.st_dev), int(identity.st_ino))])
+
+    def unnecessary_worker():
+        pytest.fail('An already deletable path should not need the background worker')
+
+    monkeypatch.setattr(runtime, '_start_memmap_unlink_worker_locked', unnecessary_worker)
+    runtime._finish_memmap_retirement(-1, state)
+    assert not path.exists()
+
+
+def test_inline_retirement_remains_visible_to_waiter_until_unlink_finishes(tmp_path, monkeypatch):
+    import threading
+
+    path = tmp_path / 'owned.dat'
+    mapping = np.memmap(path, mode='w+', dtype=np.uint8, shape=(8,))
+    ownership = [mapping]
+    runtime.close_memmap_array_without_flush(mapping, unlink_path=path)
+    del mapping
+    inside = threading.Event()
+    resume = threading.Event()
+    unlink = Path.unlink
+
+    def pause(owned_path, *args, **kwargs):
+        if owned_path == path and threading.current_thread() is thread:
+            inside.set()
+            assert resume.wait(timeout=3)
+        return unlink(owned_path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', pause)
+    thread = threading.Thread(target=ownership.clear)
+    thread.start()
+    try:
+        assert inside.wait(timeout=3), 'last-use callback did not try an inline unlink'
+        with pytest.raises(TimeoutError, match='remains blocked'):
+            runtime.wait_for_retired_memmap_unlinks(path=path, timeout_s=0)
+    finally:
+        resume.set()
+        thread.join(3)
+    assert not thread.is_alive()
+    runtime.wait_for_retired_memmap_unlinks(path=path)
+    assert not path.exists()

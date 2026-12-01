@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import sys
 import re
 import threading
 import time
@@ -40,6 +41,7 @@ from .workspace import (
     _tilted_grid_is_identity,
 )
 from .runtime import (
+    _root_memmap_for_array,
     choose_slice_parallel_workers,
     parallel_for_indices,
     runtime_telemetry,
@@ -172,7 +174,18 @@ def _azimuthal_linear_native_kernel(device_index=None):
         return cached
 
 def open_existing_gray_memmap(path: object, shape: Sequence[int], dtype: object = np.uint8, mode: str = 'r') -> np.memmap:
-    return np.memmap(Path(path), dtype=np.dtype(dtype), mode=str(mode), shape=tuple(int(x) for x in shape))
+    path = Path(path)
+    mode = str(mode)
+    options = dict(dtype=np.dtype(dtype), mode=mode, shape=tuple(int(x) for x in shape))
+    if sys.platform.startswith('linux') and mode in ('r', 'r+', 'c'):
+        # Capture the identity of the descriptor actually mapped. A procfs
+        # FD pathname can later disappear or name a recycled descriptor.
+        with path.open('r+b' if mode == 'r+' else 'rb') as backing:
+            mapped = np.memmap(backing, **options)
+            info = os.fstat(backing.fileno())
+            mapped._workspace_file_identity = (info.st_dev, info.st_ino)
+        return mapped
+    return np.memmap(path, **options)
 
 def _union_conf_fused_eligible(arrays) -> bool:
     """Use direct writes only for disjoint contiguous byte volumes."""
@@ -190,11 +203,14 @@ def _union_conf_fused_eligible(arrays) -> bool:
         while isinstance(owner, np.ndarray):
             if isinstance(owner, np.memmap):
                 # Independent mappings of the same file can alias at different addresses.
-                try:
-                    stat = os.stat(owner.filename)
-                except (OSError, TypeError, ValueError):
-                    return False
-                identity = (stat.st_dev, stat.st_ino)
+                root = _root_memmap_for_array(owner)
+                identity = getattr(root, '_workspace_file_identity', None)
+                if identity is None:
+                    try:
+                        stat = os.stat(owner.filename)
+                    except (OSError, TypeError, ValueError):
+                        return False
+                    identity = (stat.st_dev, stat.st_ino)
                 break
             owner = owner.base
         if owner is not None and identity is None:
@@ -532,31 +548,36 @@ def _radial_native_kernels() -> Optional[object]:
             return i < 0 ? 0 : (i >= length ? length - 1 : i);
         }
 
-        __device__ __forceinline__ float radial_logical_voxel(
-            const unsigned char* source, int t, int y, int x,
-            int native_t, int logical_t, int full_h, int full_w, int source_t_origin, int source_t_len) {
-            const unsigned long long stride = (unsigned long long)full_h * full_w;
-            const unsigned long long spatial = (unsigned long long)y * full_w + x;
-            if (native_t == logical_t) {
-                int local = t - source_t_origin;
-                return local >= 0 && local < source_t_len
-                    ? (float)source[(unsigned long long)local * stride + spatial] : 0.0f;
+        struct RadialDepthTaps {
+            unsigned long long first, second;
+            float alpha;
+            bool valid;
+        };
+        __device__ __forceinline__ RadialDepthTaps radial_depth_taps(
+            int t, int native_t, int logical_t, double native_ratio,
+            int origin, int length, unsigned long long stride) {
+            int t0 = t, t1 = t;
+            float alpha = 0.0f;
+            if (native_t != logical_t) {
+                // Keep integer logical-T reconstruction and gray8 rounding.
+                const double mapped = __dadd_rn(__dmul_rn(__dadd_rn((double)t, 0.5), native_ratio), -0.5);
+                t0 = radial_clip_index((int)floor(mapped), native_t);
+                t1 = radial_clip_index(t0 + 1, native_t);
+                alpha = __double2float_rn(fmin(1.0, fmax(0.0, mapped - (double)t0)));
             }
-            // Reproduce the integer logical-T cube first, including its uint8
-            // rounding. Interpolating native T directly changes the source data.
-            double rf = __dadd_rn(__dmul_rn(__dadd_rn((double)t, 0.5),
-                                           __ddiv_rn((double)native_t, (double)logical_t)), -0.5);
-            int t0 = radial_clip_index((int)floor(rf), native_t);
-            int t1 = radial_clip_index(t0 + 1, native_t);
-            float alpha = __double2float_rn(fmin(1.0, fmax(0.0, rf - (double)t0)));
-            int local0 = t0 - source_t_origin;
-            if (local0 < 0 || local0 >= source_t_len) return 0.0f;
-            float f0 = (float)source[(unsigned long long)local0 * stride + spatial];
-            if (alpha == 0.0f || t0 == t1) return f0;
-            int local1 = t1 - source_t_origin;
-            if (local1 < 0 || local1 >= source_t_len) return 0.0f;
-            float f1 = (float)source[(unsigned long long)local1 * stride + spatial];
-            float value = __fadd_rn(f0, __fmul_rn(alpha, __fsub_rn(f1, f0)));
+            int lo = t0 - origin, hi = t1 - origin;
+            if (lo < 0 || lo >= length) return {0, 0, 0.0f, false};
+            if (alpha == 0.0f || t0 == t1) hi = lo;
+            if (hi < 0 || hi >= length) return {0, 0, 0.0f, false};
+            return {(unsigned long long)lo * stride, (unsigned long long)hi * stride, alpha, true};
+        }
+        __device__ __forceinline__ float radial_logical_voxel(
+            const unsigned char* source, RadialDepthTaps taps, unsigned long long spatial) {
+            if (!taps.valid) return 0.0f;
+            float a = (float)source[taps.first + spatial];
+            if (taps.first == taps.second) return a;
+            float b = (float)source[taps.second + spatial];
+            float value = __fadd_rn(a, __fmul_rn(taps.alpha, __fsub_rn(b, a)));
             return (float)__float2uint_rn(fminf(255.0f, fmaxf(0.0f, value)));
         }
 
@@ -565,7 +586,7 @@ def _radial_native_kernels() -> Optional[object]:
             int native_t, int logical_t, int full_h, int full_w, int source_t_origin, int source_t_len,
             int rows, int columns, int base_id, int direction_id,
             int height_origin, double radius, double arc_origin,
-            double center_x, double center_y, double shear) {
+            double center_x, double center_y, double shear, double native_ratio) {
             int u = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
             int row = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
             if (u >= columns || row >= rows) return;
@@ -606,6 +627,8 @@ def _radial_native_kernels() -> Optional[object]:
                 int ti = t0 + it;
                 float wt = it ? dt : __fsub_rn(1.0f, dt);
                 if (wt == 0.0f || ti < 0 || ti >= logical_t) continue;
+                const RadialDepthTaps depth = radial_depth_taps(ti, native_t, logical_t, native_ratio,
+                    source_t_origin, source_t_len, (unsigned long long)full_h * full_w);
                 #pragma unroll
                 for (int iy = 0; iy < 2; ++iy) {
                     int yi = y0 + iy;
@@ -616,8 +639,8 @@ def _radial_native_kernels() -> Optional[object]:
                         int xi = x0 + ix;
                         float wx = ix ? dx : __fsub_rn(1.0f, dx);
                         if (wx == 0.0f || xi < 0 || xi >= full_w) continue;
-                        float voxel = radial_logical_voxel(source, ti, yi, xi,
-                            native_t, logical_t, full_h, full_w, source_t_origin, source_t_len);
+                        const unsigned long long spatial = (unsigned long long)yi * full_w + xi;
+                        float voxel = radial_logical_voxel(source, depth, spatial);
                         float weight = __fmul_rn(__fmul_rn(wt, wy), wx);
                         value = __fadd_rn(value, __fmul_rn(voxel, weight));
                     }
@@ -647,7 +670,7 @@ def _radial_native_kernels() -> Optional[object]:
         extern "C" __global__ void radial_native_columns_f32(
             const unsigned char* source, const double* geometry, float* out,
             int native_t, int logical_t, int full_h, int full_w, int source_t_origin, int source_t_len,
-            int rows, int columns, int base_id, int height_origin) {
+            int rows, int columns, int base_id, int height_origin, double native_ratio) {
             int u = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
             int row = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
             if (u >= columns || row >= rows) return;
@@ -680,6 +703,8 @@ def _radial_native_kernels() -> Optional[object]:
                 int ti = t0 + it;
                 float wt = it ? dt : __fsub_rn(1.0f, dt);
                 if (wt == 0.0f || ti < 0 || ti >= logical_t) continue;
+                const RadialDepthTaps depth = radial_depth_taps(ti, native_t, logical_t, native_ratio,
+                    source_t_origin, source_t_len, (unsigned long long)full_h * full_w);
                 #pragma unroll
                 for (int iy = 0; iy < 2; ++iy) {
                     int yi = y0 + iy;
@@ -690,8 +715,8 @@ def _radial_native_kernels() -> Optional[object]:
                         int xi = x0 + ix;
                         float wx = ix ? dx : __fsub_rn(1.0f, dx);
                         if (wx == 0.0f || xi < 0 || xi >= full_w) continue;
-                        float voxel = radial_logical_voxel(source, ti, yi, xi,
-                            native_t, logical_t, full_h, full_w, source_t_origin, source_t_len);
+                        const unsigned long long spatial = (unsigned long long)yi * full_w + xi;
+                        float voxel = radial_logical_voxel(source, depth, spatial);
                         float weight = __fmul_rn(__fmul_rn(wt, wy), wx);
                         value = __fadd_rn(value, __fmul_rn(voxel, weight));
                     }
@@ -1434,6 +1459,8 @@ class _GpuWorkerRenderEngine:
         self._logical_t = 0
         self._pta_native_t_exact = False
         self._radial_source_t = None  # Original native T and pointer origin for SAM-only slabs.
+        self._radial_columns_workspace = None
+        self._radial_columns_lock = threading.Lock()
         self._native_t_map_cache: Dict[Tuple[int, int], Tuple[object, object, object]] = {}
         self._mode = 'unresolved'
         self._tilted_plans: 'OrderedDict[Tuple[str, int, int, Tuple[float, ...]], Dict[str, object]]' = OrderedDict()
@@ -1874,6 +1901,7 @@ class _GpuWorkerRenderEngine:
             self._fused_volume_ref = None
             self._volume_flat = None
             self._volume_gpu = None
+            self._radial_columns_workspace = None
             for name in cache_names:
                 getattr(self, name).clear()
             clear_spherical_render_cache(self)
@@ -4089,45 +4117,51 @@ class _GpuWorkerRenderEngine:
         if bool(out.is_cuda):
             out.record_stream(self._stream)
         block = (32, 8)
-        geometry = None
         height_length = logical_t if base_id == 0 else (full_h if base_id == 1 else full_w)
-        if (radial_column_geometry_for_shape(rows, columns, view.radial_height_origin, height_length)
-                and not bool(getattr(self, '_radial_column_geometry_disabled', False))
-                and columns * 3 * 8 <= 4 * 1024**2):
-            try:
-                geometry = torch.empty((3, columns), dtype=torch.float64, device=self.device)
-            except torch.OutOfMemoryError:
-                self._radial_column_geometry_disabled = True
-                print('Radial column geometry workspace unavailable; retaining the scalar CUDA renderer.', flush=True)
+        use_columns = (radial_column_geometry_for_shape(rows, columns, view.radial_height_origin, height_length)
+                       and not bool(getattr(self, '_radial_column_geometry_disabled', False))
+                       and columns * 3 * 8 <= 4 * 1024**2)
         with kernels.cp.cuda.Device(volume.device.index):
             external = _cupy_external_stream(kernels.cp, self._stream)
             with external:
                 cp_source = self._fused_cupy_volume(kernels)
                 cp_out = kernels.cp.asarray(out)
-                if geometry is not None:
-                    # This per-call table cannot be overwritten by a concurrent frame.
-                    # CuPy launches are invisible to Torch's allocator; retain the table
-                    # through its render-stream reads even when the caller uses another stream.
-                    if bool(geometry.is_cuda):
-                        geometry.record_stream(self._stream)
-                    cp_geometry = kernels.cp.asarray(geometry)
-                    kernels.radial_columns_f64(
-                        ((columns + 255) // 256,), (256,),
-                        (cp_geometry, np.int32(columns), np.int32(direction_id), np.float64(radius),
-                         np.float64(view.radial_arc_origin), np.float64(view.center_x),
-                         np.float64(view.center_y), np.float64(shear)), stream=external,
-                    )
-                    kernels.radial_native_columns_f32(
-                        ((columns + block[0] - 1) // block[0], (rows + block[1] - 1) // block[1]), block,
-                        (cp_source, cp_geometry, cp_out, np.int32(native_t), np.int32(logical_t),
-                         np.int32(full_h), np.int32(full_w), np.int32(source_t_origin), np.int32(source_t_len),
-                         np.int32(rows), np.int32(columns),
-                         np.int32(base_id), np.int32(view.radial_height_origin)), stream=external,
-                    )
-                    if not bool(getattr(self, '_radial_column_geometry_announced', False)):
-                        self._radial_column_geometry_announced = True
-                        print('Radial column geometry CUDA renderer active: FP64 shell geometry reused across rows.', flush=True)
-                    return out
+                if use_columns:
+                    # Keep the producer and its reader adjacent on the single
+                    # render stream, including simultaneous host submissions.
+                    with self._radial_columns_lock, torch.cuda.stream(self._stream):
+                        geometry = self._radial_columns_workspace
+                        if geometry is None or geometry.numel() < 3 * columns:
+                            try:
+                                geometry = torch.empty(3 * columns, dtype=torch.float64, device=self.device)
+                            except torch.OutOfMemoryError:
+                                geometry = None
+                                self._radial_column_geometry_disabled = True
+                                print('Radial column geometry workspace unavailable; retaining the scalar CUDA renderer.', flush=True)
+                            else:
+                                self._radial_columns_workspace = geometry
+                        if geometry is not None:
+                            # A future growth may replace this buffer before the
+                            # queued render ends. Torch cannot see the CuPy reads.
+                            geometry.record_stream(self._stream)
+                            cp_geometry = kernels.cp.asarray(geometry)
+                            kernels.radial_columns_f64(
+                                ((columns + 255) // 256,), (256,),
+                                (cp_geometry, np.int32(columns), np.int32(direction_id), np.float64(radius),
+                                 np.float64(view.radial_arc_origin), np.float64(view.center_x),
+                                 np.float64(view.center_y), np.float64(shear)), stream=external,
+                            )
+                            kernels.radial_native_columns_f32(
+                                ((columns + block[0] - 1) // block[0], (rows + block[1] - 1) // block[1]), block,
+                                (cp_source, cp_geometry, cp_out, np.int32(native_t), np.int32(logical_t),
+                                 np.int32(full_h), np.int32(full_w), np.int32(source_t_origin), np.int32(source_t_len),
+                                 np.int32(rows), np.int32(columns), np.int32(base_id),
+                                 np.int32(view.radial_height_origin), np.float64(native_t / logical_t)), stream=external,
+                            )
+                            if not bool(getattr(self, '_radial_column_geometry_announced', False)):
+                                self._radial_column_geometry_announced = True
+                                print('Radial column geometry CUDA renderer active: FP64 shell geometry reused across rows.', flush=True)
+                            return out
                 kernels.radial_native_f32(
                     ((columns + block[0] - 1) // block[0], (rows + block[1] - 1) // block[1]), block,
                     (cp_source, cp_out,
@@ -4135,7 +4169,8 @@ class _GpuWorkerRenderEngine:
                      np.int32(source_t_origin), np.int32(source_t_len),
                      np.int32(rows), np.int32(columns), np.int32(base_id), np.int32(direction_id),
                      np.int32(view.radial_height_origin), np.float64(radius), np.float64(view.radial_arc_origin),
-                     np.float64(view.center_x), np.float64(view.center_y), np.float64(shear)),
+                     np.float64(view.center_x), np.float64(view.center_y), np.float64(shear),
+                     np.float64(native_t / logical_t)),
                     stream=external,
                 )
                 if not bool(getattr(self, '_radial_native_kernel_announced', False)):

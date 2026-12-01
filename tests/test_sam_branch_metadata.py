@@ -215,7 +215,7 @@ def test_ordered_policy_matches_full_merge_and_trials_never_accumulate_current_e
         return original(self, prefix, recipe, max_index_bytes=0)
     monkeypatch.setattr(SamMaskReader, '_branch_filter_overlay', fallback)
     slow = sam_policy.select_sam_proposals(bundle, policy)
-    for key in ('branch_selection', 'run_receipts', 'group_receipts', 'selected_run_ids', 'guarded_rescue'):
+    for key in ('branch_selection', 'run_receipts', 'group_receipts', 'selected_run_ids'):
         assert fast[key] == slow[key]
     assert fast['selection_resources']['intrinsic_measurements']['branch_metadata']['overlay_snapshot_count'] == 3
     assert slow['selection_resources']['intrinsic_measurements']['branch_metadata']['full_merge_fallback_count'] == 3

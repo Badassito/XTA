@@ -119,7 +119,9 @@ def test_curved_tube_produces_centered_circular_cross_sections():
         assert np.max(np.abs(foreground.mean(axis=0) - geometry.center_coordinate)) < 0.6
 
 
-def test_preparation_adds_cpr_views_and_manifests_after_cubic_resize(tmp_path):
+@pytest.mark.parametrize("fold_option,mask_folds", [(None, True), ("--cpr_mask_folds", True),
+                                                   ("--no-cpr_mask_folds", False)])
+def test_preparation_adds_cpr_views_and_manifests_after_cubic_resize(tmp_path, fold_option, mask_folds):
     from XTA import pta
     from XTA.pta_config import parse_pta_args
     from XTA.pta_runtime import build_runtime_options
@@ -132,7 +134,10 @@ def test_preparation_adds_cpr_views_and_manifests_after_cubic_resize(tmp_path):
         volume_class="fully_labeled", label_source="nrrd", input_start_index=0,
         encoded_indices=tuple(range(32)), volume=mask * 100, fps=1.0,
     )
-    config = parse_pta_args(["--input", str(tmp_path), "--enable_cpr"])
+    tokens = ["--input", str(tmp_path), "--enable_cpr"]
+    if fold_option is not None:
+        tokens.append(fold_option)
+    config = parse_pta_args(tokens)
     args = build_runtime_options(config)
     warnings = pta.WarningLog()
     prepared = pta.prepare_loaded_source(
@@ -143,6 +148,8 @@ def test_preparation_adds_cpr_views_and_manifests_after_cubic_resize(tmp_path):
     views = [view for view in prepared.views if view.family == "cpr"]
     assert views
     manifest = pta._v18_view_manifest_record(views[0])["cpr_geometry"]
+    assert ("categorical_fold_rule" in manifest) == mask_folds
+    assert (views[0].cpr_geometry.label_segment_jacobians is not None) == mask_folds
     assert manifest["plane_orientation"] == "perpendicular_to_centerline_tangent"
     assert manifest["centerline_smoothing"] == "gaussian_half_median_seed_spacing"
     assert manifest["center_row"] == manifest["center_column"]

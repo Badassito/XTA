@@ -36,10 +36,9 @@ def test_explicit_branch_versions_capture_certification_settings(mode, version):
     assert policy['strict_containment'] is False
     assert policy['require_local_topology'] and policy['reject_unintended_contact']
     assert policy['enforce_interpolation_min_radius']
-    assert policy['guarded_rescue'] is False
 
 
-@pytest.mark.parametrize('version', [2, 3, 4, 5])
+@pytest.mark.parametrize('version', [2, 3])
 def test_explicit_legacy_versions_keep_all_family_requirements(version):
     policy = resolve_sam_bridge_policy({'sam_bridge_policy': {'version': version}})
     assert policy['branch_aware_selection'] is False
@@ -47,8 +46,8 @@ def test_explicit_legacy_versions_keep_all_family_requirements(version):
     assert policy['branch_write_domain'] == 'edge_write'
 
 
-@pytest.mark.parametrize('settings', [{'version': 4, 'branch_aware_selection': True},
-    {'version': 4, 'allow_paired_seed_tracks': True}, {'version': 4, 'branch_write_domain': 'fixed_context'},
+@pytest.mark.parametrize('settings', [{'version': 2, 'branch_aware_selection': True},
+    {'version': 2, 'allow_paired_seed_tracks': True}, {'version': 2, 'branch_write_domain': 'fixed_context'},
     {'version': 6, 'guarded_rescue': True}, {'version': 6, 'reject_unintended_contact': False},
     {'version': 6, 'require_local_topology': False}, {'version': 6, 'branch_write_domain': 'anything'},
     {'version': 6, 'allow_paired_seed_tracks': 1}, {'version': 6, 'kind': 'permissive'}])
@@ -91,7 +90,7 @@ def test_guard_off_can_enter_certification_without_waiving_endpoint_excess():
 
 
 def test_explicit_branch_policy_rejects_run_only_custom_hooks():
-    with pytest.raises(ValueError, match='run-ID hooks require legacy'):
+    with pytest.raises(ValueError, match='run-ID hooks require whole-v2 or tiled-v3'):
         resolve_sam_bridge_policy({'sam_bridge_policy': {'version': 6},
             'proposal_api_version': 1, 'select_proposals': lambda context: []})
     legacy = resolve_sam_bridge_policy({'proposal_api_version': 1, 'select_proposals': lambda context: []})
@@ -167,17 +166,16 @@ def test_v26_0_1_branch_recipe_stays_readable_with_tracked_attachment_semantics(
             mask_filter_sha256=historical['mask_filter']['sha256'])
 
 
-def test_default_only_legacy_contract_fallback_records_actual_quality_version(tmp_path):
+def test_unversioned_missing_contracts_fail_closed(tmp_path):
     from XTA.sam_policy import select_sam_proposals
     from tests.test_sam_tight_crop_guard import _growing_bundle
+
     bundle = _growing_bundle(tmp_path)
-    receipt = select_sam_proposals(bundle)
-    assert receipt['resolved_policy']['version'] == 4
-    assert receipt['resolved_policy']['strict_containment'] is True
-    assert receipt['legacy_contract_fallback']['resolved_quality_version'] == 4
-    assert receipt['legacy_contract_fallback']['missing_contract_count'] > 0
     with pytest.raises(ValueError, match='missing declared edge ownership'):
-        select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 6}})
+        select_sam_proposals(bundle)
+    receipt = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
+    assert receipt['resolved_policy']['version'] == 2
+    assert 'mask_filter' in receipt
 
 
 @pytest.mark.parametrize('scope', [{'crop_contract_version': 'xta.sam_fixed_family_swept_context/2'},
@@ -190,18 +188,7 @@ def test_declared_modern_missing_contracts_fail_closed_instead_of_falling_back(t
         select_sam_proposals(bundle)
 
 
-def test_historical_radius_receipt_flag_does_not_claim_modern_edge_geometry(tmp_path):
-    from XTA.sam_policy import select_sam_proposals
-    from tests.test_sam_tight_crop_guard import _growing_bundle
-    bundle = _growing_bundle(tmp_path, scope={'selection_receipt_required': True})
-    receipt = select_sam_proposals(bundle)
-    assert receipt['resolved_policy']['version'] == 4
-    assert receipt['legacy_contract_fallback']['status'] == 'legacy_contract_fallback'
-    assert 'mask_filter' in receipt
-
-
-@pytest.mark.parametrize('mode,version', [('whole', 2), ('tiled', 3), ('whole', 4), ('tiled', 5),
-    ('whole', 6), ('tiled', 7)])
+@pytest.mark.parametrize('mode,version', [('whole', 2), ('tiled', 3), ('whole', 6), ('tiled', 7)])
 def test_numeric_string_versions_keep_their_original_version_defaults(mode, version):
     string = resolve_sam_bridge_policy({'sam_bridge_policy': {'version': str(version)}}, generation_mode=mode)
     numeric = resolve_sam_bridge_policy({'sam_bridge_policy': {'version': version}}, generation_mode=mode)
@@ -250,7 +237,7 @@ def test_branch_group_uses_shared_resource_bound_while_legacy_keeps_original_bou
     refused = branch['group_receipts']['G']
     assert refused['status'] == 'not_assessed_resource_refused'
     assert refused['selection_resources']['estimated_topology_bytes'] == required
-    legacy = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 4, 'max_group_bytes': cap}})
+    legacy = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2, 'max_group_bytes': cap}})
     assert legacy['selected_run_ids'] == ['F']
 
 

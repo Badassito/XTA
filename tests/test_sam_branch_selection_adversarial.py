@@ -646,32 +646,22 @@ def test_promoted_defaults_preserve_raw_context_and_explicit_censorship(mode, ve
     assert policy["min_endpoint_recall"] == 0.
     assert policy["branch_write_domain"] == "fixed_context"
     assert policy["branch_crop_boundary_policy"] == "retain_censored"
-    assert not policy["strict_containment"] and not policy["guarded_rescue"]
+    assert not policy["strict_containment"]
     assert policy["require_local_topology"] and policy["reject_unintended_contact"]
 
 
-@pytest.mark.parametrize("mode,version", [("whole", "4"), ("tiled", "5")])
-def test_accepted_legacy_version_strings_keep_legacy_selection_semantics(mode, version):
+@pytest.mark.parametrize("mode,version", [("whole", "2"), ("tiled", "3")])
+def test_explicit_whole_family_versions_preserve_containment(mode, version):
     policy = resolve_sam_bridge_policy({"sam_bridge_policy": {"version": version}}, generation_mode=mode)
     assert int(policy["version"]) == int(version)
     assert not policy["branch_aware_selection"] and not policy["allow_paired_seed_tracks"]
     assert policy["branch_write_domain"] == "edge_write"
     assert policy["branch_crop_boundary_policy"] == "reject"
     assert policy["min_endpoint_recall"] == .5
-    assert policy["strict_containment"] and policy["guarded_rescue"]
+    assert policy["strict_containment"]
 
 
-def test_historical_radius_receipt_flag_does_not_claim_branch_geometry(tmp_path):
-    from tests.test_sam_evidence_policy import build_bundle, fixture_group, fixture_run
-    group, masks, raw = fixture_group()
-    bundle = build_bundle(tmp_path, [(fixture_run("F", group), raw)], group=group, masks=masks,
-        scope={"selection_receipt_required": True})
-    receipt = select_sam_proposals(bundle)
-    assert receipt["resolved_policy"]["version"] == 4
-    assert receipt["legacy_contract_fallback"]["status"] == "legacy_contract_fallback"
-    assert receipt["selected_run_ids"] == ["F"]
-    assert "branch_selection" not in receipt
-    assert receipt["mask_filter"]
+
 
 
 @pytest.mark.parametrize("modern_marker", ["explicit_policy", "crop_contract"])

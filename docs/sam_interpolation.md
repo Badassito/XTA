@@ -772,19 +772,16 @@ Original detector observations and stored raw tracker masks remain immutable.
 
 ### Acceptance-corridor containment
 
-The v6/v7 defaults have containment off; explicit legacy v2-v5 policies have it
-on. To disable it on a legacy policy, set `strict_containment: False` and
-`guarded_rescue: False` in the policy file's `sam_bridge_policy`. The effective
-policy and its hash record the choice, and replaying a complete saved policy
-reproduces it.
+The v6/v7 defaults have containment off. Whole-family v2/v3 policies have it
+on. To disable it, set `strict_containment: False` in the policy file's
+`sam_bridge_policy`. The effective policy and its hash record the choice.
 
 Containment checks the fixed acceptance corridor inferred from the observations.
 A prediction that grows beyond that corridor and later shrinks can fail the
 entire run. Turning containment off disables that quality veto for both whole
-predictions and retained tiled halos. Guarded rescue, whose purpose is to
-reconsider containment failures, must be disabled with it. Endpoint agreement,
-topology, unintended-contact checks, component filtering, and evidence
-completeness still apply.
+predictions and retained tiled halos. Endpoint agreement, topology,
+unintended-contact checks, component filtering, and evidence completeness
+still apply.
 
 Containment does not enlarge the tracker context or choose a write-domain policy.
 Legacy policies remain clipped to their old branch write masks. The v6/v7
@@ -804,11 +801,10 @@ inserted into SAM output.
 
 The defaults select `branch_write_domain="fixed_context"`,
 `min_endpoint_recall=0`, `branch_crop_boundary_policy="retain_censored"`, and
-disable strict containment and guarded rescue. Local connectivity, original-seed
+disable strict containment. Local connectivity, original-seed
 identity, component-radius filtering, endpoint excess, unrelated-contact checks,
-and attributable frame/pixel coverage remain enforced. Explicit v2-v5 policies
-retain their recorded semantics. Existing proposal callbacks that return run IDs
-inherit legacy selection semantics rather than silently acquiring branch behavior.
+and attributable frame/pixel coverage remain enforced. Proposal callbacks that
+return run IDs use whole-family v2 (whole) or v3 (tiled) selection.
 
 The branch path must connect its original observed endpoints through actual
 seed-connected tracker support. Independent directional prefixes may meet in
@@ -996,11 +992,11 @@ The [experiment reference](sam_history.md#largest-island-and-one-direction-conti
 retains these research filters and prefix variants. Production extrapolation
 uses the [raw-empty/horizon rule](#sam-extrapolation).
 
-### Legacy quality versions 2 through 5
+### Whole-family quality versions 2 and 3
 
-The [historical policy reference](sam_history.md#legacy-quality-versions-2-through-5)
-retains their thresholds and stricter-family example. Explicit legacy policies
-keep those semantics; current defaults use [connected branch selection](#connected-branch-selection-whole-v6--tiled-v7).
+Explicit v2/v3 policies retain their whole-family selection semantics. The
+[historical policy reference](sam_history.md#legacy-quality-versions-2-through-5)
+records the original thresholds and a stricter-family example.
 
 ### Custom proposal callbacks and filter receipts
 
@@ -1024,7 +1020,7 @@ This legacy preset retains the narrow write domain, so it is not a pixel
 superset of the new fixed-context v6/v7 output. Research comparisons distinguish
 unqualified full raw support from these clipped candidate masks.
 
-Quality policy versions 2 through 7 record the exact component filter in each selection
+Quality policies v2, v3, v6, and v7 record the exact component filter in each selection
 receipt. Online output, directional replay, previews and connection-survival
 checks reconstruct the same filtered contributors. Older selection receipts
 without a `mask_filter` retain their original unfiltered interpretation;
@@ -1042,11 +1038,12 @@ raw-candidate ablation.
 
 ### Historical guarded rescue (explicit whole v4 / tiled v5)
 
-The [historical policy reference](sam_history.md#historical-guarded-rescue-explicit-whole-v4--tiled-v5)
-retains the explicit v4/v5 selection contracts, thresholds, resource bounds
-and receipt fields. Current connected-branch defaults disable guarded rescue.
-Reselecting old raw evidence creates a new receipt. Replaying a historical
-gated run also requires its recorded admission inputs.
+Guarded rescue and proposal quality versions v4/v5 are retired. Connected
+branch selection requires complete ownership, write, and attachment contracts.
+To reproduce a historical guarded-rescue selection, use its original source
+revision and evidence. The separately admitted
+[adaptive crop retry](#adaptive-crop-enlargement-and-replay) runs the tracker in
+a larger crop when an attempt touches an internal boundary.
 
 ## Replay and validation boundaries
 

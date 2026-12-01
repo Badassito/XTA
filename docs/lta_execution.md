@@ -9,7 +9,8 @@ is a hard background boundary. Missing labels leave slices unannotated.
 
 On unannotated slices between two positive annotations, LTA blends
 matching structures with center-aligned signed distances in the region
-tracked from both directions. Predictions outside their shared region are
+tracked from both directions. Inside and outside distance transforms measure
+from the interface halfway between foreground and background pixel centers. Predictions outside their shared region are
 retained. Every checkpoint and the final native mask restore entire annotated
 planes, including background pixels. The manifest records the half-open
 tracking intervals in `execution.temporal_propagation`.

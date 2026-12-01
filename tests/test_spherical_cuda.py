@@ -382,8 +382,11 @@ class SphericalResidentNumericalTests(unittest.TestCase):
         self.assertEqual(calls[0][:2], ((1,), (256,)))
         self.assertIs(calls[0][2][1], calls[1][2][1])
         self.assertIs(calls[0][2][2], calls[1][2][2])
-        self.assertEqual(calls[0][2][-1], np.float64(0))
-        self.assertEqual(calls[1][2][-1], np.float64(.63))
+        self.assertEqual(calls[0][2][-2], np.float64(0))
+        self.assertEqual(calls[1][2][-2], np.float64(.63))
+        for call in calls:
+            self.assertIsInstance(call[2][-1], np.float64)
+            self.assertEqual(call[2][-1], np.float64(9 / engine._logical_t))
         self.assertIs(calls[0][3], render_stream)
 
     def test_contract_rejects_bad_geometry_before_sampling(self):

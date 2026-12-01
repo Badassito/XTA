@@ -113,8 +113,8 @@ class CpuSpatialReplay:
             plane = np.asarray(value)
             if plane.shape != (h, w):
                 plane = cv2.resize(plane, (w, h), interpolation=cv2.INTER_NEAREST)
-            restored = cv2.remap(plane, self.inverse_grid[..., 0], self.inverse_grid[..., 1],
-                                 cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            restored = cv2.remap(plane, self.inverse_grid, None, cv2.INTER_NEAREST,
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=0)
             output.append(np.ascontiguousarray(np.where(self.valid, restored, 0), dtype=plane.dtype))
         return output
 

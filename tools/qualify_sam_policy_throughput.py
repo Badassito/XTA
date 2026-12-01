@@ -196,10 +196,8 @@ def policy_for_reference(selection):
     # These were inherited production defaults, not intentional source-policy
     # caps. Preserve that declaration and mint fresh operational replay credit.
     resource = selection['selection_resources']
-    for name, flag in (('max_group_bytes', 'explicit_topology_cap'),
-                       ('rescue_max_plane_bytes', 'explicit_plane_cap')):
-        if not resource.get(flag, False):
-            settings.pop(name, None)
+    if not resource.get('explicit_topology_cap', False):
+        settings.pop('max_group_bytes', None)
     return {'sam_bridge_policy': settings}
 
 

@@ -7,7 +7,7 @@ import pytest
 
 from XTA.sam_resources import admit_sam_parent_resources
 from XTA.sam_policy import select_sam_proposals
-from tests.test_sam_guarded_rescue import _bundle
+from tests.test_sam_policy_contracts import _bundle
 
 GIB=1024**3
 
@@ -65,7 +65,7 @@ def test_saved_profile_mapping_and_expired_live_object_do_not_authorize_allocati
 
 def test_no_extra_credit_preserves_explicit_declared_budgets(tmp_path):
     bundle,_,_,_=_bundle(tmp_path)
-    policy={'sam_bridge_policy':{'max_group_bytes':512*1024**2,'rescue_max_plane_bytes':256*1024**2}}
+    policy={'sam_bridge_policy':{'max_group_bytes':512*1024**2}}
     plain=select_sam_proposals(bundle,policy)
     with admit_sam_parent_resources(Pool(),GIB,'limited',headroom_probe=lambda:0) as profile:
         assert not profile.has_extra_credit
@@ -73,7 +73,7 @@ def test_no_extra_credit_preserves_explicit_declared_budgets(tmp_path):
     assert selected['policy_hash']==plain['policy_hash']
     assert selected['selected_run_ids']==plain['selected_run_ids']
     assert selected['selection_resources']['status']=='live_base_credit_legacy_bounds'
-    assert selected['selection_resources']['effective_budgets']==dict(topology_bytes=512*1024**2,plane_bytes=256*1024**2)
+    assert selected['selection_resources']['effective_budgets']==dict(topology_bytes=512*1024**2,plane_bytes=128*1024**2)
     assert selected['reader_cache']['max_cache_bytes'] == 32*1024**2
 
 

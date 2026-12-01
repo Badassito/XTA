@@ -18,7 +18,7 @@ import numpy as np
 from ._deps import cv2
 from .geometry import (AugJob, ViewInfo, physical_view_name, tilted_base_view_name,
                        tilted_frame_center, tilted_stack_axis_length)
-from .media import wait_for_volume_ready
+from .media import _center_aligned_t_map as _t_map, wait_for_volume_ready
 from .native_cpu import kernels
 from .runtime import (_allocate_memfd_workspace_array, _memfd_backing_path_from_array,
                       _memfd_owner_key_from_array, _memfd_owner_fd_for_path,
@@ -56,13 +56,6 @@ def cpu_input_eligible(task):
         and not task.get('augmentation_pass_tasks')
         and not task.get('sam_gray_cache_spec')
         and not task.get('canonical_image_spec'))
-
-
-def _t_map(native_t, logical_t):
-    positions = (np.arange(logical_t, dtype=np.float64) + .5) * (native_t / logical_t) - .5
-    lo = np.clip(np.floor(positions).astype(np.int64), 0, native_t - 1)
-    hi = np.minimum(lo + 1, native_t - 1)
-    return lo, hi, np.clip(positions - lo, 0., 1.).astype(np.float32)
 
 
 def _orthogonal_shape(view, base):

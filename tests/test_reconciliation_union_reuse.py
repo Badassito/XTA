@@ -114,19 +114,20 @@ def test_union_counting_is_binary_checked_and_row_bounded(tmp_path):
         run([], array, cfg, tmp_path)
 
 
-def test_packed_union_count_requires_the_exact_assembled_volume(tmp_path, monkeypatch):
+@pytest.mark.parametrize('count_source', ['packed_union_expansion', 'mixed_packed_union_count'])
+def test_packed_union_count_requires_the_exact_assembled_volume(tmp_path, monkeypatch, count_source):
     from XTA.finalization import PackedFinalUnion
 
     array = np.zeros((2, 10, 16), np.uint8)
     array[0, 2, 3] = 1
     cfg = settings(tmp_path)
-    verified = PackedFinalUnion(array, 1)
+    verified = PackedFinalUnion(array, 1, count_source)
     with monkeypatch.context() as guard:
         guard.setattr(runtime.np, 'count_nonzero', mock.Mock(side_effect=AssertionError('rescanned union')))
         result, report = run([], array, cfg, tmp_path, packed_union=verified, publish_report=False)
     assert result is array
     assert report['counts']['retained_voxels'] == 1
-    assert report['execution']['count_source'] == 'packed_union_expansion'
+    assert report['execution']['count_source'] == count_source
     assert report['execution']['logical_union_count_bytes'] == 0
 
     other = array.copy()
@@ -263,6 +264,32 @@ def _pipeline_reconciliation_block():
     return compile(ast.Module(body=matches, type_ignores=[]), '<pipeline-reconciliation-tail>', 'exec')
 
 
+@pytest.mark.parametrize('count_source', ['packed_union_expansion', 'mixed_packed_union_count'])
+def test_empty_count_receipt_survives_selected_pipeline_reconciliation(tmp_path, count_source):
+    from XTA.finalization import PackedFinalUnion
+    from XTA.reconciliation_policy import load_reconciliation_policy
+
+    array = np.zeros((2, 3, 4), np.uint8)
+    cfg = settings(tmp_path)
+    namespace = dict(
+        __name__='XTA.pipeline', __package__='XTA', reconciliation_settings=cfg,
+        reconciliation_policy=load_reconciliation_policy(cfg),
+        runtime_telemetry=lambda: SimpleNamespace(span=lambda *args: nullcontext()),
+        nrrd_layer_sink=lambda: None, final_union_mm=array, streamed_final_union_mm=array,
+        packed_final_union=PackedFinalUnion(array, 0, count_source), packed_union_empty=True,
+        streaming_final_union_holder={'model': array}, model_name='model', nrrd_layer_refs=[],
+        inference_views=[], source_output_shape_tyx=array.shape, T=2, H=3, W=4,
+        out_dir=tmp_path, temp_dir=tmp_path, sweep_reconciliation_policy_stage=None,
+        close_memmap_array=lambda value: pytest.fail('Borrowed union was closed'),
+        print=lambda *args: None,
+    )
+    exec(_pipeline_reconciliation_block(), namespace)
+    assert namespace['packed_union_empty'] is True
+    assert namespace['final_union_mm'] is array
+    assert namespace['reconciliation_report']['counts']['retained_voxels'] == 0
+    assert namespace['reconciliation_report']['execution']['count_source'] == count_source
+
+
 @pytest.mark.parametrize('reuse', [False, True])
 def test_pipeline_tail_updates_all_known_union_owners_and_preserves_reused_buffer(tmp_path, reuse):
     original = np.zeros((2, 3, 4), np.uint8)
@@ -275,7 +302,7 @@ def test_pipeline_tail_updates_all_known_union_owners_and_preserves_reused_buffe
         streaming_final_union_holder={'model': original}, model_name='model',
         nrrd_layer_refs=[], inference_views=[], source_output_shape_tyx=original.shape,
         T=2, H=3, W=4, reconciliation_policy={}, out_dir=tmp_path, temp_dir=tmp_path,
-        sweep_reconciliation_policy_stage=None, packed_final_union=None,
+        sweep_reconciliation_policy_stage=None, packed_final_union=None, packed_union_empty=False,
         close_memmap_array=lambda value: closed.append(id(value)), print=lambda *args: None)
     saved = runtime.reconcile_tta_layers
     try:

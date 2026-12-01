@@ -50,12 +50,12 @@ def _all(value):
     return bool(value.all().item()) if _torch(value) else bool(np.all(value))
 
 
-def _header(metadata, like):
+def _host_header(metadata, like):
     raw = json.dumps(metadata, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('ascii')
     array = np.frombuffer(raw, np.uint8).copy()
     if _torch(like):
         import torch
-        return torch.from_numpy(array).to(device=like.device)
+        return torch.from_numpy(array)
     return array
 
 
@@ -103,16 +103,18 @@ def _pack_torch(head, proto, floor, input_hw, support):
     if not positions.shape[0]:
         return flat, rows, empty_ids, empty_values, 'empty'
     boxes = rows[:, :4].to(torch.float32)
-    if not _all(torch.isfinite(boxes)) or not _all(boxes[:, 2:] >= 0):
-        return None
+    valid_boxes = torch.isfinite(boxes).all() & (boxes[:, 2:] >= 0).all()
     if support == 'full' or ph * input_hw[1] != pw * input_hw[0] or ph > input_hw[0] or pw > input_hw[1]:
+        if not bool(valid_boxes.item()):
+            return None
         return flat, rows, empty_ids, proto.clone(), 'full'
     # For a same-aspect upsample, this halo retains all four uncropped retina
     # interpolation taps, as well as the optional coarse morphology footprint.
     scale = boxes.new_tensor((pw / input_hw[1], ph / input_hw[0]))
     low_edge = (boxes[:, :2] - .5 * boxes[:, 2:]) * scale
     high_edge = (boxes[:, :2] + .5 * boxes[:, 2:]) * scale
-    if not _all(torch.isfinite(low_edge) & torch.isfinite(high_edge)):
+    valid_edges = (torch.isfinite(low_edge) & torch.isfinite(high_edge)).all()
+    if not bool((valid_boxes & valid_edges).item()):
         return None
     # Clip in floating point BEFORE conversion: very large finite coordinates
     # must not overflow int64 and accidentally become a near-origin crop.
@@ -120,8 +122,11 @@ def _pack_torch(head, proto, floor, input_hw, support):
     upper = torch.ceil(high_edge).clamp(-1, max(ph, pw) + 1).to(torch.int64) + 1
     lower[:, 0].clamp_(0, pw); lower[:, 1].clamp_(0, ph)
     upper[:, 0].clamp_(0, pw); upper[:, 1].clamp_(0, ph)
-    valid = (upper > lower).all(dim=1)
-    lower, upper, batch = lower[valid], upper[valid], positions[valid, 0]
+    # A zero-width or zero-height rectangle cancels exactly in the integer
+    # difference grid. Clamp reversed extents to zero instead of gathering three
+    # boolean-indexed CUDA tensors, which would synchronize to size each output.
+    upper = torch.maximum(upper, lower)
+    batch = positions[:, 0]
     diff = torch.zeros(b * (ph + 1) * (pw + 1), dtype=torch.int32, device=proto.device)
     x0, y0, x1, y1 = lower[:, 0], lower[:, 1], upper[:, 0], upper[:, 1]
     offsets = torch.cat(((batch * (ph + 1) + y0) * (pw + 1) + x0,
@@ -179,13 +184,16 @@ def _pack_numpy(head, proto, floor, input_hw, support):
     return flat, rows, pixels, proto[pb, :, py, px].copy(), 'candidate_boxes'
 
 
-def pack_instance_packet(head, proto, *, floor_hundredths, input_shape_hw, proto_support='candidate_boxes'):
+def pack_instance_packet(head, proto, *, floor_hundredths, input_shape_hw,
+                         proto_support='candidate_boxes', host_header=False):
     """Gather a numeric sparse envelope, or return None for ordinary dense replay.
 
     Torch inputs stay on their current device through selection and gathering.
     Supported values are fp16/fp32, a one-class [B,5+M,A] head and [B,M,H,W]
     prototypes, with contiguous/permuted-dense layouts. Callers must qualify
     crop-before-union consumers; use ``full`` when the proto read domain differs.
+    Storage callers can keep the header on CPU with ``host_header=True``. They
+    must persist the device data as host buffers before using the decoder.
     """
     try:
         if type(floor_hundredths) is not int or not 0 <= floor_hundredths <= 100:
@@ -216,10 +224,13 @@ def pack_instance_packet(head, proto, *, floor_hundredths, input_shape_hw, proto
         metadata = dict(schema=SCHEMA, head_shape=hs, proto_shape=ps, head_strides=strides[0],
                         proto_strides=strides[1], head_dtype=_dtype_name(head), proto_dtype=_dtype_name(proto),
                         floor_hundredths=floor_hundredths, input_shape_hw=hw, proto_support=mode)
-        packet = (_header(metadata, head), anchors, rows, pixels, values)
-        if sum(map(_bytes, packet)) >= _bytes(head) + _bytes(proto):
+        header = _host_header(metadata, head)
+        body = (anchors, rows, pixels, values)
+        if _bytes(header) + sum(map(_bytes, body)) >= _bytes(head) + _bytes(proto):
             return None
-        return packet
+        if _torch(head) and not host_header:
+            header = header.to(device=head.device)
+        return (header, *body)
     except (AttributeError, IndexError, OverflowError, RuntimeError, TypeError, ValueError):
         return None
 

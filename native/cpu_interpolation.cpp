@@ -243,7 +243,24 @@ void flood_center(const Buffer& mask, const Buffer& output, bool fill_holes) {
     struct FloodPoint { std::int32_t y, x; };
     // Preserve the existing one-byte state and eight-byte coordinate stack.
     std::vector<Byte> state(static_cast<std::size_t>(area), 0);
-    std::unique_ptr<FloodPoint[]> stack(new FloodPoint[area]);
+    // Keep ordinary crop stacks between calls; a rare large crop releases its
+    // allocation when this call completes. Each thread retains at most 512 KiB.
+    constexpr Index max_cached_points = (512 * 1024) / sizeof(FloodPoint);
+    static thread_local std::unique_ptr<FloodPoint[]> cached_stack;
+    static thread_local Index cached_count = 0;
+    std::unique_ptr<FloodPoint[]> large_stack;
+    FloodPoint* stack;
+    if (area > max_cached_points) {
+        large_stack.reset(new FloodPoint[area]);
+        stack = large_stack.get();
+    } else {
+        if (area > cached_count) {
+            const Index next = std::max(area, std::min(2 * cached_count, max_cached_points));
+            cached_stack.reset(new FloodPoint[next]);
+            cached_count = next;
+        }
+        stack = cached_stack.get();
+    }
     Index used = 0;
     const auto push = [&](Index y, Index x, Byte mark) {
         state[y * width + x] = mark;

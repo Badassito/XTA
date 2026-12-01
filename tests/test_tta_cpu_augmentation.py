@@ -436,3 +436,31 @@ def test_real_openvino_cpu_augmented_inference(tmp_path, monkeypatch):
     result = _exercise_cpu_runtime(tmp_path, monkeypatch, runner)
     assert result['prediction_count'] == 3
     assert result['openvino_precision'] == 'fp32'
+
+
+
+@pytest.mark.parametrize('strided', [False, True])
+@pytest.mark.parametrize('dtype', ['uint8', 'float32'])
+def test_interleaved_cpu_replay_grid_matches_split_coordinates(strided, dtype):
+    import cv2
+
+    height, width = 11, 13
+    yy, xx = np.indices((height, width), dtype=np.float32)
+    grid = np.stack((xx * np.float32(1.125) - .5, yy * np.float32(.875) + .5), axis=-1)
+    grid[1, 1] = (np.nan, np.inf)
+    grid[3, 4] = (-.5, -1.)
+    valid = (xx + yy) % 4 != 0
+    valid[1, 1] = False
+    if strided:
+        grid = grid[::-1, ::-1]
+    replay = CpuSpatialReplay(None, grid, valid)
+    rng = np.random.default_rng(42)
+    planes = [rng.integers(0, 256, shape).astype(dtype) for shape in [(height, width), (7, 19)]]
+    actual = replay.restore_planes(planes)
+    for plane, restored in zip(planes, actual, strict=True):
+        if plane.shape != valid.shape:
+            plane = cv2.resize(plane, (width, height), interpolation=cv2.INTER_NEAREST)
+        old = cv2.remap(plane, grid[..., 0], grid[..., 1], cv2.INTER_NEAREST,
+                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        assert restored.flags.c_contiguous and restored.dtype == plane.dtype
+        np.testing.assert_array_equal(restored, np.where(valid, old, 0))

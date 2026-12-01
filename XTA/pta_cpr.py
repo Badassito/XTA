@@ -38,6 +38,7 @@ class CprGeometry:
     # A positive size permits even rasters; half_width is legacy compatibility.
     raster_size: int = 0
     raster_size_policy: str = "legacy_odd_radius"
+    label_segment_jacobians: np.ndarray | None = None
 
     @property
     def height(self) -> int:
@@ -59,7 +60,7 @@ class CprGeometry:
         digest = hashlib.sha256()
         for array in (self.points_tyx, self.normals_tyx, self.binormals_tyx):
             digest.update(np.ascontiguousarray(array, dtype="<f4").tobytes())
-        return {
+        manifest = {
             "branch_id": int(self.branch_id),
             "centerline_backend": str(self.extraction_backend),
             "centerline_sha256": digest.hexdigest(),
@@ -77,6 +78,12 @@ class CprGeometry:
             "intensity_sampling": "trilinear",
             "categorical_sampling": "nearest",
         }
+        if self.label_segment_jacobians is not None:
+            manifest["categorical_fold_rule"] = "adjacent_linear_planes_min_jacobian_gt_0.05_v1"
+            manifest["label_segment_jacobians_sha256"] = hashlib.sha256(
+                np.ascontiguousarray(self.label_segment_jacobians, dtype="<f8").tobytes()
+            ).hexdigest()
+        return manifest
 
 
 def resample_centerline(points_tyx: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -153,6 +160,7 @@ def build_cpr_geometry(
     branch_id: int = 0,
     extraction_backend: str = "embedded_exact_edt_medial_ridge",
     raster_size: int = 0,
+    mask_folds: bool = True,
 ) -> CprGeometry:
     points, normals, binormals = resample_centerline(points_tyx)
     if len(source_shape) != 3 or any(int(size) < 1 for size in source_shape):
@@ -165,8 +173,49 @@ def build_cpr_geometry(
     # axis. Offsets stay centered even when the center lies between four pixels.
     size = requested_size if requested_size > 0 else max(int(value) for value in source_shape)
     policy = "explicit_imgsz_native_patch" if requested_size > 0 else "longest_source_axis_native_patch"
+    segments = _cpr_segment_jacobians(points, normals, binormals) if mask_folds else None
     return CprGeometry(points, normals, binormals, (size - 1) // 2,
-                       int(branch_id), extraction_backend, size, policy)
+                       int(branch_id), extraction_backend, size, policy, segments)
+
+
+def _cpr_segment_jacobians(points, normals, binormals):
+    """Bernstein coefficients of signed volume between adjacent native voxel planes.
+
+    At fraction w the two basis vectors interpolate linearly. Their cross
+    product is quadratic in w. The between-plane secant at pixel (u,v) is
+    affine in u,v and normalized by the distance between adjacent centers, so each of the
+    three Bernstein coefficients has a constant, column and row term.
+    """
+    centers, normal, binormal = (np.asarray(values, dtype=np.float64)
+                                 for values in (points, normals, binormals))
+    delta = np.diff(centers, axis=0)
+    step = np.linalg.norm(delta, axis=1)
+    secants = np.stack((delta, np.diff(normal, axis=0), np.diff(binormal, axis=0)), axis=1)
+    # Resampling a reversing centerline can repeat a center. Such an interval
+    # has no positive oriented volume: censor its labels without dropping the
+    # branch or changing its intensity planes.
+    secants = np.divide(secants, step[:, None, None], out=np.zeros_like(secants),
+                         where=step[:, None, None] > 0)
+    face = np.cross(normal, binormal)
+    middle = (np.cross(normal[:-1], binormal[1:]) + np.cross(normal[1:], binormal[:-1])) * 0.5
+    control = np.stack((face[:-1], middle, face[1:]), axis=1)
+    return np.ascontiguousarray(np.einsum("sik,sjk->sij", control, secants))
+
+
+def _mask_folded_segment(labels, coefficients, cols, rows):
+    first, middle, last = (a + b * cols[None, :] + c * rows[:, None]
+                           for a, b, c in coefficients)
+    invalid = (first <= 0.05) | (last <= 0.05)
+    # Positive endpoints only need an interior test if the middle Bernstein
+    # control can cross the threshold. Then a=first-middle and b=last-middle
+    # are both positive, and the quadratic minimum is middle + a*b/(a+b).
+    interior = (~invalid) & (middle <= 0.05)
+    if np.any(interior):
+        mid = middle[interior]
+        left = first[interior] - mid
+        right = last[interior] - mid
+        invalid[interior] = mid + left * right / (left + right) <= 0.05
+    labels[invalid] = 0
 
 
 def render_cpr_frame(volume: np.ndarray, geometry: CprGeometry, index: int, *, categorical: bool = False) -> np.ndarray:
@@ -180,7 +229,10 @@ def render_cpr_frame(volume: np.ndarray, geometry: CprGeometry, index: int, *, c
     output = np.empty((geometry.height, geometry.width), dtype=np.uint8)
     # Bound coordinate scratch independently of both curve length and parent
     # dimensions; large parents continue through the ordinary tiled PTA path.
-    rows = max(1, (16 * 1024 * 1024) // max(1, geometry.width * 3 * 4))
+    segments = geometry.label_segment_jacobians if categorical else None
+    col_offsets = offsets.astype(np.float64) if segments is not None else None
+    bytes_per_pixel = 96 if segments is not None else 12
+    rows = max(1, (16 * 1024 * 1024) // max(1, geometry.width * bytes_per_pixel))
     for start in range(0, geometry.height, rows):
         stop = min(geometry.height, start + rows)
         coordinates = (center[None, None, :] + offsets[None, :, None] * normal[None, None, :]
@@ -190,6 +242,9 @@ def render_cpr_frame(volume: np.ndarray, geometry: CprGeometry, index: int, *, c
             order=0 if categorical else 1, mode="constant", cval=0.0,
             prefilter=False, output=np.float32,
         )
+        if segments is not None:
+            for segment in segments[max(0, int(index) - 1):int(index) + 1]:
+                _mask_folded_segment(sampled, segment, col_offsets, col_offsets[start:stop])
         output[start:stop] = np.clip(np.rint(sampled), 0, 255).astype(np.uint8)
     return output
 
@@ -367,6 +422,7 @@ def _trim_and_prune_centerline(points_tyx: np.ndarray, found: np.ndarray) -> np.
 def extract_cpr_geometries(
     mask: np.ndarray, *, max_dim: int = 256,
     raster_size: int = 0,
+    mask_folds: bool = True,
     warn: Callable[[str], None] | None = None,
     workers: int = 1,
     cancel: threading.Event | None = None,
@@ -422,7 +478,7 @@ def extract_cpr_geometries(
                 for points in (pool.map(refine, branches) if pool is not None else map(refine, branches)):
                     results.append(build_cpr_geometry(
                         points, tuple(int(size) for size in mask.shape), branch_id=len(results),
-                        raster_size=int(raster_size),
+                        raster_size=int(raster_size), mask_folds=mask_folds,
                     ))
             except (RuntimeError, ValueError) as exc:
                 if warn is not None:

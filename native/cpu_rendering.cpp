@@ -1,10 +1,13 @@
 #include "cpu_kernels.hpp"
+#include "cpu_simd.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
-#if defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__))
+#if XTA_SIMD_X86
+#include <immintrin.h>
+#elif defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__))
 #include <emmintrin.h>
 #endif
 
@@ -79,7 +82,7 @@ __m128i cartesian_lerp_round4(__m128i a32, __m128i b32, __m128 weight) noexcept 
     return _mm_add_epi32(whole, _mm_or_si128(above, tie));
 }
 
-Size lerp_cartesian_row_simd(const char* first, const char* second, char* destination,
+Size lerp_cartesian_row_sse2(const char* first, const char* second, char* destination,
                              Size width, float weight) noexcept {
     const auto zero = _mm_setzero_si128();
     const auto w = _mm_set1_ps(weight);
@@ -101,17 +104,75 @@ Size lerp_cartesian_row_simd(const char* first, const char* second, char* destin
 }
 #endif
 
+#if XTA_SIMD_X86
+// Use immediate ties-to-even rounding for the wide kernels. The interpolation
+// uses separate subtract, multiply, and add operations in every kernel.
+constexpr int cartesian_rounding = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+
+XTA_SIMD_AVX2 Size lerp_cartesian_row_avx2(const char* first, const char* second, char* destination,
+                                          Size width, float weight) noexcept {
+    const auto w = _mm256_set1_ps(weight);
+    Size x = 0;
+    for (; x <= width - 8; x += 8) {
+        std::int64_t first_bytes, second_bytes;
+        std::memcpy(&first_bytes, first + x, sizeof(first_bytes));
+        std::memcpy(&second_bytes, second + x, sizeof(second_bytes));
+        const auto a = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(first_bytes)));
+        const auto b = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(second_bytes)));
+        const auto value = _mm256_add_ps(a, _mm256_mul_ps(w, _mm256_sub_ps(b, a)));
+        const auto rounded = _mm256_cvttps_epi32(_mm256_round_ps(value, cartesian_rounding));
+        const auto u16 = _mm_packs_epi32(_mm256_castsi256_si128(rounded), _mm256_extracti128_si256(rounded, 1));
+        const auto result = _mm_cvtsi128_si64(_mm_packus_epi16(u16, _mm_setzero_si128()));
+        std::memcpy(destination + x, &result, sizeof(result));
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512 Size lerp_cartesian_row_avx512(const char* first, const char* second, char* destination,
+                                              Size width, float weight) noexcept {
+    const auto w = _mm512_set1_ps(weight);
+    Size x = 0;
+    for (; x <= width - 16; x += 16) {
+        __m128i first_bytes, second_bytes;
+        std::memcpy(&first_bytes, first + x, sizeof(first_bytes));
+        std::memcpy(&second_bytes, second + x, sizeof(second_bytes));
+        const auto a = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(first_bytes));
+        const auto b = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(second_bytes));
+        const auto value = _mm512_add_ps(a, _mm512_mul_ps(w, _mm512_sub_ps(b, a)));
+        const auto result = _mm512_cvtusepi32_epi8(_mm512_cvt_roundps_epi32(value, cartesian_rounding));
+        std::memcpy(destination + x, &result, sizeof(result));
+    }
+    return x;
+}
+#endif
+
+using CartesianRowLerp = Size (*)(const char*, const char*, char*, Size, float) noexcept;
+
+CartesianRowLerp select_cartesian_row_lerp(Size step, Size width) noexcept {
+    if (step != 1 || width < 8) return nullptr;
+#if XTA_SIMD_X86
+    const auto tier = simd::selected();
+    if (tier == simd::Tier::avx512 && width >= 16) return lerp_cartesian_row_avx512;
+    if (tier != simd::Tier::baseline) return lerp_cartesian_row_avx2;
+#endif
+#if defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__))
+    return lerp_cartesian_row_sse2;
+#else
+    return nullptr;
+#endif
+}
+
 void lerp_cartesian_row(const char* first, const char* second, Size step, char* destination,
-                        Size width, float weight) noexcept {
+                        Size width, float weight, CartesianRowLerp interpolate) noexcept {
     const bool copy = first == second || weight == 0.f || weight == 1.f;
     if (copy && step == 1) {
         std::memcpy(destination, weight == 1.f ? second : first, static_cast<std::size_t>(width));
         return;
     }
-    Size x = 0;
+    Size x = interpolate ? interpolate(first, second, destination, width, weight) : 0;
 #if defined(_M_X64) || (defined(__x86_64__) && defined(__SSE2__))
-    if (step == 1) {
-        x = lerp_cartesian_row_simd(first, second, destination, width, weight);
+    if (x > 0 && x <= width - 8) {
+        x += lerp_cartesian_row_sse2(first + x, second + x, destination + x, width - x, weight);
     }
 #endif
     auto* output = reinterpret_cast<Byte*>(destination);
@@ -189,12 +250,13 @@ PyObject* render_cartesian_t_lerp(PyObject*, PyObject* args) {
                 }
             }
             const Size column_stride = source.stride(column_axis);
+            const auto interpolate = select_cartesian_row_lerp(column_stride, width);
             for (Size row = 0; row < height; ++row) {
                 const auto& pair = axis == 0 ? transverse : rows[row];
                 const Size y = axis == 0 ? row : (axis == 1 ? index : 0);
                 const Size x = axis == 2 ? index : 0;
                 lerp_cartesian_row(source.ptr(pair.first, y, x), source.ptr(pair.second, y, x),
-                                   column_stride, destination.ptr(row, 0), width, pair.weight);
+                                   column_stride, destination.ptr(row, 0), width, pair.weight, interpolate);
             }
         }
         Py_RETURN_NONE;

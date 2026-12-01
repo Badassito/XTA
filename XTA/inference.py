@@ -40,6 +40,7 @@ from ._prediction_cleanup import (
     cleanup_view_volume_after_prediction_inplace,
 )
 from .semantic_inference import semantic_foreground_probability
+from .trt_legacy_bindings import _guard_legacy_dynamic_trt_forward, _guard_legacy_trt_stock_results
 
 # Explicit lower-layer dependencies keep imports one-way.
 from .config import (
@@ -1605,6 +1606,9 @@ def _extract_result_masks_and_confs(r) -> Tuple[Optional[object], Optional[np.nd
 
     return np.ascontiguousarray(masks_np), np.ascontiguousarray(confs_np)
 
+_CPU_RETINA_IDENTITY_AFFINE = np.eye(2, 3, dtype=np.float32)
+
+
 def _process_cpu_retina_prediction_frame(
     idx: int,
     payload: CpuRetinaMaskPayload,
@@ -1628,25 +1632,40 @@ def _process_cpu_retina_prediction_frame(
     if int(kept_instances) <= 0 or not np.any(frame_union):
         return int(kept_instances), 0
 
-    native_union = cv2.warpAffine(
-        frame_union,
-        M_out_to_native,
-        dsize=(native_w, native_h),
-        flags=cv2.INTER_NEAREST,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    ) > 0
-
-    native_conf: Optional[np.ndarray] = None
-    if view_confmap_mm is not None and frame_confmap is not None and np.any(frame_confmap):
-        native_conf = cv2.warpAffine(
-            frame_confmap,
+    native_shape = (native_h, native_w)
+    identity_grid = (
+        frame_union.shape == native_shape
+        and frame_union.dtype == np.uint8
+        # Some OpenCV versions reject warps at the signed 16-bit coordinate limit.
+        and max(native_shape) < 32767
+        and isinstance(M_out_to_native, np.ndarray)
+        and M_out_to_native.dtype in (np.float32, np.float64)
+        and np.array_equal(M_out_to_native, _CPU_RETINA_IDENTITY_AFFINE)
+    )
+    if not identity_grid:
+        frame_union = cv2.warpAffine(
+            frame_union,
             M_out_to_native,
             dsize=(native_w, native_h),
             flags=cv2.INTER_NEAREST,
             borderMode=cv2.BORDER_CONSTANT,
             borderValue=0,
-        ).astype(np.uint8, copy=False)
+        )
+    native_union = frame_union > 0
+
+    native_conf: Optional[np.ndarray] = None
+    if view_confmap_mm is not None and frame_confmap is not None and np.any(frame_confmap):
+        if identity_grid and frame_confmap.shape == native_shape and frame_confmap.dtype == np.uint8:
+            native_conf = frame_confmap
+        else:
+            native_conf = cv2.warpAffine(
+                frame_confmap,
+                M_out_to_native,
+                dsize=(native_w, native_h),
+                flags=cv2.INTER_NEAREST,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0,
+            ).astype(np.uint8, copy=False)
 
     def _write_native_outputs() -> None:
         if np.any(native_union):
@@ -3669,6 +3688,20 @@ class _DirectPredictResult:
         self._tta_gpu_flattened_payload = payload
 
 
+def _prediction_backend_batches(predictor, source, cfg, replay_cache):
+    """Supply normalized model input and optional resident TensorRT outputs."""
+    from .batched_resident_trt import batched_resident_trt_outputs, try_batched_resident_trt
+
+    # Forward replay has its own exact physical-batch input key. The bridge
+    # trims dummy rows from dynamic tails, so keep the current replay route.
+    executor = None if replay_cache is not None else try_batched_resident_trt(predictor, source, cfg)
+    if executor is None:
+        for _, images, _ in iter(source):
+            yield predictor.preprocess(images), None, len(images)
+    else:
+        yield from batched_resident_trt_outputs(executor, predictor, source)
+
+
 def _semantic_predict_stream(
     predictor: object, source: object, cfg: 'PredictConfig', source_label: str,
 ) -> Iterator[_DirectPredictResult]:
@@ -3692,7 +3725,11 @@ def _semantic_predict_stream(
                 replay_key, device=model_input.device))
             if replayed is not None and len(replayed) != 1:
                 raise RuntimeError('Semantic forward replay requires one raw logits tensor')
-            raw_output = backend(model_input) if replayed is None else replayed[0]
+            if replayed is None:
+                _guard_legacy_dynamic_trt_forward(backend, model_input.shape)
+                raw_output = backend(model_input)
+            else:
+                raw_output = replayed[0]
             probability = semantic_foreground_probability(
                 raw_output, output_size=int(model_input.shape[-1]),
             )
@@ -3724,13 +3761,14 @@ def _semantic_predict_stream(
                 ))
 
 
-def _semantic_gpu_path_available(cfg: 'PredictConfig', source: object, min_radius: float) -> bool:
+def _semantic_gpu_path_available(cfg: 'PredictConfig', source: object, min_radius: float, *,
+                                 allow_padding: bool = False) -> bool:
     """Admit exact native GPU filtering before a task chooses device accumulation."""
     if (
         str(cfg.task) != 'semantic'
         or not _env_flag('YOLO_TTA_SEMANTIC_GPU_CLEANUP', True)
         or float(min_radius) > 0.0
-        or int(getattr(source, 'azimuthal_padding_count', 0) or 0) > 0
+        or (not allow_padding and int(getattr(source, 'azimuthal_padding_count', 0) or 0) > 0)
         or not canonical_single_device(str(cfg.device)).startswith('cuda')
     ):
         return False
@@ -4124,11 +4162,13 @@ def _upsample_proto_confidence(conf_proto, union, image_hw):
 
 
 def _direct_payload_from_planes(union, confidence, *, count, count_device=None,
-                                kernel_name='exact_retina', min_conf_applied=False, refs=()):
+                                kernel_name='exact_retina', min_conf_applied=False, refs=(), ready_event=None):
     import torch
 
-    event = torch.cuda.Event()
-    event.record(torch.cuda.current_stream(union.device))
+    event = ready_event
+    if event is None:
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(union.device))
     fastpath = angle_variant_gpu_fastpath()
     radius = 0.0 if fastpath is None else float(fastpath[1])
     return GpuFlattenedRetinaPayload(
@@ -4201,13 +4241,13 @@ def _mark_native_fanout_consumed(source):
         source = getattr(source, 'base_source', None)
 
 
-def _direct_native_fanout_siblings(sink, result_index, head, proto, image):
+def _direct_native_fanout_siblings(sink, result_index, head, proto, image, *, padding_spec=None):
     """Decode sibling cutoffs from one live raw frame, retaining one extra plane."""
     cutoffs = tuple(sink.cutoffs)
     if not cutoffs:
         return True
     from .sweep_proto import consume_sibling_bins
-    if consume_sibling_bins(sink, result_index, head, proto, image):
+    if padding_spec is None and consume_sibling_bins(sink, result_index, head, proto, image):
         return True
     # One bounded scalar read can eliminate every higher-cut decode on blank frames.
     # CUDA compaction compares fp32 scores/gates, including heads stored in fp16.
@@ -4229,7 +4269,10 @@ def _direct_native_fanout_siblings(sink, result_index, head, proto, image):
             yield int(cutoff), payload
 
     consume_results = getattr(sink, 'consume_results', None)
-    if callable(consume_results):
+    if padding_spec is not None:
+        for cutoff, payload in sibling_payloads():
+            sink.consume_result(int(result_index), cutoff, payload, padding_spec=padding_spec)
+    elif callable(consume_results):
         # Decodes stay lazy and in cutoff order; the sink reads all sibling bounds
         # in one device-to-host copy and all nonempty crops in a second one.
         consume_results(int(result_index), sibling_payloads())
@@ -4240,6 +4283,23 @@ def _direct_native_fanout_siblings(sink, result_index, head, proto, image):
         sink.disable('GPU native fanout sibling compaction is unavailable')
         return False
     return True
+
+
+def _build_batched_retina_payloads(head, proto, im, threshold, *, min_conf_applied):
+    from .retina_cuda import decode_retina_batch
+
+    image_hw = tuple(map(int, im.shape[-2:]))
+    crop = _scale_masks_crop_slices_np(tuple(proto.shape[-2:]), image_hw)
+    union, scores, counts, ready = decode_retina_batch(
+        head, proto, image_hw, crop, threshold, track_confidence=gpu_flatten_conf_tracking_enabled())
+    return [
+        _direct_payload_from_planes(
+            union[index], None if scores is None else scores[index],
+            count=-1, count_device=counts[index:index + 1], min_conf_applied=min_conf_applied,
+            ready_event=ready, kernel_name='retina_exact_batch',
+        )
+        for index in range(int(union.shape[0]))
+    ]
 
 
 @runtime_telemetry_phase('inference.direct_stream_host')
@@ -4269,7 +4329,11 @@ def _direct_predict_stream(
     replay_cache = (None if native_fanout is not None else
                     torch_replay_for_predictor(predictor, cfg, 'gpu-segmentation-direct'))
     result_ordinal = 0
-    kernel_counts = {'exact_retina': 0, 'synchronized': 0}
+    from .backprojection import _trt_engine_from_autobackend
+    batched_retina = (int(getattr(cfg, 'batch', 1)) > 1
+                      and _env_flag('YOLO_TTA_BATCHED_RETINA', True)
+                      and _trt_engine_from_autobackend(backend) is not None)
+    kernel_counts = {'exact_retina': 0, 'batched_retina': 0, 'synchronized': 0}
     failed_probes = 0
 
     global _DIRECT_PREDICT_ANNOUNCED, _DIRECT_DEVICE_COMPACTION_ANNOUNCED, _DIRECT_DEVICE_COMPACTION_FALLBACK_WARNED
@@ -4288,17 +4352,24 @@ def _direct_predict_stream(
         except Exception:
             pass
 
-    with torch.inference_mode():
-        for batch_index, (_paths, im0s, _info) in enumerate(iter(source)):
-            im = predictor.preprocess(im0s)
+    with torch.inference_mode(), contextlib.closing(
+        _prediction_backend_batches(predictor, source, cfg, replay_cache)
+    ) as batches:
+        for batch_index, (im, resident_preds, rendered_rows) in enumerate(batches):
             replay_key = (None if replay_cache is None else replay_cache.input_key(
                 im, source=source, batch_index=int(batch_index)))
             replayed = (None if replay_key is None else replay_cache.load_tensors(
                 replay_key, device=im.device))
             if native_fanout is not None:
                 _mark_native_fanout_consumed(source)
-                native_fanout.record_detector_work(rendered_frames=int(im.shape[0]), render_batches=1)
-            preds = backend(im) if replayed is None else replayed
+                native_fanout.record_detector_work(rendered_frames=int(rendered_rows), render_batches=1)
+            preds = resident_preds
+            if preds is None:
+                if replayed is None:
+                    _guard_legacy_dynamic_trt_forward(backend, im.shape)
+                    preds = backend(im)
+                else:
+                    preds = replayed
             if native_fanout is not None and replayed is None:
                 native_fanout.record_detector_work(forward_calls=1)
             split = _split_segmentation_backend_outputs(preds)
@@ -4328,18 +4399,49 @@ def _direct_predict_stream(
                     float(conf_thres),
                     float(_direct_fastpath[0]) if _direct_fastpath is not None else float(conf_thres),
                 )
-                compacted_payloads = [
-                    _build_direct_device_compacted_payload(
-                        head[int(i)], protos[int(i)], im, float(_direct_effective_threshold),
-                        min_conf_applied=bool(
-                            _direct_fastpath is not None and float(_direct_fastpath[0]) > 0.0
-                        ),
-                    )
-                    for i in range(int(bsz))
-                ]
+                fanout_specs = None
+                if native_fanout is not None and int(getattr(cfg, 'batch', 1)) > 1:
+                    real_frames = getattr(source, 'nf', None)
+                    if real_frames is None:
+                        real_frames = native_fanout.expected_frames
+                    fanout_specs = [
+                        prediction_result_frame_spec(source, result_ordinal + i, num_frames=real_frames)
+                        for i in range(bsz)
+                    ]
+                min_conf_applied = bool(
+                    _direct_fastpath is not None and float(_direct_fastpath[0]) > 0.0)
+                compacted_payloads = None
+                # Resident batches have already shed their unused tail. A fixed
+                # generic engine can still return unowned rows; skip those rows
+                # through the same frame specs used for journal retirement.
+                if (batched_retina and bsz > 1
+                        and (fanout_specs is None or all(spec is not None for spec in fanout_specs))):
+                    try:
+                        compacted_payloads = _build_batched_retina_payloads(
+                            head, protos, im, _direct_effective_threshold,
+                            min_conf_applied=min_conf_applied,
+                        )
+                    except Exception as exc:
+                        runtime_telemetry().fallback('trt.batched_retina', exc)
+                        batched_retina = False
+                    else:
+                        kernel_counts['batched_retina'] += bsz
+                if compacted_payloads is None:
+                    compacted_payloads = [
+                        GpuFlattenedRetinaPayload(union_gpu=None, conf_gpu=None, instance_count=0)
+                        if fanout_specs is not None and fanout_specs[i] is None else
+                        _build_direct_device_compacted_payload(
+                            head[i], protos[i], im, _direct_effective_threshold,
+                            min_conf_applied=min_conf_applied,
+                        )
+                        for i in range(bsz)
+                    ]
                 if all(payload is not None for payload in compacted_payloads):
                     if native_fanout is not None:
-                        native_fanout.record_detector_work(mask_decodes=int(bsz))
+                        native_fanout.record_detector_work(
+                            mask_decodes=bsz if fanout_specs is None else sum(
+                                spec is not None for spec in fanout_specs),
+                        )
                     if not _DIRECT_DEVICE_COMPACTION_ANNOUNCED:
                         _DIRECT_DEVICE_COMPACTION_ANNOUNCED = True
                         print(
@@ -4350,12 +4452,28 @@ def _direct_predict_stream(
                     for frame_index, payload in enumerate(compacted_payloads):
                         ordinal = int(result_ordinal)
                         result_ordinal += 1
-                        if native_fanout is not None:
-                            payload.sweep_fanout_capture = (native_fanout, ordinal)
-                        kernel_counts['exact_retina'] += 1
+                        fanout_index = ordinal
+                        padding_spec = None
+                        capture_fanout = native_fanout is not None
+                        if capture_fanout and fanout_specs is not None:
+                            spec = fanout_specs[frame_index]
+                            if spec is None:
+                                capture_fanout = False  # Synthetic non-seam slot has no observation.
+                            elif spec.is_azimuthal_padding:
+                                padding_spec = spec
+                            else:
+                                fanout_index = int(spec.task_index)
+                        if capture_fanout and padding_spec is None:
+                            payload.sweep_fanout_capture = (native_fanout, fanout_index)
+                        if (getattr(payload, 'compaction_kernel', '') != 'retina_exact_batch'
+                                and (fanout_specs is None or fanout_specs[frame_index] is not None)):
+                            kernel_counts['exact_retina'] += 1
                         yield _DirectPredictResult(payload)  # type: ignore[arg-type]
-                        if native_fanout is not None and not _direct_native_fanout_siblings(
-                                native_fanout, ordinal, head[frame_index], protos[frame_index], im):
+                        if capture_fanout and padding_spec is not None:
+                            native_fanout.record_padding_floor(padding_spec)
+                        if capture_fanout and not _direct_native_fanout_siblings(
+                                native_fanout, fanout_index, head[frame_index], protos[frame_index], im,
+                                **({} if padding_spec is None else {'padding_spec': padding_spec})):
                             native_fanout = None
                             if replay_key is not None and replayed is None:
                                 replay_cache.store_instance(replay_key, (head, protos),
@@ -4489,7 +4607,7 @@ def predict_source_and_accumulate(
         GpuRenderedYoloSource,
         GpuTileRenderedYoloSource,
     )
-    from .backprojection import _try_resident_trt_ring_accumulate
+    from .backprojection import _trt_engine_from_autobackend, _try_resident_trt_ring_accumulate
 
     from .confidence_evidence import confidence_evidence_enabled
     retain_confidence = bool(retain_confidence or confidence_evidence_enabled())
@@ -4577,6 +4695,7 @@ def predict_source_and_accumulate(
                 channel_token=str(cfg.channel_token),
                 context=f'initialized prediction backend for {source_label}',
             )
+            results = _guard_legacy_trt_stock_results(results, model, cfg, out_size)
             results = _stock_results_with_forward_replay(results, model, source, cfg)
 
         worker_count = max(1, min(int(postprocess_workers), int(num_frames)))
@@ -4598,6 +4717,16 @@ def predict_source_and_accumulate(
         ):
             raise ValueError('Semantic azimuthal padding requires confidence planes for --min_conf cleanup')
         semantic_gpu_path = _semantic_gpu_path_available(cfg, source, stream_min_radius)
+        # Distinct ordinal sinks keep wrapped observations separate until their
+        # existing parent merge. In-place merges and nonlinear cleanup retain
+        # their established chronological processing.
+        semantic_ring_padding = bool(
+            semantic_task and source_padding_count and azimuthal_padding_union_mm is not None
+            and stream_min_conf == 0.0 and not device_hole_fill
+            and _env_flag('YOLO_TTA_SEMANTIC_TRT_RING', True)
+            and _trt_engine_from_autobackend(getattr(predictor, 'model', None)) is not None
+            and _semantic_gpu_path_available(cfg, source, stream_min_radius, allow_padding=True)
+        )
 
         # Admit raw device-union accumulation whenever no host-only cleanup must run before
         # union. Eligible angle-variant tasks retain their masks on device; only
@@ -4644,7 +4773,7 @@ def predict_source_and_accumulate(
         # full-frame or tile task owns one immutable output-to-destination affine.
         specialized_stats: Optional[Dict[str, int]] = None
         semantic_ring_stats: Optional[Dict[str, object]] = None
-        if (semantic_task and semantic_gpu_path and device_union is not None
+        if (semantic_task and (semantic_gpu_path or semantic_ring_padding) and device_union is not None
                 and not callable(getattr(source, 'restore_prediction', None))):
             import torch
             from .semantic_cuda import semantic_native_cuda
@@ -4656,10 +4785,10 @@ def predict_source_and_accumulate(
             semantic_union_ready.record(torch.cuda.current_stream(device_union.device))
             semantic_post_streams_ready: set[int] = set()
 
-            def _decode_semantic_frame(frame_logits, post_stream, **destinations):
+            def _decode_semantic_frame(frame_logits, post_stream, *, affine=M_out_to_native, **destinations):
                 return semantic_native_cuda(
                     frame_logits, output_size=int(out_size),
-                    M_out_to_native=M_out_to_native,
+                    M_out_to_native=affine,
                     native_h=int(native_h), native_w=int(native_w),
                     conf_threshold=float(cfg.conf),
                     min_conf_u8=int(stream_min_conf_u8) if stream_cleanup else 0,
@@ -4675,6 +4804,18 @@ def predict_source_and_accumulate(
                 for frame_logits, spec in zip(logits, specs):
                     if spec is None:
                         continue
+                    if spec.is_azimuthal_padding:
+                        target, target_conf, ordinal, affine, _ = _prediction_accumulation_target(
+                            spec, view_union_mm=view_union_mm, view_confmap_mm=view_confmap_mm,
+                            azimuthal_padding_union_mm=azimuthal_padding_union_mm,
+                            azimuthal_padding_confmap_mm=azimuthal_padding_confmap_mm,
+                            M_out_to_native=M_out_to_native, native_w=native_w,
+                        )
+                        mask, score = _decode_semantic_frame(frame_logits, post_stream, affine=affine)
+                        np.bitwise_or(target[ordinal], mask.cpu().numpy(), out=target[ordinal])
+                        if target_conf is not None:
+                            np.maximum(target_conf[ordinal], score.cpu().numpy(), out=target_conf[ordinal])
+                        continue
                     index = int(spec.task_index)
                     device_union.register_producer_stream(post_stream)
                     _decode_semantic_frame(
@@ -4689,6 +4830,7 @@ def predict_source_and_accumulate(
                 semantic_ring_stats = try_semantic_trt_ring(
                     predictor, source, cfg, num_frames=int(num_frames), out_size=int(out_size),
                     consume_batch=_consume_semantic_batch,
+                    consume_azimuthal_padding=semantic_ring_padding,
                     preflight_batch=lambda logits, stream: _decode_semantic_frame(logits[0], stream),
                     preflight_key=(
                         int(out_size), int(native_h), int(native_w), float(cfg.conf),
@@ -4835,7 +4977,7 @@ def predict_source_and_accumulate(
         if gpu_flatten_eager:
             effective_pending_limit = max(1, min(int(pending_limit), gpu_retina_flatten_pending_limit(worker_count)))
 
-        azimuthal_padding_processed = 0
+        azimuthal_padding_processed = int((semantic_ring_stats or {}).get('semantic_trt_ring_padding_frames', 0))
         if specialized_stats is not None or semantic_ring_stats is not None:
             # The resident ring wrote the device union and task metadata directly.
             _claim_specialized_prediction_targets(view_union_mm, device_union, num_frames)

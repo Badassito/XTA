@@ -35,7 +35,7 @@ def test_group_reference_rejects_changed_payload_and_wrong_saved_geometry(tmp_pa
 def test_group_evaluator_freezes_published_bridge_masks_without_original_overlap(tmp_path):
     bundle,original,raw = _fixture(tmp_path)
     record,_ = _reference(tmp_path,bundle,original,raw)
-    selection = select_sam_proposals(bundle)
+    selection = select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}})
     manifest = dict(evidence_fingerprint=bundle.evidence_fingerprint,settings=dict(max_slice_distance=15),
         coordinate_domain="working_canvas",canvas_shape_tyx=list(original.shape),canvas_transform={},
         interpretation="Group-local test reference",skipped_groups=[],groups=[record])

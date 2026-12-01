@@ -55,10 +55,13 @@ _OPTIONAL_IDENTITIES = ('sam_checkpoint_identity_sha256', 'augmentation_policy_s
                         'reconciliation_policy_sha256')
 _SCALAR_OUTPUTS = ('confidence_cutoffs', 'manifest.json')
 _RESERVED_OUTPUTS = (*_SCALAR_OUTPUTS,'fanout_progress.json','fanout_storage.json')
-_OPTIONAL_FANOUT_COUNTS = ('native_frames','stored_native_bytes','native_views_retired_after_projection')
+_TILE_TASK_COUNTS = ('produced_tile_tasks', 'consumed_tile_tasks', 'scalar_tile_tasks')
+_OPTIONAL_FANOUT_COUNTS = ('native_frames','stored_native_bytes','native_views_retired_after_projection',
+                           *_TILE_TASK_COUNTS, 'native_tile_frames','stored_native_tile_bytes')
 _CHILD_SETTLE_SECONDS = 2.
 _CHILD_GRACE_SECONDS = 10.
 _CHILD_KILL_SECONDS = 5.
+_CONSUMER_LOGICAL_CPUS_ENV = 'XTA_YOLO_SWEEP_CONSUMER_LOGICAL_CPUS'
 _CONSUMER_PARALLEL_ENV = 'XTA_YOLO_SWEEP_CONSUMER_PARALLEL'
 _DEFER_NATIVE_RETIREMENT_ENV = 'XTA_YOLO_SWEEP_DEFER_NATIVE_RETIREMENT'
 # A consumer's union and final tail can hold about three source-sized volumes.
@@ -776,6 +779,7 @@ def _set_consumer_environment(env, execution, cpus):
 
     limit = execution['limit']
     logical = len(cpus) if cpus else max(1, _cpu_count() // limit)
+    env[_CONSUMER_LOGICAL_CPUS_ENV] = str(logical)
     for stage in ('AUG', 'INTERPOLATION', 'OUTPUT', 'OUTPUT_FRAME'):
         name = f'YOLO_TTA_{stage}_WORKERS'
         budget = logical if stage == 'OUTPUT_FRAME' else 2 * logical
@@ -784,6 +788,18 @@ def _set_consumer_environment(env, execution, cpus):
             env[name] = str(max(1, min(budget, configured // limit)))
         elif not cpus:
             env[name] = str(budget)
+
+
+def preprojected_union_workers(streaming_workers, slice_workers, expand):
+    """Budget one drained consumer's packed union inside its assigned CPU slot."""
+    from .workspace import _cpu_count
+
+    if not expand:
+        return streaming_workers
+    allowed = _cpu_count()
+    branch_limit = env_int(_CONSUMER_LOGICAL_CPUS_ENV, allowed)
+    requested = env_int('YOLO_TTA_STREAMING_VIEW_FINALIZATION_SLICE_WORKERS', slice_workers)
+    return max(1, min(allowed, branch_limit, slice_workers, requested))
 
 
 def _consumer_execution(requested, consumer_count, producer_evidence, source_shape, *,
@@ -823,8 +839,6 @@ def _consumer_execution(requested, consumer_count, producer_evidence, source_sha
         per_consumer = max(1,_CONSUMER_SOURCE_VOLUME_FACTOR*math.prod(source_shape))
         if uses_cuda_sdf:
             record.update(limit=1, reason='consumers share CUDA devices for SDF interpolation')
-        elif requested == 1:
-            record.update(limit=1, reason=f'{_CONSUMER_PARALLEL_ENV}={requested}')
         else:
             available, sources = _available_memory()
             if requested is not None:
@@ -839,17 +853,25 @@ def _consumer_execution(requested, consumer_count, producer_evidence, source_sha
                     reason=(f'auto: memory admits {admitted} at about {per_consumer / 1024**3:.1f} GiB each '
                             f'({_CONSUMER_SOURCE_VOLUME_FACTOR}x source volume) of '
                             f"{available / 1024**3:.1f} GiB available [{', '.join(sources)}]"))
-            if available is not None and record['limit'] > max(1, available // 2):
-                record.update(limit=max(1, available // 2),
-                              reason='available RAM limits concurrent consumers')
             if record['limit'] > 1:
                 cpu_slots = _consumer_cpu_slots(record['limit'])
                 if cpu_slots and len(cpu_slots) < record['limit']:
                     record.update(limit=len(cpu_slots), reason='allocated physical cores limit concurrent consumers')
                 if record['limit'] > 1 and cpu_slots:
                     record['cpu_slots'] = cpu_slots
-            if record['limit'] > 1 and available is not None:
-                record['memory_share_bytes'] = available // record['limit']
+            if available is not None:
+                if record['limit'] > 1:
+                    record['memory_share_bytes'] = available // record['limit']
+                needed = record['limit'] * per_consumer
+                if requested is not None and needed > available:
+                    record.update(available_memory_bytes=available,
+                        estimated_bytes_per_consumer=per_consumer, memory_sources=list(sources),
+                        memory_warning=(
+                            f'{_CONSUMER_PARALLEL_ENV}={requested} permits {record["limit"]} '
+                            f'concurrent consumers estimated to need {needed / 1024**3:.1f} GiB, '
+                            f'with {available / 1024**3:.1f} GiB available [{", ".join(sources)}]. '
+                            'Proceeding with the explicit setting.'
+                        ))
     record['mode'] = 'concurrent' if record['limit'] > 1 else 'sequential'
     return record
 
@@ -953,7 +975,13 @@ def _fanout_evidence(receipt, *, role, target_count):
             if type(value) is not int or value < 0:
                 raise ValueError(f'Native fanout receipt has an invalid {name}')
             result[name] = value
-    for name in ('work','projection_fallbacks'):
+    tile_counts_present = [key in result for key in _TILE_TASK_COUNTS]
+    if any(tile_counts_present) and not all(tile_counts_present):
+        raise ValueError('Native tile fanout receipt is missing tile task counts')
+    if ((role == 'consume' and result.get('produced_tile_tasks', 0))
+            or (role == 'produce' and result.get('consumed_tile_tasks', 0))):
+        raise ValueError('Native tile fanout receipt disagrees with its assigned role')
+    for name in ('work','projection_fallbacks','tile_fallbacks'):
         if name in evidence:
             value = evidence[name]
             if (not isinstance(value,dict) or any(not isinstance(key,str) or not key.strip()
@@ -984,7 +1012,7 @@ def _update_fanout_summary(manifest):
             optional_arms[name] = len(measured)
     if optional_arms:
         fanout['optional_counter_reported_arms'] = optional_arms
-    for name in ('work','projection_fallbacks'):
+    for name in ('work','projection_fallbacks','tile_fallbacks'):
         maps = [item[name] for item in evidence if name in item]
         if maps:
             keys = dict.fromkeys(key for item in maps for key in item)
@@ -1000,10 +1028,18 @@ def _update_fanout_summary(manifest):
     consumed = fanout['consumed_views']
     if consumed and not produced:
         raise ValueError('Native products were consumed without a validated producer in this family')
+    if any('scalar_tile_tasks' in item for item in evidence):
+        if producer is None or 'scalar_tile_tasks' not in producer:
+            raise ValueError('Native tile fanout receipts have no validated producer inventory')
+        expected = producer['produced_tile_tasks'], producer['scalar_tile_tasks']
+        for item in evidence:
+            if item['role'] == 'consume' and (item.get('consumed_tile_tasks'), item.get('scalar_tile_tasks')) != expected:
+                raise ValueError('Native tile consumer work differs from the producer inventory')
+    shared = produced or consumed or fanout.get('produced_tile_tasks') or fanout.get('consumed_tile_tasks')
     if not evidence:
         fanout['status'] = 'awaiting_producer'
     elif fanout['scalar_views'] or fanout['fallback_reasons']:
-        fanout['status'] = 'partial_fallback' if produced or consumed else 'unsupported'
+        fanout['status'] = 'partial_fallback' if shared else 'unsupported'
     elif len(evidence) < len(manifest['cutoffs_hundredths']):
         fanout['status'] = 'native_products_ready'
     else:
@@ -1327,6 +1363,7 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
         else:
             env.pop('XTA_YOLO_SWEEP_CUTOFFS_HUNDREDTHS',None)
             env.pop('XTA_YOLO_SWEEP_OUTPUT_ROOT',None)
+        env.pop(_CONSUMER_LOGICAL_CPUS_ENV, None)
         env.pop('XTA_YOLO_SWEEP_NATIVE_ROLE',None)
         env['XTA_YOLO_SWEEP_FLOOR_HUNDREDTHS'] = str(min(cents))
         package_parent = str(Path(__file__).resolve().parents[1])
@@ -1481,6 +1518,9 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
                 evidence = row['upstream_fanout']
                 _say(f"Validated upstream {cent / 100:.2f}: produced native views={evidence['produced_views']}, "
                      f"consumed native views={evidence['consumed_views']}, scalar fallback views={evidence['scalar_views']}.")
+                if 'scalar_tile_tasks' in evidence:
+                    _say(f"Validated upstream {cent / 100:.2f} tiles: produced={evidence['produced_tile_tasks']}, "
+                         f"consumed={evidence['consumed_tile_tasks']}, scalar={evidence['scalar_tile_tasks']}.")
                 if evidence['fallback_reasons']:
                     _say('Upstream scalar fallback: '+'; '.join(evidence['fallback_reasons']))
             accepted_policy = accept_sweep_reconciliation_policy(
@@ -1580,6 +1620,8 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
                 with manifest_lock:
                     manifest['consumer_execution'] = execution
                     write_json_atomic(manifest_path, manifest)
+                if 'memory_warning' in execution:
+                    _say(f"Warning: {execution['memory_warning']}")
                 if limit > 1:
                     _say(f"Confidence sweep consumers: up to {limit} of {len(consumers)} run concurrently "
                          f"({execution['reason']}); their output lines are prefixed with [conf X.XX].")

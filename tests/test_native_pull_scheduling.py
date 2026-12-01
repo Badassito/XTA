@@ -463,3 +463,69 @@ def test_failed_pipeline_resource_cleanup_cancels_queued_parent_before_joining_r
             first.close()
             queued.close()
             resources.close(failed=True)
+
+
+def test_thread_start_failure_cannot_turn_queued_work_into_an_unfunded_reader(monkeypatch):
+    from threading import Event, Thread
+
+    scheduler = NativePullScheduler(workers=2, max_workers=2)
+    release = Event()
+    real_start = Thread.start
+    observed = []
+
+    def fail_second_native_reader(thread):
+        if thread.name == 'native-pull-shared_1':
+            raise RuntimeError('injected native pull thread start failure')
+        return real_start(thread)
+
+    def operate(index):
+        if index == 0 and not release.wait(10):
+            raise TimeoutError('test did not release first projection')
+        observed.append(index)
+        return index
+
+    monkeypatch.setattr(Thread, 'start', fail_second_native_reader)
+    try:
+        stream = scheduler.ordered_planes(2, operate, max_pending=2)
+        release.set()
+        # Join the executor before inspecting the assertions. In the baseline,
+        # this lets the real worker dequeue the failed submission and shows
+        # the call/credit violation without hanging in a negative-count drain.
+        scheduler._executor.shutdown(wait=True)
+        assert observed == [0]
+        assert scheduler.snapshot()['active_operations'] == 0
+        assert next(stream) == (0, 0)
+        with pytest.raises(RuntimeError, match='injected native pull thread start failure'):
+            next(stream)
+        assert scheduler.snapshot()['retained_operations'] == 0
+    finally:
+        release.set()
+        scheduler.close()
+
+
+def test_funded_native_reader_cannot_be_cancelled_before_entry(monkeypatch):
+    from threading import Event
+
+    scheduler = NativePullScheduler(workers=1, max_workers=1)
+    entered, release = Event(), Event()
+    run = scheduler._run
+
+    def gated_entry(*args):
+        entered.set()
+        if not release.wait(10):
+            raise TimeoutError('test did not release reader entry')
+        run(*args)
+
+    monkeypatch.setattr(scheduler, '_run', gated_entry)
+    try:
+        stream = scheduler.ordered_planes(1, lambda index: index + 7, max_pending=1)
+        assert entered.wait(10)
+        promise = stream._lane.futures[0]
+        assert promise.running() and not promise.cancel()
+        assert scheduler.snapshot()['active_operations'] == 1
+        release.set()
+        assert list(stream) == [(0, 7)]
+        assert scheduler.snapshot()['active_operations'] == scheduler.snapshot()['retained_operations'] == 0
+    finally:
+        release.set()
+        scheduler.close()

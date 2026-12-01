@@ -174,7 +174,7 @@ def test_complete_selection_and_all_native_pixels_match_original(tmp_path, kind,
     actual = sam_policy.select_sam_proposals(bundle, policy, reader_cache_bytes=cache_bytes)
     comparison = compare_selections(expected, actual)
     assert comparison['exact_quality'], comparison
-    for key in ('selected_run_ids', 'group_receipts', 'run_receipts', 'branch_selection', 'guarded_rescue'):
+    for key in ('selected_run_ids', 'group_receipts', 'run_receipts', 'branch_selection'):
         assert actual.get(key) == expected.get(key)
     shape = tuple(bundle.scope['shape_tyx'])
     with bundle.reader(max_cache_bytes=cache_bytes) as reader:

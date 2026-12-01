@@ -109,10 +109,11 @@ from .assembly import materialize_nrrd_global_layer
 
 @dataclass(frozen=True)
 class PackedFinalUnion:
-    """A source-space binary result and the count taken during its expansion."""
+    """A source-space binary result and its verified final foreground count."""
 
     volume: np.ndarray
     foreground_voxels: int
+    count_source: str = 'packed_union_expansion'
 
 
 def _or_packed_crop_into_plane(destination, crop, y0, x0, width):
@@ -190,6 +191,54 @@ def try_assemble_preprojected_packed_union(
         target_chunks_per_worker=2, show_progress=False,
     )
     return PackedFinalUnion(destination, int(counts.sum()))
+
+
+def try_assemble_preprojected_union_groups(
+    groups: Sequence[Sequence[NrrdLayerRef]], destination: np.ndarray, *, workers: int,
+) -> Optional[PackedFinalUnion]:
+    """Keep native groups packed when other physical views require restoration.
+
+    Reduced groups retain their original OR-before-resize boundaries. A declined
+    packed attempt leaves the destination untouched for the caller's fallback;
+    errors after assembly begins propagate so a partial result is never published.
+    """
+    groups = tuple(tuple(group) for group in groups if group)
+    shape = tuple(destination.shape)
+    if not groups or any(ref.storage_format != INTERNAL_PACKED_CVOL_FORMAT
+                         for group in groups for ref in group):
+        return None
+    native = []
+    restored = []
+    for group in groups:
+        if all(tuple(ref.shape) == shape for ref in group):
+            native.extend(group)
+        else:
+            restored.append(group)
+    if not native:
+        return None
+    result = try_assemble_preprojected_packed_union(native, destination, workers=workers)
+    if result is None or not restored:
+        return result
+    for group in restored:
+        _union_projected_layer_refs_grouped_into_volume(
+            group, destination, workers=workers, desc='Reduced projected view union',
+        )
+
+    # Restored contributions may overlap the packed union or turn an empty
+    # native union nonempty. Its old expansion count is no longer authoritative.
+    counts = np.zeros(shape[0], dtype=np.int64)
+
+    def count_slice(z: int) -> None:
+        plane = destination[z]
+        if int(plane.max(initial=0)) > 1:
+            raise ValueError('Restored projected union must contain binary 0/1 values')
+        counts[z] = np.count_nonzero(plane)
+
+    parallel_for_indices_chunked(
+        shape[0], count_slice, max_workers=choose_slice_parallel_workers(workers, shape[0]),
+        desc='Counting mixed projected union', target_chunks_per_worker=2, show_progress=False,
+    )
+    return PackedFinalUnion(destination, int(counts.sum()), 'mixed_packed_union_count')
 
 
 def _union_projected_layer_ref_into_volume(

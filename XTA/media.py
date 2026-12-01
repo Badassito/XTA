@@ -432,6 +432,7 @@ def _tail_timestamp_frame_count(video_path: Path, stream: Mapping[str, object],
     runtime_trace_event('startup_source_probe_start', phase='tail_timestamp')
     failed = True
     frames = None
+    reason = 'probe_error'
     try:
         with runtime_telemetry().span('startup.source_probe.tail_timestamp'):
             probe = _spawn_subprocess_with_retry(
@@ -449,14 +450,22 @@ def _tail_timestamp_frame_count(video_path: Path, stream: Mapping[str, object],
         if times:
             last = max(times) * float(fps)
             candidate = int(round(last)) + 1
-            if abs(last - round(last)) <= 0.25 and abs(duration * float(fps) - candidate) <= 0.5:
+            matches_frame_grid = abs(last - round(last)) <= 0.25
+            if matches_frame_grid and abs(duration * float(fps) - candidate) <= 0.5:
                 frames = candidate
+                reason = 'accepted'
+            elif matches_frame_grid:
+                reason = 'container_duration_disagrees'
+            else:
+                reason = 'timestamp_off_frame_grid'
+        else:
+            reason = 'no_packet_timestamps'
         failed = False
     except Exception:
         frames = None  # Any probe problem falls back to the exact packet count.
     finally:
         runtime_trace_event('startup_source_probe_done', phase='tail_timestamp', failed=failed,
-                            frames=-1 if frames is None else int(frames))
+                            frames=-1 if frames is None else int(frames), reason=reason)
     return frames
 
 
@@ -752,6 +761,26 @@ def decode_video_to_memmap_gray8_streaming(
         process_verified = False
         view = None
         try:
+            requested_decoders = _env_int('YOLO_TTA_FFV1_RANGE_DECODERS', 0)
+            if requested_decoders > 1:
+                from .ffv1_range_decode import try_decode_ffv1_ranges
+
+                def mark_range_ready(first, stop):
+                    for frame_idx in range(first, min(stop, int(num_frames) - 1)):
+                        readiness.mark_slice_ready(frame_idx)
+
+                if try_decode_ffv1_ranges(
+                    input_video, Path(out_dat).parent, shape, raw_bytes,
+                    requested_decoders=requested_decoders, thread_budget=ffmpeg_decode_threads(),
+                    mark_ready=mark_range_ready,
+                ):
+                    if streaming_producers_aborted():
+                        raise RuntimeError('streaming gray8 decode aborted by pipeline shutdown')
+                    if on_verified is not None:
+                        on_verified()
+                    readiness.mark_all_ready()
+                    process_verified = True
+                    return
             proc = _spawn_subprocess_with_retry(
                 lambda: _spawn_decode_process(cmd),
                 'ffmpeg streaming gray8 decode',
@@ -938,18 +967,17 @@ def resize_binary_plane_to_output_xy(plane: np.ndarray, out_h: int, out_w: int) 
     Otherwise every axis takes one center-aligned nearest sample from
     :func:`_center_aligned_nearest_source_indices`, the same table the sparse, GPU,
     D1 and confidence restores use."""
-    plane_u8 = (np.asarray(plane, dtype=np.uint8) > 0).astype(np.uint8, copy=False)
-    in_h, in_w = (int(plane_u8.shape[0]), int(plane_u8.shape[1]))
+    source = np.asarray(plane, dtype=np.uint8)
+    in_h, in_w = (int(source.shape[0]), int(source.shape[1]))
     out_h_i, out_w_i = (int(out_h), int(out_w))
+    if (in_h, in_w) != (out_h_i, out_w_i) and in_h >= out_h_i and in_w >= out_w_i:
+        # Use one 0/255 normalization pass before the existing weighted area resize.
+        _, foreground_u8 = cv2.threshold(source, 0, 255, cv2.THRESH_BINARY)
+        scaled = cv2.resize(foreground_u8, (out_w_i, out_h_i), interpolation=cv2.INTER_AREA)
+        return (scaled > 0).astype(np.uint8, copy=False)
+    plane_u8 = (source > 0).astype(np.uint8, copy=False)
     if (in_h, in_w) == (out_h_i, out_w_i):
         return np.ascontiguousarray(plane_u8)
-    if in_h >= out_h_i and in_w >= out_w_i:
-        scaled = cv2.resize(
-            np.ascontiguousarray(plane_u8 * np.uint8(255)),
-            (out_w_i, out_h_i),
-            interpolation=cv2.INTER_AREA,
-        )
-        return (scaled > 0).astype(np.uint8, copy=False)
     if max(in_h, in_w, out_h_i, out_w_i) < 32767:
         # Integer maps make INTER_NEAREST an exact, GIL-free gather of the table.
         return cv2.remap(
@@ -977,25 +1005,70 @@ def _resize_gray_slice_nearest_or_linear(
         interpolation=int(interpolation),
     )
 
-def _cube_t_axis_slab_rows(in_w: int, workers: int) -> int:
-    """Choose a bounded row-slab height for T-axis-only cubic resizing.
+GRAY8_T_RESIZE_SEMANTICS = 'center_aligned_float32_t_lerp_gray8'
+GRAY8_T_CROP_CONTROL_BYTES = 2 * np.dtype(np.int64).itemsize + np.dtype(np.float32).itemsize
 
- The common 3072x3072x1930 -> approximately cubic case does not need XY
- resampling, so row slabs go through OpenCV's native vertical resize and fan
- out across Python worker threads."""
-    env_rows = _env_int('YOLO_TTA_CUBE_T_RESIZE_SLAB_ROWS', 0)
-    if env_rows > 0:
-        return max(1, int(env_rows))
 
-    # Keep OpenCV's temporary 2D image width below conservative historical limits,
-    # while also keeping per-task input/output buffers comfortably bounded.
-    max_cv_width = max(1, _env_int('YOLO_TTA_CUBE_T_RESIZE_MAX_CV_WIDTH', 32760))
-    rows_by_width = max(1, int(max_cv_width) // max(1, int(in_w)))
+def _center_aligned_t_map(
+    native_t: int, logical_t: int, *, index: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Use the Cartesian renderer's center-aligned grid and float32 weights."""
+    if native_t <= 0 or logical_t <= 0:
+        raise ValueError('Center-aligned gray8 resize requires positive T axes')
+    scale = native_t / logical_t
+    if index is not None:
+        if not 0 <= index < logical_t:
+            raise IndexError(index)
+        position = (index + .5) * scale - .5
+        first = min(max(0, math.floor(position)), native_t - 1)
+        second = min(first + 1, native_t - 1)
+        weight = np.float32(min(max(0., position - first), 1.))
+        if weight == 0:
+            second = first
+        elif weight == 1:
+            first = second
+        return np.array([first], np.int64), np.array([second], np.int64), np.array([weight], np.float32)
+    positions = (np.arange(logical_t, dtype=np.float64) + .5) * scale - .5
+    lo = np.clip(np.floor(positions).astype(np.int64), 0, native_t - 1)
+    hi = np.minimum(lo + 1, native_t - 1)
+    alpha = np.clip(positions - lo, 0., 1.).astype(np.float32)
+    # Collapse unused taps so even strided scalar native reads touch only
+    # source planes whose readiness was required.
+    hi[alpha == 0] = lo[alpha == 0]
+    lo[alpha == 1] = hi[alpha == 1]
+    for table in (lo, hi, alpha):
+        table.setflags(write=False)
+    return lo, hi, alpha
 
-    target_mib = max(16, _env_int('YOLO_TTA_CUBE_T_RESIZE_TARGET_MIB_PER_TASK', 384))
-    bytes_per_row = max(1, int(in_w)) * 2  # one input byte + one output byte, approximate
-    rows_by_memory = max(1, int((target_mib * 1024 * 1024) // max(1, bytes_per_row * max(1, workers))))
-    return max(1, min(rows_by_width, rows_by_memory, 16))
+
+def _wait_for_gray8_t_taps(volume, first: int, second: int) -> None:
+    wait_for_volume_slice_ready(volume, first)
+    if second != first:
+        wait_for_volume_slice_ready(volume, second)
+
+
+def _render_gray8_t_slice(volume, time_map, index, destination) -> None:
+    """Write a full plane of a TYX uint8 volume directly."""
+    from .native_cpu import kernels
+
+    lo, hi, alpha = time_map
+    first, second = int(lo[index]), int(hi[index])
+    _wait_for_gray8_t_taps(volume, first, second)
+    kernels.render_cartesian_t_lerp_gray8(volume, lo, hi, alpha, 0, index, destination)
+
+
+def _render_gray8_t_crop(volume, logical_t, index, destination, *, bounds_yx) -> int:
+    """Sample one gray8 frame, lending the native renderer only its one or two taps."""
+    from .native_cpu import kernels
+
+    lo, hi, alpha = _center_aligned_t_map(int(volume.shape[0]), logical_t, index=index)
+    first, second = int(lo[0]), int(hi[0])
+    _wait_for_gray8_t_taps(volume, first, second)
+    y0, x0, y1, x1 = bounds_yx
+    window = volume[first:second + 1, y0:y1, x0:x1]
+    lo[0], hi[0] = 0, second - first
+    kernels.render_cartesian_t_lerp_gray8(window, lo, hi, alpha, 0, 0, destination)
+    return 1 + int(second != first)
 
 def _validate_processing_cube_destination(destination: Optional[np.ndarray], source: np.ndarray,
                                           shape: Tuple[int, int, int]) -> None:
@@ -1019,12 +1092,7 @@ def resize_volume_t_axis_only_gray8_slab(
     reserve_bytes: int = 32 * GIB,
     destination: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Resize only the first/T axis by processing independent row slabs.
-
- This is optimized for the dominant SLURM input geometry where X/Y are already
- at the target size and only the shorter frame axis is upsampled to satisfy the
- approximate-cube requirement. Each task views a ``(T, rows*X)`` slab as a 2D
- OpenCV image and resizes only its height to ``out_t``."""
+    """Resize a TYX uint8 volume on the Cartesian renderer's float32 T grid."""
     in_t, in_h, in_w = (int(volume_gray.shape[0]), int(volume_gray.shape[1]), int(volume_gray.shape[2]))
     out_t_i = int(out_t)
     _validate_processing_cube_destination(destination, volume_gray, (out_t_i, in_h, in_w))
@@ -1034,64 +1102,26 @@ def resize_volume_t_axis_only_gray8_slab(
             return destination
         return volume_gray
 
+    time_map = _center_aligned_t_map(in_t, out_t_i)
     out_mm = destination if destination is not None else allocate_workspace_array(
         shape=(out_t_i, in_h, in_w),
         dtype=np.uint8,
         path=out_path,
-        desc='cubic processing volume (parallel T-axis slab resize)',
+        desc='cubic processing volume (native float32 T-axis resize)',
         prefer_memory=bool(prefer_memory),
         reserve_bytes=int(reserve_bytes),
         initialize_zero=False,
     )
 
-    worker_count = choose_slice_parallel_workers(int(workers), int(in_h))
-    rows_per_slab = _cube_t_axis_slab_rows(int(in_w), worker_count)
-    ranges = [(int(y0), int(min(in_h, y0 + rows_per_slab))) for y0 in range(0, int(in_h), int(rows_per_slab))]
-    cv_threads = max(1, _env_int('YOLO_TTA_CUBE_T_RESIZE_CV2_THREADS', 1))
+    worker_count = choose_slice_parallel_workers(int(workers), out_t_i)
 
-    try:
-        previous_cv_threads = cv2.getNumThreads()
-    except Exception:
-        previous_cv_threads = None
-    try:
-        cv2.setNumThreads(int(cv_threads))
-    except Exception:
-        pass
+    def _resize_plane(z: int) -> None:
+        _render_gray8_t_slice(volume_gray, time_map, z, out_mm[z])
 
-    print(
-        'Cubic resize T-axis slab backend: '
-        f'in=(t,Y,X)=({in_t},{in_h},{in_w}) -> out_t={out_t_i}, '
-        f'slab_rows={rows_per_slab}, slab_tasks={len(ranges)}, workers={worker_count}, '
-        f'cv2_threads_per_task={cv_threads}'
+    parallel_for_indices_chunked(
+        out_t_i, _resize_plane, max_workers=worker_count,
+        desc='Resizing processing volume (native float32 T axis)',
     )
-
-    def _resize_slab(range_idx: int) -> None:
-        y0, y1 = ranges[int(range_idx)]
-        rows = int(y1 - y0)
-        slab = np.ascontiguousarray(volume_gray[:, y0:y1, :], dtype=np.uint8)
-        slab_2d = slab.reshape((int(in_t), int(rows) * int(in_w)))
-        resized_2d = cv2.resize(
-            slab_2d,
-            (int(rows) * int(in_w), int(out_t_i)),
-            interpolation=cv2.INTER_LINEAR,
-        )
-        out_mm[:, y0:y1, :] = np.ascontiguousarray(resized_2d.reshape((int(out_t_i), int(rows), int(in_w))))
-
-    try:
-        parallel_for_indices_chunked(
-            len(ranges),
-            _resize_slab,
-            max_workers=worker_count,
-            desc='Resizing orthogonal volume to cubic shape (T-axis slabs)',
-            show_progress=True,
-            chunk_size=1,
-        )
-    finally:
-        if previous_cv_threads is not None:
-            try:
-                cv2.setNumThreads(int(previous_cv_threads))
-            except Exception:
-                pass
 
     return out_mm
 
@@ -1325,11 +1355,17 @@ def resize_volume_to_processing_cube_gray8_streaming(
     worker_count = choose_slice_parallel_workers(int(workers), int(out_t))
     chunk_size = choose_parallel_chunk_size(out_t, worker_count, target_chunks_per_worker=2, min_chunk_size=1)
 
-    resize_xy = _processing_cube_xy_resizer(volume_gray, (out_t, out_h, out_w))
+    t_only = (in_h, in_w) == (out_h, out_w)
+    time_map = _center_aligned_t_map(in_t, out_t) if t_only else None
+    resize_xy = None if t_only else _processing_cube_xy_resizer(volume_gray, (out_t, out_h, out_w))
 
     def _render_target_slice(out_z: int) -> None:
         if streaming_producers_aborted():
             raise RuntimeError('streaming cubic resize aborted by pipeline shutdown')
+        if time_map is not None:
+            _render_gray8_t_slice(volume_gray, time_map, out_z, out_mm[out_z])
+            readiness.mark_slice_ready(out_z)
+            return
         src_z = _center_aligned_source_position(int(out_z), int(out_t), int(in_t))
         z0 = int(math.floor(src_z))
         z1 = min(in_t - 1, z0 + 1)
@@ -1472,12 +1508,10 @@ class LazyProcessingCube:
                 )
                 # Deferring the cube also defers its dependency on decode completion. The
                 # fallback is cold and correctness-sensitive, so complete decode first and
-                # use the established exact slab/slice backend once.
+                # use the selected resize backend once.
                 wait_for_volume_ready(self.source)
                 if bool(self.streaming_backend):
-                    # The streaming producer shares the center-aligned grid; it is kept
-                    # for runs that selected it at startup so their uint8 rounding
-                    # identity is unchanged. The owner waits here before publishing.
+                    # The owner waits for the streaming resize before publishing.
                     built = resize_volume_to_processing_cube_gray8_streaming(
                         self.source,
                         self.shape,
@@ -1596,12 +1630,23 @@ def restore_mask_volume_to_original_shape(
     def _resize_mask_to_output_xy(frame: np.ndarray) -> np.ndarray:
         return resize_binary_plane_to_output_xy(frame, int(out_h), int(out_w))
 
+    direct_plane = (in_h, in_w) == (out_h, out_w) and mask_u8.dtype in (np.uint8, np.bool_)
+
     def _restore_slice(out_z: int) -> None:
         if int(in_t) >= int(out_t):
             src_start = int(math.floor(float(out_z) * float(in_t) / float(out_t)))
             src_stop = int(math.ceil(float(out_z + 1) * float(in_t) / float(out_t)))
             src_start = int(np.clip(src_start, 0, in_t - 1))
             src_stop = int(np.clip(max(src_start + 1, src_stop), 1, in_t))
+            if direct_plane:
+                dst = out_mm[int(out_z)]
+                if src_stop == src_start + 1:
+                    np.not_equal(mask_u8[src_start], 0, out=dst)
+                else:
+                    # Nonzero of a byte OR equals OR of the normalized input masks.
+                    np.bitwise_or.reduce(mask_u8[src_start:src_stop], axis=0, out=dst)
+                    np.not_equal(dst, 0, out=dst)
+                return
             restored = np.zeros((int(out_h), int(out_w)), dtype=np.uint8)
             for src_idx in range(src_start, src_stop):
                 restored |= _resize_mask_to_output_xy(mask_u8[int(src_idx)])
@@ -1609,7 +1654,10 @@ def restore_mask_volume_to_original_shape(
             return
 
         src_idx = _center_aligned_nearest_source_index(int(out_z), int(out_t), int(in_t))
-        out_mm[int(out_z), :, :] = _resize_mask_to_output_xy(mask_u8[src_idx])
+        if direct_plane:
+            np.not_equal(mask_u8[src_idx], 0, out=out_mm[int(out_z)])
+        else:
+            out_mm[int(out_z), :, :] = _resize_mask_to_output_xy(mask_u8[src_idx])
 
     parallel_for_indices_chunked(
         int(out_t),

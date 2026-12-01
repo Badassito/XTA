@@ -168,6 +168,15 @@ class TestCprCudaDevice(unittest.TestCase):
                     self.assert_sampler_equal(volume, geo)
                     self.assert_sampler_equal(volume, geo, categorical=True)
 
+    def test_three_plane_peak_uses_rounded_logical_voxels(self):
+        # On the four-plane logical grid, slices 1 and 2 both have value 159.
+        # Sampling the native peak directly would instead return 255.
+        volume = np.asarray([0, 255, 0], dtype=np.uint8).reshape(3, 1, 1)
+        result = pta_cpr_cuda.render_cpr_frame_cuda(
+            self.cp.asarray(volume), geometry(center=(1.5, 0, 0), side=1), 0, resize_to_t=4,
+        )
+        self.assertEqual(int(self.cp.asnumpy(result)[0, 0]), 159)
+
     def test_virtual_native_t_quantizes_before_trilinear_sampling(self):
         rng = np.random.default_rng(19031)
         for nt, lt in ((3, 7), (7, 3), (13, 19), (1, 8), (17, 26)):
@@ -187,6 +196,31 @@ class TestCprCudaDevice(unittest.TestCase):
                 cp.full((7, 9, 11), 201, cp.uint8), geometry(), 0, stream=stream)
         stream.synchronize()
         self.assertEqual(int(result.max()), 201)
+
+    def test_adjacent_fold_guard_matches_cpu_on_external_stream(self):
+        from XTA.pta_cpr import build_cpr_geometry
+        from tests.test_pta_cpr_fold_segments import _hairpin
+
+        cp = self.cp
+        source = np.ones((80, 80, 80), dtype=np.uint8)
+        collapsed = np.array([[4, 5, 6], [4.5, 5, 6], [5, 5, 6], [5.55, 5, 6],
+                               [5, 5, 6], [4.5, 5, 6], [4, 5, 6]])
+        stream = cp.cuda.Stream(non_blocking=True)
+        with stream:
+            resident = cp.asarray(source)
+        for points in (_hairpin(), collapsed):
+            for enabled in (False, True):
+                geo = build_cpr_geometry(points, source.shape, raster_size=29, mask_folds=enabled)
+                frames = sorted({0, geo.num_slices - 1, geo.num_slices // 2,
+                                  min(13, geo.num_slices - 1), min(14, geo.num_slices - 1)})
+                for frame in frames:
+                    with self.subTest(frames=geo.num_slices, enabled=enabled, frame=frame):
+                        expected = render_cpr_frame(source, geo, frame, categorical=True)
+                        with stream:
+                            result = pta_cpr_cuda.render_cpr_frame_cuda(
+                                resident, geo, frame, categorical=True, stream=stream)
+                        stream.synchronize()
+                        np.testing.assert_array_equal(cp.asnumpy(result), expected)
 
     def test_torch_owned_output_keeps_original_allocator_and_pointer(self):
         import torch

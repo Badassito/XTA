@@ -120,3 +120,82 @@ def test_finished_worker_drops_last_actual_memfd_mapping_without_gc(no_cyclic_gc
     assert reference() is not None
     future.set_result({})
     assert reference() is None
+
+
+
+@pytest.mark.parametrize('failure', [False, True])
+@pytest.mark.parametrize('broken', [False, True])
+def test_already_completed_flush_releases_compute_before_publishing(monkeypatch, failure, broken):
+    import io
+    import pickle
+    import queue
+
+    from XTA import native_scheduler as wire
+
+    task = pickle.dumps({'task_id': 1, 'slice_count': 1})
+    dispatch = wire._HEADER.pack(wire._MAGIC, wire._DISPATCH, 1, 1, 1, 0, 1, os.getpid(), 1, len(task))
+
+    class ActorStream(io.BytesIO):
+        stopped = False
+
+        def sendall(self, data):
+            _magic, kind, *_ = wire._HEADER.unpack_from(data)
+            writes.append(wire._NAMES[kind])
+            if broken and kind == wire._RECEIPTS['compute']:
+                receipts.write(data[:13])
+                raise BrokenPipeError('injected partial compute receipt')
+            receipts.write(data)
+
+        def shutdown(self, _direction):
+            self.stopped = True
+
+        recv_into = io.BytesIO.readinto
+
+    actor = ActorStream(dispatch + task)
+    receipts = io.BytesIO()
+    writes = []
+    future = Future()
+    if failure:
+        future.set_exception(RuntimeError('deferred flush failed'))
+    else:
+        future.set_result({'published': True})
+    result = workers._DeferredGpuWorkerTaskResult({}, future, ())
+
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')
+    for name in (
+        'configure_pipeline_modes', 'initialize_runtime_observability', 'set_retina_mask_processor',
+        'set_gpu_worker_fused_preflight_specs', 'set_angle_variant_gpu_fastpath',
+        'ensure_yolo_ready_for_predict', 'validate_yolo_model_input_channels',
+        'require_channel_aware_yolo_preprocess_patch', '_arm_worker_gpu_union_retirement_manager',
+        '_worker_initialized_torch', '_init_worker_gpu_render_engine',
+    ):
+        monkeypatch.setattr(workers, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(workers, 'load_ultralytics_model', lambda *args, **kwargs: object())
+    monkeypatch.setattr(workers, 'd1_owner_pipeline_enabled', lambda: False)
+    monkeypatch.setattr(workers, 'run_prediction_volume_in_worker', lambda *args: result)
+
+    outgoing = queue.Queue()
+    init = {'imgsz': 16, 'conf': .5, 'batch': 1, 'quantize': 16, 'task': 'semantic'}
+    workers._gpu_inference_worker_main(0, 'model.engine', init, actor, outgoing)
+
+    assert outgoing.get_nowait()['type'] == 'ready'
+    assert outgoing.empty()
+    assert result.flush_future is None
+    if broken:
+        assert actor.stopped
+        assert writes == ['installed', 'compute']
+        assert receipts.tell() == wire._HEADER.size + 13
+        return
+
+    assert not actor.stopped
+    frames = []
+    receipts.seek(0)
+    while header := receipts.read(wire._HEADER.size):
+        fields = wire._HEADER.unpack(header)
+        assert fields[:9] == (wire._MAGIC, fields[1], 1, 1, 1, 0, 1, os.getpid(), 1)
+        frames.append((wire._NAMES[fields[1]], receipts.read(fields[-1])))
+    assert [kind for kind, _ in frames] == ['installed', 'compute', 'failed' if failure else 'final']
+    if failure:
+        assert b'deferred flush failed' in frames[-1][1]
+    else:
+        assert pickle.loads(frames[-1][1])['stats']['published'] is True

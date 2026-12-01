@@ -3,9 +3,71 @@
 
 #include "cpu_kernels.hpp"
 
+#include <cmath>
 #include <memory>
 
 namespace xta::cpu {
+
+struct ShellBracket {
+    Py_ssize_t outer;
+    double inner_radius, outer_radius;
+};
+
+// A near-uniform grid can suggest an index. The hint never decides a shell:
+// each accepted branch proves the same stored lower_bound interval.
+class ShellIndexHint {
+public:
+    ShellIndexHint(const Buffer& radii, const Buffer& output, Py_ssize_t samples, const char* error)
+        : last_(radii.shape(0) - 1), origin_(radii.load<double>(0)) {
+        const double spacing = last_ > 0 ? (radii.load<double>(last_) - origin_) / last_ : 0.;
+        bool eligible = samples >= 2048 && last_ >= 31 && spacing > 0. && std::isfinite(spacing)
+            && disjoint_buffers(radii, output);
+        double previous = origin_;
+        for (Py_ssize_t index = 0; index <= last_; ++index) {
+            const double radius = radii.load<double>(index);
+            if (!std::isfinite(radius)) throw std::invalid_argument(error);
+            if (eligible && index) {
+                const double deviation = (radius - origin_) - static_cast<double>(index) * spacing;
+                eligible = radius > previous && std::abs(deviation) <= 0.25 * spacing;
+            }
+            previous = radius;
+        }
+        if (eligible && std::isfinite(1. / spacing)) inverse_spacing_ = 1. / spacing;
+    }
+
+    bool usable() const noexcept { return inverse_spacing_ > 0.; }
+
+    // Only the path selected by usable() needs to evaluate the hint.
+    ShellBracket bracket(const Buffer& radii, double radius) const noexcept {
+        const double hint = (radius - origin_) * inverse_spacing_ + 0.5;
+        if (0. <= hint && hint < static_cast<double>(last_)) {
+            const auto index = static_cast<Py_ssize_t>(hint);
+            const double middle = radii.load<double>(index);
+            if (middle < radius) {
+                const double next = radii.load<double>(index + 1);
+                if (radius <= next) return {index + 1, middle, next};
+            } else if (index > 0) {
+                const double previous = radii.load<double>(index - 1);
+                if (previous < radius) return {index, previous, middle};
+            }
+        }
+        return {-1, 0., 0.};
+    }
+
+private:
+    static bool disjoint_buffers(const Buffer& radii, const Buffer& output) noexcept {
+        // A caller-owned output may alias radii. Old binary searches can
+        // observe their mutations; an ordering proof would become stale.
+        if (!radii.c_contiguous() || !output.c_contiguous()) return false;
+        const auto start = reinterpret_cast<std::uintptr_t>(radii.data());
+        const auto finish = reinterpret_cast<std::uintptr_t>(output.data());
+        return start <= finish ? finish - start >= static_cast<std::uintptr_t>(radii.nbytes())
+                               : start - finish >= static_cast<std::uintptr_t>(output.nbytes());
+    }
+
+    Py_ssize_t last_;
+    double origin_, inverse_spacing_ = 0.;
+};
 
 // Borrow the dense array or CVOL payload. Encoded access decodes one pixel.
 class ShellSource {

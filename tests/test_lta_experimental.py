@@ -895,6 +895,65 @@ class LtaExperimentalTrackerTests(unittest.TestCase):
         self.assertFalse(receipt["terminated_early"])
 
     @requires_tracker_dependencies
+    def test_short_leg_drains_before_other_leg_checks_empty_termination(self) -> None:
+        import cv2
+        import numpy as np
+        from unittest.mock import patch
+        from XTA import lta_experimental as adapter
+
+        if getattr(cv2, "__file__", None) is None:
+            self.skipTest("mask metrics require real OpenCV, not import stubs")
+
+        mask = np.zeros((8, 8), dtype=bool)
+        mask[2:6, 2:6] = True
+        tracker = _PatternTracker(active_frames={31})
+        deferred_frames = []
+        finished_frames = []
+
+        class HostTransfer:
+            def __init__(self, local_frame, scores, masks, *, expected_count, torch_module):
+                self.local_frame = local_frame
+                self.scores = adapter._sigmoid_tracker_score_logits(
+                    scores, expected_count=expected_count, torch_module=torch_module)
+                self.masks = adapter._binary_mask_batch_to_host(masks, expected_count=expected_count)
+                deferred_frames.append(local_frame)
+
+            def finish(self, *, expected_count, host_timings):
+                finished_frames.append(self.local_frame)
+                return self.scores, self.masks
+
+        def session():
+            return self.tool.run_mask_seed_session(
+                _Measured(), _Predictor(tracker), resource=[object()] * 35,
+                session=_UncappedSession("unequal-legs", 0, 0, 35), prompt_frame=31,
+                ground_truth=mask, seed=None, object_masks=(mask,), conf=0.15,
+                propagation_mode="tracker-only", empty_frame_limit=30,
+            )
+
+        with patch.object(adapter, "_defer_frame_transfers", return_value=False):
+            reference = session()
+        tracker.calls.clear()
+        with (
+            patch.object(adapter, "_defer_frame_transfers",
+                         side_effect=lambda *args, empty_frame_limit, **kwargs: empty_frame_limit is None),
+            patch.object(adapter, "_DeferredFrameTransfer", HostTransfer),
+        ):
+            actual = session()
+        self.assertEqual(deferred_frames, [31, 32, 33, 34])
+        self.assertEqual(finished_frames, deferred_frames)
+        self.assertEqual(tracker.calls[-1], (1, True))
+        for field in ("model_visited_frame_ranges", "policy_zero_frame_ranges",
+                      "empty_frame_termination_receipts"):
+            self.assertEqual(actual[field], reference[field])
+        self.assertEqual(actual["policy_zero_frame_ranges"], ((0, 1),))
+        self.assertEqual(len(actual["propagation"]), len(reference["propagation"]))
+        for left, right in zip(actual["propagation"], reference["propagation"], strict=True):
+            self.assertEqual(left.frame_index, right.frame_index)
+            self.assertEqual(left.object_id, right.object_id)
+            self.assertEqual(left.frame_tracker_score, right.frame_tracker_score)
+            np.testing.assert_array_equal(left.binary_mask, right.binary_mask)
+
+    @requires_tracker_dependencies
     def test_one_active_object_resets_the_all_object_empty_streak(self) -> None:
         import cv2
         import numpy as np

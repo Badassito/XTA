@@ -127,6 +127,26 @@ def test_prepare_terminal_scores_matches_previous_result(tmp_path, monkeypatch, 
         evidence.configure_confidence_evidence(None, enabled=False)
 
 
+def test_terminal_scores_keep_planned_source_projection_workspace(tmp_path):
+    from XTA.confidence_evidence import SOURCE_SCORE_PROJECTION_WORKSPACE_BYTES
+
+    mask, scores, active, boxes = _inputs(91)
+    expected = _reference(mask, scores, active, boxes)
+    evidence.configure_confidence_evidence(tmp_path, enabled=True, defer_projection=True)
+    plan = plan_confidence_capture(mask.shape, 2, workspace_bytes=4 * SOURCE_SCORE_PROJECTION_WORKSPACE_BYTES,
+                                   source_projection_workspace_bytes=SOURCE_SCORE_PROJECTION_WORKSPACE_BYTES)
+    try:
+        with confidence_capture_resources(plan):
+            prepared = evidence.prepare_terminal_confidence_scores(
+                mask, scores, known_slice_any=active, known_slice_bboxes=boxes)
+        assert prepared is not None and prepared.scores is scores
+        assert prepared.reader.mask is prepared.reader.scores
+        np.testing.assert_array_equal(scores, expected)
+        assert not scores.flags.writeable
+    finally:
+        evidence.configure_confidence_evidence(None, enabled=False)
+
+
 @pytest.mark.parametrize('metadata', [True, False])
 def test_threaded_failure_releases_dense_arrays_after_frame_clearing(tmp_path, monkeypatch, metadata):
     """A failed piece re-raises on the caller; cleared frames keep no array alive."""

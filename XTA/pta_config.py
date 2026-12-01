@@ -347,6 +347,10 @@ def build_pta_argparser(*, prog: Optional[str] = None) -> argparse.ArgumentParse
               "then fill 3D voids before normal PTA view generation"),
     )
     parser.add_argument(
+        "--cpr_mask_folds", action=argparse.BooleanOptionalAction, default=True,
+        help="Exclude categorical pixels where either adjacent interpolated CPR segment has a minimum signed Jacobian at or below 0.05.",
+    )
+    parser.add_argument(
         "--enable_cpr", action="store_true",
         help=("Generate curved planar reformations centered on extracted centerlines, "
               "sampled at approximately one post-cubic-resize voxel per pixel; "

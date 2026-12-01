@@ -9,13 +9,13 @@ from XTA.sam_integration import SamInterpolationContext
 from XTA.sam_policy import resolve_sam_bridge_policy, select_sam_proposals as _select_sam_proposals
 
 
-GUARD_OFF = {'sam_bridge_policy': {'version': 4, 'strict_containment': False, 'guarded_rescue': False}}
+GUARD_OFF = {'sam_bridge_policy': {'version': 2, 'strict_containment': False, 'guarded_rescue': False}}
 
 
 def select_sam_proposals(bundle, policy=None, **kwargs):
     # These original guard-ablation fixtures intentionally exercise the legacy
     # fixed-write contract, independently of the qualified branch defaults.
-    return _select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 4}} if policy is None else policy, **kwargs)
+    return _select_sam_proposals(bundle, {'sam_bridge_policy': {'version': 2}} if policy is None else policy, **kwargs)
 
 
 def _growing_bundle(tmp_path, *, missing_endpoint=False, incomplete=False, scope=None):
@@ -50,8 +50,7 @@ def _growing_bundle(tmp_path, *, missing_endpoint=False, incomplete=False, scope
 
 def test_auto_guard_inherits_qualified_policy_and_is_recorded():
     assert resolve_sam_bridge_policy()['strict_containment'] is False
-    assert resolve_sam_bridge_policy()['guarded_rescue'] is False
-    assert resolve_sam_bridge_policy({'sam_bridge_policy': {'version': 4}})['strict_containment'] is True
+    assert resolve_sam_bridge_policy({'sam_bridge_policy': {'version': 2}})['strict_containment'] is True
 
 
 def test_context_freezes_policy_for_worker_threads(tmp_path):
@@ -63,7 +62,6 @@ def test_context_freezes_policy_for_worker_threads(tmp_path):
         resolved = executor.submit(resolve_sam_bridge_policy, context.policy).result()
     assert context.tight_crop_guard is False
     assert resolved['strict_containment'] is False
-    assert resolved['guarded_rescue'] is False
     assert 'max_group_bytes' not in context.policy['sam_bridge_policy']
     assert 'rescue_max_plane_bytes' not in context.policy['sam_bridge_policy']
     context.close()
@@ -92,7 +90,6 @@ def test_growth_ablation_changes_selection_but_keeps_write_clipping(tmp_path):
     relaxed = select_sam_proposals(bundle, GUARD_OFF)
     assert relaxed['selected_run_ids'] == ['forward']
     assert relaxed['resolved_policy']['strict_containment'] is False
-    assert relaxed['resolved_policy']['guarded_rescue'] is False
     assert relaxed['policy_hash'] != guarded['policy_hash']
     assert relaxed['run_receipts']['forward']['measurements']['first_observed_violation'] == 2
     assert np.count_nonzero(bundle.raw_mask('forward', 2)) == 144
@@ -127,13 +124,12 @@ def test_explicit_policy_override_and_permissive_selection_take_precedence():
     assert resolve_sam_bridge_policy({'sam_bridge_policy': 'permissive'})['strict_containment'] is False
 
 
-@pytest.mark.parametrize('mode,version', [('whole', 4), ('tiled', 5)])
+@pytest.mark.parametrize('mode,version', [('whole', 2), ('tiled', 3)])
 def test_guard_off_retains_generation_quality_version(mode, version):
     resolved = resolve_sam_bridge_policy({'sam_bridge_policy': {'version': version, 'strict_containment': False,
                                                                 'guarded_rescue': False}}, generation_mode=mode)
     assert resolved['version'] == version
     assert resolved['strict_containment'] is False
-    assert resolved['guarded_rescue'] is False
 
 
 @pytest.mark.parametrize('reuse', [False, True])

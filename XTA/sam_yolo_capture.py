@@ -247,14 +247,14 @@ class GrayCaptureSession:
             pool.disable_view(self.view_key,'gray frame exceeds cache packet bound')
 
     def _open_writer(self):
-        from .gray_cache import GrayCacheWriter,gray_cache_path,GrayCacheUnavailable,_retry_busy
+        from .gray_cache import GrayCacheWriter,gray_cache_path,GrayCacheUnavailable
         with self._writer_lock:
             if self.view_key in self.pool.disabled_views:
                 return None
             if self._writer is None:
                 path = gray_cache_path(self.payload['store_root'],self.spec)
                 try:
-                    self._writer = _retry_busy(lambda: GrayCacheWriter(path,self.spec))
+                    self._writer = GrayCacheWriter(path,self.spec)
                 except GrayCacheUnavailable as error:
                     self.pool.disable_view(self.view_key,error)
             return self._writer

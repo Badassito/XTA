@@ -1,4 +1,5 @@
 #include "cpu_kernels.hpp"
+#include "cpu_simd.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,7 +11,7 @@
 #include <emmintrin.h>
 #endif
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if XTA_SIMD_X86
 #include <immintrin.h>
 #endif
 
@@ -84,20 +85,39 @@ void accumulate_logit_row(float coefficient, const char* proto_row, Index proto_
     }
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("avx,fma")))
-void accumulate_logit_row_fma(float coefficient, const char* proto_row,
-                              float* logits, Index width) noexcept {
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2
+void accumulate_logit_row_avx2(float coefficient, const char* proto_row, Index,
+                               float* logits, Index width) noexcept {
     const auto weight = _mm256_set1_ps(coefficient);
     Index x = 0;
     for (; x <= width - 8; x += 8) {
-        __m256 source;
-        std::memcpy(&source, proto_row + x * sizeof(float), sizeof(source));
+        const auto source = _mm256_loadu_ps(reinterpret_cast<const float*>(proto_row + x * sizeof(float)));
         const auto values = _mm256_loadu_ps(logits + x);
         _mm256_storeu_ps(logits + x, _mm256_fmadd_ps(weight, source, values));
     }
     accumulate_logit_row(coefficient, proto_row + x * sizeof(float), sizeof(float),
                          logits + x, width - x);
+}
+
+XTA_SIMD_AVX512
+void accumulate_logit_row_avx512(float coefficient, const char* proto_row, Index,
+                                 float* logits, Index width) noexcept {
+    const auto weight = _mm512_set1_ps(coefficient);
+    Index x = 0;
+    for (; x <= width - 16; x += 16) {
+        const auto source = _mm512_loadu_ps(proto_row + x * sizeof(float));
+        const auto values = _mm512_loadu_ps(logits + x);
+        _mm512_storeu_ps(logits + x, _mm512_fmadd_ps(weight, source, values));
+    }
+    if (x < width) {
+        // Suppress loads and arithmetic in inactive lanes, including for NaN or
+        // infinite coefficients.
+        const auto active = static_cast<__mmask16>((1u << (width - x)) - 1u);
+        const auto source = _mm512_maskz_loadu_ps(active, proto_row + x * sizeof(float));
+        const auto values = _mm512_maskz_loadu_ps(active, logits + x);
+        _mm512_mask_storeu_ps(logits + x, active, _mm512_mask3_fmadd_ps(weight, source, values, active));
+    }
 }
 #endif
 
@@ -144,9 +164,9 @@ PyObject* accumulate_retina_rois(PyObject*, PyObject* args) {
             const float scale_x = static_cast<float>(static_cast<double>(crop_w) / out_w);
             std::vector<float> logits;
             std::vector<Coordinate> x_coordinates;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-            const bool vector_rows = proto.stride(2) == static_cast<Index>(sizeof(float))
-                && __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+#if XTA_SIMD_X86
+            const auto tier = simd::selected();
+            const bool contiguous_rows = proto.stride(2) == static_cast<Index>(sizeof(float));
 #endif
             const Index detections = std::min(coefficients.shape(0), boxes.shape(0));
             for (Index detection = 0; detection < detections; ++detection) {
@@ -181,19 +201,23 @@ PyObject* accumulate_retina_rois(PyObject*, PyObject* args) {
 
                 // Vectorize across spatial cells only. Every cell still sees
                 // the canonical sequence of float32 fused channel updates.
+                auto accumulate = accumulate_logit_row;
+#if XTA_SIMD_X86
+                if (contiguous_rows) {
+                    if (tier == simd::Tier::avx512 && width >= 16) {
+                        accumulate = accumulate_logit_row_avx512;
+                    } else if (tier != simd::Tier::baseline && width >= 8) {
+                        accumulate = accumulate_logit_row_avx2;
+                    }
+                }
+#endif
                 for (Index channel = 0; channel < proto.shape(0); ++channel) {
                     const float coefficient = coefficients.load<float>(detection, channel);
                     for (Index y = 0; y < height; ++y) {
                         const auto* src = proto.ptr(channel, crop_y + proto_first_y + y,
                                                     crop_x + proto_first_x);
                         auto* dst = logits.data() + y * width;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                        if (vector_rows && width >= 8) {
-                            accumulate_logit_row_fma(coefficient, src, dst, width);
-                            continue;
-                        }
-#endif
-                        accumulate_logit_row(coefficient, src, proto.stride(2), dst, width);
+                        accumulate(coefficient, src, proto.stride(2), dst, width);
                     }
                 }
 
@@ -369,8 +393,8 @@ bool union_rows_do_not_overlap(const std::array<const Buffer*, 4>& planes,
     return true;
 }
 
-Index union_conf_vector_row(char* dst_mask, char* dst_conf, const char* src_mask,
-                            const char* src_conf, Index width) noexcept {
+Index union_conf_row_sse2(char* dst_mask, char* dst_conf, const char* src_mask,
+                         const char* src_conf, Index width) noexcept {
     const auto zero = _mm_setzero_si128();
     const auto sign = _mm_set1_epi8(-128);
     Index x = 0;
@@ -397,6 +421,61 @@ Index union_conf_vector_row(char* dst_mask, char* dst_conf, const char* src_mask
     }
     return x;
 }
+
+#if XTA_SIMD_X86
+XTA_SIMD_AVX2
+Index union_conf_row_avx2(char* dst_mask, char* dst_conf, const char* src_mask,
+                         const char* src_conf, Index width) noexcept {
+    const auto zero = _mm256_setzero_si256();
+    const auto sign = _mm256_set1_epi8(-128);
+    Index x = 0;
+    for (; x <= width - 32; x += 32) {
+        const auto mask = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_mask + x));
+        const auto background = _mm256_cmpeq_epi8(mask, zero);
+        if (_mm256_movemask_epi8(background) == -1) continue;
+
+        const auto previous_mask = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst_mask + x));
+        const auto previous_conf = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst_conf + x));
+        const auto confidence = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_conf + x));
+        const auto higher = _mm256_cmpgt_epi8(_mm256_xor_si256(confidence, sign),
+                                             _mm256_xor_si256(previous_conf, sign));
+        const auto replace = _mm256_andnot_si256(background,
+            _mm256_or_si256(_mm256_cmpeq_epi8(previous_mask, zero), higher));
+        const auto next_mask = _mm256_blendv_epi8(previous_mask, mask, replace);
+        const auto next_conf = _mm256_blendv_epi8(previous_conf, confidence, replace);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_mask + x), next_mask);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_conf + x), next_conf);
+    }
+    if (width - x >= 16) {
+        x += union_conf_row_sse2(dst_mask + x, dst_conf + x, src_mask + x, src_conf + x, width - x);
+    }
+    return x;
+}
+
+XTA_SIMD_AVX512
+Index union_conf_row_avx512(char* dst_mask, char* dst_conf, const char* src_mask,
+                           const char* src_conf, Index width) noexcept {
+    const auto zero = _mm512_setzero_si512();
+    Index x = 0;
+    for (; x <= width - 64; x += 64) {
+        const auto mask = _mm512_loadu_si512(src_mask + x);
+        const auto foreground = _mm512_cmpneq_epi8_mask(mask, zero);
+        if (foreground == 0) continue;
+
+        const auto previous_mask = _mm512_loadu_si512(dst_mask + x);
+        const auto previous_conf = _mm512_loadu_si512(dst_conf + x);
+        const auto confidence = _mm512_loadu_si512(src_conf + x);
+        const auto replace = foreground & (_mm512_cmpeq_epi8_mask(previous_mask, zero)
+                                            | _mm512_cmpgt_epu8_mask(confidence, previous_conf));
+        _mm512_mask_storeu_epi8(dst_mask + x, replace, mask);
+        _mm512_mask_storeu_epi8(dst_conf + x, replace, confidence);
+    }
+    if (width - x >= 16) {
+        x += union_conf_row_avx2(dst_mask + x, dst_conf + x, src_mask + x, src_conf + x, width - x);
+    }
+    return x;
+}
+#endif
 #endif
 
 PyObject* union_conf_slice(PyObject*, PyObject* args) {
@@ -421,6 +500,17 @@ PyObject* union_conf_slice(PyObject*, PyObject* args) {
 #if defined(_M_X64) || defined(__SSE2__)
         const bool vector_rows = union_rows_do_not_overlap(
             {&dst_mask, &dst_conf, &src_mask, &src_conf}, height, width);
+        auto merge_row = union_conf_row_sse2;
+#if XTA_SIMD_X86
+        if (vector_rows) {
+            const auto tier = simd::selected();
+            if (tier == simd::Tier::avx512 && width >= 64) {
+                merge_row = union_conf_row_avx512;
+            } else if (tier != simd::Tier::baseline && width >= 32) {
+                merge_row = union_conf_row_avx2;
+            }
+        }
+#endif
 #endif
         {
             GilRelease release;
@@ -428,8 +518,8 @@ PyObject* union_conf_slice(PyObject*, PyObject* args) {
                 Index first = 0;
 #if defined(_M_X64) || defined(__SSE2__)
                 if (vector_rows) {
-                    first = union_conf_vector_row(dst_mask.ptr(y, 0), dst_conf.ptr(y, 0),
-                                                  src_mask.ptr(y, 0), src_conf.ptr(y, 0), width);
+                    first = merge_row(dst_mask.ptr(y, 0), dst_conf.ptr(y, 0),
+                                      src_mask.ptr(y, 0), src_conf.ptr(y, 0), width);
                 }
 #endif
                 for (Index x = first; x < width; ++x) {

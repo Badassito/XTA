@@ -427,6 +427,7 @@ class _D1WorkerViewState:
     bitset_owner: Optional[_D1RawCudaAllocation] = None
     orthogonal_coverage_cache: Optional[object] = None
     projection_kind: str = 'legacy'
+    orthogonal_coverage_launched: bool = False
 
 _D1_WORKER_VIEW_STATES: Dict[Tuple[str, str], _D1WorkerViewState] = {}
 
@@ -1298,17 +1299,16 @@ def _d1_reduce_host_path_partials(
     if any(str(artifact.transport) != 'host_path' for artifact in artifacts):
         raise ValueError('host D1 reduction requires a host-path artifact from every participant')
     word_count = int(artifacts[0].word_count)
-    sources = [
-        np.memmap(
-            Path(artifact.host_path), mode='r+' if index == 0 else 'r',
-            dtype=np.uint32, shape=(word_count,),
-        )
-        for index, artifact in enumerate(artifacts)
-    ]
-    destination = sources[0]
+    sources = []
     # Bound recovery RAM independently of the potentially multi-GiB bitsets.
     chunk_words = max(1, (64 * 1024 * 1024) // np.dtype(np.uint32).itemsize)
     try:
+        for index, artifact in enumerate(artifacts):
+            sources.append(np.memmap(
+                Path(artifact.host_path), mode='r+' if index == 0 else 'r',
+                dtype=np.uint32, shape=(word_count,),
+            ))
+        destination = sources[0]
         for start in range(0, word_count, chunk_words):
             stop = min(word_count, start + chunk_words)
             block = np.array(destination[start:stop], dtype=np.uint32, copy=True)
@@ -1316,9 +1316,15 @@ def _d1_reduce_host_path_partials(
                 np.bitwise_or(block, source[start:stop], out=block)
             destination[start:stop] = block
         destination.flush()
+    except BaseException as error:
+        # A retained error must not pin a failed reduction or a derived view.
+        import traceback
+        traceback.clear_frames(error.__traceback__)
+        destination = None
+        raise
     finally:
-        for source in sources[1:]:
-            del source
+        sources.clear()
+        source = block = None
     return destination
 
 
@@ -1831,6 +1837,8 @@ def _d1_consume_device_union(
              np.int32(plan.input_axes_tyx.index(0)), np.int32(plan.input_axes_tyx.index(1)),
              np.int32(plan.input_axes_tyx.index(2)), *device_ranges, bitset_cp), stream=stream)
     launch_count = len(groups)
+    if launch_count:
+        state.orthogonal_coverage_launched = True
     runtime_telemetry().add('d1.orthogonal_categorical_coverage_launches', launch_count)
     # The Torch-owned task mask is retired below and completion may copy the bitset through a
     # Torch stream. Keep this cross-framework lifetime/order barrier until those operations are
@@ -1987,20 +1995,27 @@ def _d1_consume_device_union(
             f'slice(s), payload={int(shadow_stats.get("raw_payload_bytes", 0)) / GIB:.3f} GiB.'
         )
 
-    # The host bitset copy and publication-credit acquisition finish before this
-    # worker can accept its next view. Once submitted, cvol encoding runs asynchronously.
-    # The CuPy backprojection stream was synchronized above. A direct Torch CPU copy is
-    # therefore sufficient; retain the tensor-backed NumPy view for publication instead of
-    # performing a second 2+ GiB host-to-host copy.
-    host_words_tensor = state.bitset.detach().cpu()
-    words = host_words_tensor.numpy().view(np.uint32)
+    # A single-owner bitset starts at zero and these coverage launches are its
+    # only writers. Use the proof across all task chunks, not just the last one.
+    proven_empty = not state.orthogonal_coverage_launched
+    if proven_empty:
+        words = None
+        bitset_word_count = (math.prod(state.output_shape) + 31) // 32
+    else:
+        # CuPy has fenced the producer above. The NumPy view keeps the copied
+        # Torch host tensor alive through asynchronous cvol publication.
+        words = state.bitset.detach().cpu().numpy().view(np.uint32)
+        bitset_word_count = int(words.size)
     with _D1_WORKER_VIEW_LOCK:
         removed = _D1_WORKER_VIEW_STATES.pop(state.key, None)
         if removed is not state:
             raise RuntimeError(f'D1 owner state {state.key} changed during completion')
     state.bitset = None
-    bitset_word_count = int(words.size)
-    future = _d1_submit_publication(words=words, state=state)
+    if proven_empty:
+        runtime_telemetry().add('d1.proven_empty_views', 1)
+        future = _d1_submit_publication(words=None, state=state, proven_empty=True)
+    else:
+        future = _d1_submit_publication(words=words, state=state)
     result['_publication_future'] = future
     result['d1_bitset_words'] = int(bitset_word_count)
     result['d1_view_compute_seconds'] = max(0.0, time.perf_counter() - state.created_at)

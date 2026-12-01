@@ -1,4 +1,4 @@
-"""Bounded slab-major reuse of the unchanged OpenCV processing-t resize.
+"""Render requested lazy transverse gray8 crops using bounded native time taps.
 
 Only a lazy Transverse source with unchanged XY geometry opts in. Sampling
 uses the existing canonical global affine remap; no processing cube is built.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from .media import GRAY8_T_CROP_CONTROL_BYTES
 from .runtime import runtime_telemetry, runtime_telemetry_phase
 
 
@@ -35,35 +36,23 @@ def _cancel(cancel_event):
 @runtime_telemetry_phase('sam.transverse_cache.batch_render')
 def _render_batch(decoded, out_shape, requests, roi, affine, canvas_width, budget, cancel_event):
     from ._deps import cv2
+    from .media import _render_gray8_t_crop
     from .sam_canvas_rendering import _remap_global_affine_crop
     from . import geometry
     geometry.require_forward_sampling('cpu',geometry.DataRole.INTENSITY)
-    in_t=int(decoded.shape[0]);out_t=int(out_shape[0])
-    y0,x0,y1,x1=roi
-    frames=tuple(dict.fromkeys(frame for frame,_bbox in requests))
-    native_bytes=len(frames)*_pixels(roi)
-    planes=np.empty((len(frames),y1-y0,x1-x0),np.uint8)
-    # Keep the same CV resize height and identity pixel-column axis. Spatial
-    # chunk width changes allocation only; pixel arithmetic remains identical.
-    pixel_cap=min(32760,(budget-native_bytes)//max(1,in_t+out_t))
-    if pixel_cap<1:
+    y0, x0, y1, x1 = roi
+    frames = tuple(dict.fromkeys(frame for frame, _bbox in requests))
+    plane_bytes = _pixels(roi)
+    native_bytes = len(frames) * plane_bytes
+    resize_bytes = native_bytes + GRAY8_T_CROP_CONTROL_BYTES
+    if resize_bytes > budget:
         raise RuntimeError('SAM transverse batch exceeds admitted rendering workspace')
-    resize_calls=slab_bytes=0;peak=native_bytes
-    for column in range(x0,x1,pixel_cap):
-        column_stop=min(x1,column+pixel_cap)
-        row_count=max(1,pixel_cap//(column_stop-column))
-        for row in range(y0,y1,row_count):
-            _cancel(cancel_event)
-            row_stop=min(y1,row+row_count)
-            slab=np.ascontiguousarray(decoded[:,row:row_stop,column:column_stop],dtype=np.uint8)
-            resized=cv2.resize(slab.reshape(in_t,-1),(slab.shape[1]*slab.shape[2],out_t),
-                               interpolation=cv2.INTER_LINEAR)
-            peak=max(peak,native_bytes+slab.nbytes+resized.nbytes)
-            slab_bytes+=int(slab.nbytes);resize_calls+=1
-            for position,frame in enumerate(frames):
-                planes[position,row-y0:row_stop-y0,column-x0:column_stop-x0]=resized[frame].reshape(
-                    row_stop-row,column_stop-column)
-            del slab,resized
+    planes = np.empty((len(frames), y1-y0, x1-x0), np.uint8)
+    tap_bytes = 0
+    for frame, plane in zip(frames, planes, strict=True):
+        _cancel(cancel_event)
+        taps = _render_gray8_t_crop(decoded, int(out_shape[0]), frame, plane, bounds_yx=roi)
+        tap_bytes += taps * plane_bytes
     outputs=[];held_output_bytes=0;sampling_pixels=0
     matrix=cv2.invertAffineTransform(np.asarray(affine,dtype=np.float32).astype(np.float64))
     positions={frame:position for position,frame in enumerate(frames)}
@@ -80,16 +69,16 @@ def _render_batch(decoded, out_shape, requests, roi, affine, canvas_width, budge
         sampling_pixels+=stats.get('sampled_output_pixels',0)
         outputs.append((frame,bbox,image))
     del planes
-    counters=dict(batches=1,frames=len(requests),resize_calls=resize_calls,
-        decoded_slab_bytes=slab_bytes,native_prepared_pixels=native_bytes,
+    counters=dict(batches=1,frames=len(requests),resize_calls=len(frames),
+        decoded_slab_bytes=tap_bytes,native_prepared_pixels=native_bytes,
         canonical_sampled_pixels=sampling_pixels,output_bytes=held_output_bytes,
-        admitted_workspace_bytes=budget,peak_resize_workspace_bytes=peak)
+        admitted_workspace_bytes=budget,peak_resize_workspace_bytes=resize_bytes)
     telemetry=runtime_telemetry()
     for key,value in counters.items():
         if key not in ('admitted_workspace_bytes','peak_resize_workspace_bytes'):
             telemetry.add('sam.transverse_cache.'+key,value)
     telemetry.gauge('sam.transverse_cache.last_workspace_bytes',budget)
-    telemetry.gauge('sam.transverse_cache.last_resize_peak_bytes',peak)
+    telemetry.gauge('sam.transverse_cache.last_resize_peak_bytes',resize_bytes)
     return outputs,counters
 
 
@@ -98,8 +87,8 @@ def iter_transverse_crop_batches(decoded, out_shape, requests, *, affine, invers
     """Yield ordered crop batches or ``None`` for unchanged independent rendering.
 
     Native batch planes and all retained output crops each use at most a quarter
-    of the existing admitted cap. Slabs and canonical remap share the remaining
-    workspace. Disjoint ROI unions that increase resize work stay independent.
+    of the existing admitted cap. Each distinct T index reads its native taps
+    once. A batch must prepare fewer native pixels than independent crops.
     """
     requests=tuple((int(frame),tuple(map(int,bbox)))for frame,bbox in requests)
     budget=int(max_workspace_bytes);shape=tuple(map(int,out_shape))
@@ -124,9 +113,14 @@ def iter_transverse_crop_batches(decoded, out_shape, requests, *, affine, invers
             frames=len({frame for frame,_bbox in candidate})
             area=individual_area+_pixels(rois[cursor]);pixels=output_bytes+_pixels(requests[cursor][1])
             remap_row=max(min(int(canvas_width),bbox[3]-bbox[1]+32)*64 for _frame,bbox in candidate)
-            if (frames*_pixels(next_roi)>budget//4 or pixels>budget//4
-                    or len(candidate)>1 and _pixels(next_roi)>area
-                    or frames*_pixels(next_roi)+pixels+_pixels(next_roi)+remap_row>budget):
+            union_pixels = _pixels(next_roi)
+            native_pixels = frames * union_pixels
+            # Time-tap rendering visits the union once per distinct frame.
+            # Cross-frame unions cannot save work without repeated indices.
+            if (native_pixels > budget//4 or pixels > budget//4
+                    or len(candidate) > 1 and native_pixels >= area
+                    or native_pixels + GRAY8_T_CROP_CONTROL_BYTES > budget
+                    or native_pixels + pixels + union_pixels + remap_row > budget):
                 break
             selected=candidate;roi=next_roi;individual_area=area;output_bytes=pixels
         if len(selected)<2:

@@ -24,6 +24,8 @@ from setuptools import Extension, setup
 SUPPORTED_MACHINE = platform.machine().strip().lower() in {"x86_64", "amd64"}
 SUPPORTED_PLATFORM = sys.platform.startswith("linux") and SUPPORTED_MACHINE
 BACKENDS = ("qat", "qpl", "dsa")
+_LINUX_CORE_COMPILE_FLAGS = ["-g0", "-fvisibility=hidden"]
+_LINUX_CORE_LINK_FLAGS = ["-Wl,--strip-debug"]
 
 
 def _prepared_scheduler() -> Extension:
@@ -35,6 +37,9 @@ def _prepared_scheduler() -> Extension:
         compile_args = ["-std=c++17", "-pthread"]
         link_args = ["-pthread"]
         libraries = []
+        if sys.platform.startswith("linux"):
+            compile_args += _LINUX_CORE_COMPILE_FLAGS
+            link_args += _LINUX_CORE_LINK_FLAGS
     return Extension(
         "XTA._prepared_scheduler",
         sources=["native/prepared_scheduler.cpp"],
@@ -49,6 +54,15 @@ def _prepared_scheduler() -> Extension:
 def _cpu_kernels() -> Extension:
     recipe = runpy.run_path(str(Path(__file__).resolve().parent / "XTA" / "native_cpu_build.py"))
     source_sha256 = recipe["cpu_source_identity"]()
+    if sys.platform == "win32":
+        compile_args = ["/std:c++17", "/EHsc", "/fp:strict"]
+        link_args = []
+    else:
+        compile_args = ["-std=c++17", "-O3", "-fno-fast-math", "-ffp-contract=off", "-pthread"]
+        link_args = ["-pthread"]
+        if sys.platform.startswith("linux"):
+            compile_args += _LINUX_CORE_COMPILE_FLAGS
+            link_args += _LINUX_CORE_LINK_FLAGS
     return Extension(
         "_xta_cpu_kernels",
         sources=recipe["cpu_extension_sources"](),
@@ -59,11 +73,8 @@ def _cpu_kernels() -> Extension:
             *((f"XTA_CPU_DIGEST_{domain}", f'"{digest}"')
               for domain, digest in recipe["cpu_domain_identities"]().items()),
         ],
-        extra_compile_args=(
-            ["/std:c++17", "/EHsc", "/fp:strict"] if sys.platform == "win32" else
-            ["-std=c++17", "-O3", "-fno-fast-math", "-ffp-contract=off", "-pthread"]
-        ),
-        extra_link_args=[] if sys.platform == "win32" else ["-pthread"],
+        extra_compile_args=compile_args,
+        extra_link_args=link_args,
     )
 
 

@@ -2778,9 +2778,6 @@ def _interpolate_sam_view_volume_pass(
         "added_voxels": int(added), "bridge_component_count": 2,
         "sam_generated_runs": len(generated), "sam_selected_runs": len(selected),
         "sam_incomplete_runs": sum(not bool(run["complete"]) for run in generated),
-        "sam_guarded_rescue": _plain(receipt.get("guarded_rescue", {})),
-        "sam_guarded_rescued_groups": len(receipt.get("guarded_rescue", {}).get("rescued_group_ids", ())),
-        "sam_guarded_rescued_runs": len(receipt.get("guarded_rescue", {}).get("rescued_run_ids", ())),
         "skipped_by_min_radius": 0,
         "sam_mask_filter": _plain(receipt.get("mask_filter")),
         "sam_radius_filter_run_summaries": {

@@ -11,7 +11,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--artifacts-dir", type=Path,
-        help="Outside-checkout build directory (default: XTA_NATIVE_CPU_ARTIFACTS or user cache)",
+        help="Build cache (default: XTA_NATIVE_CPU_ARTIFACTS or build/native/native-cpu)",
     )
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parents[1]
