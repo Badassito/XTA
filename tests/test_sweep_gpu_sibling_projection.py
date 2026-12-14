@@ -615,6 +615,252 @@ def test_sibling_releases_a_lease_won_while_a_floor_request_arrived(pressured_co
     assert coordinator.snapshot()['overlap_leases'] == {}
 
 
+
+
+@pytest.fixture
+def spherical_sibling(monkeypatch, pressured_coordinator):
+    import sys
+    from XTA.spherical_geometry import build_spherical_view_infos
+    from XTA import spherical_projection_cuda
+
+    coordinator, torch = pressured_coordinator
+    torch.cuda.is_available = lambda: True
+    monkeypatch.setitem(sys.modules, 'torch', torch)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0,1')
+    monkeypatch.setenv('YOLO_TTA_GPU_BACKPROJECT', '1')
+    monkeypatch.setenv('YOLO_TTA_GPU_SPHERICAL_BACKPROJECT', '1')
+    monkeypatch.setenv('YOLO_TTA_NATIVE_PULL_GPU_UPLOAD_MIB', '1')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_RANK_GPU', '1')
+    monkeypatch.setenv('XTA_YOLO_SWEEP_RANK_GPU_WAIT_SECONDS', '60')
+    shape = (9, 12, 15)
+    view = build_spherical_view_infos(*shape, targets=('transverse',), min_radius=.7,
+                                      patch_size=7, tilted_views=())[0]
+    source = np.zeros((view.num_slices, 7, 7), np.uint8)
+    source[:, 3, 2:4] = 1
+    diagnostic = {}
+    events = []
+    clock = SimpleNamespace(now=0.0, after_sleep=lambda: None)
+
+    def sleep(seconds):
+        clock.now += seconds
+        events.append(('wait', seconds))
+        clock.after_sleep()
+
+    monkeypatch.setattr(sweep_projection_cuda, 'time', SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=sleep))
+
+    def project(*args, **options):
+        events.append(('projector', options))
+        return SimpleNamespace(max_block_depth=1, source_h2d_bytes=2 * view.num_slices,
+            source_layout='bbox_u8', geometry_bytes=80 + 48 * view.num_slices,
+            output_bounds=SimpleNamespace(z0=0, z1=shape[0], y0=0, y1=shape[1], x0=0, x1=shape[2]),
+            close=lambda: events.append(('close', None)))
+
+    monkeypatch.setattr(spherical_projection_cuda, 'SphericalCudaProjector', project)
+
+    def reader():
+        return sweep_projection_cuda.cuda_rank_projection_reader(source, view, shape, None,
+            level_count=1, source_max_rank=1, known_native_boxes=_boxes(source),
+            memory_bytes=16 * 1024**2, diagnostics=diagnostic)
+
+    return SimpleNamespace(reader=reader, diagnostic=diagnostic, events=events,
+        clock=clock, purpose=f'Spherical source projection {view.name} sibling ranks',
+        coordinator=coordinator, torch=torch)
+
+
+def test_spherical_sibling_retries_a_real_overlap_owner_and_keeps_inference_dispatch(spherical_sibling, monkeypatch):
+    case = spherical_sibling
+    leases = [case.coordinator.try_acquire_overlap_stage(case.torch,
+        f'Native source projection occupied-{i}', 4 * GIB) for i in range(2)]
+    assert all(lease is not None for lease in leases)
+    case.clock.after_sleep = leases[0].release
+    monkeypatch.setitem(sweep_projection_cuda._RANK_STAGE_STATE, 'timeouts', 1)
+    try:
+        with case.reader() as reader:
+            assert reader is not None
+            assert case.diagnostic['stage_attempts'] == 2
+            assert case.diagnostic['stage_reason'] == 'admitted_overlap'
+            assert case.coordinator.can_dispatch_inference(0)
+            assert case.coordinator.snapshot()['spherical_retirement_request_count'] == 0
+        assert [event for event, _ in case.events] == ['wait', 'projector', 'close']
+        assert case.events[1][1]['max_device_bytes'] == 4 * GIB
+        assert sweep_projection_cuda._RANK_STAGE_STATE['timeouts'] == 1
+        assert case.purpose not in case.coordinator.snapshot()['overlap_leases'].values()
+    finally:
+        for lease in leases:
+            lease.release()
+
+
+
+
+@pytest.mark.parametrize('quarantined', [False, True])
+def test_spherical_sibling_distinguishes_live_and_quarantined_residency(spherical_sibling, quarantined):
+    case = spherical_sibling
+    case.coordinator.set_pending_inference_backlog(False)
+    case.coordinator.set_inference_priority_active(False)
+    residents = []
+    try:
+        for device in range(2):
+            stage = case.coordinator.try_acquire_specific_stage(case.torch, device, 'SAM startup')
+            assert stage is not None
+            resident = stage.promote_residency()
+            residents.append(resident)
+            if quarantined:
+                resident.quarantine('synthetic fault')
+        case.coordinator.set_pending_inference_backlog(True)
+        case.clock.after_sleep = lambda: residents[0].release(residency_settled=True)
+        with case.reader() as reader:
+            assert (reader is None) == quarantined
+        if quarantined:
+            assert case.events == []
+            assert case.diagnostic['reason'] == 'overlap_unavailable'
+            assert case.diagnostic['stage_attempts'] == 1
+        else:
+            assert [event for event, _ in case.events] == ['wait', 'projector', 'close']
+            assert case.diagnostic['stage_reason'] == 'admitted_overlap'
+            assert case.diagnostic['stage_attempts'] == 2
+    finally:
+        for resident in residents:
+            resident.release(residency_settled=True)
+
+
+def test_spherical_sibling_caps_its_wait_and_keeps_floor_priority(spherical_sibling):
+    case = spherical_sibling
+    assert case.coordinator.begin_inference(0) and case.coordinator.begin_inference(1)
+    floor = 'Spherical source projection floor'
+    try:
+        assert case.coordinator.try_acquire_stage(case.torch, floor) is None
+        with case.reader() as reader:
+            assert reader is None
+        assert all(event == 'wait' for event, _ in case.events)
+        assert case.diagnostic['stage_attempts'] > 1
+        assert case.clock.now == pytest.approx(1.0)
+        assert case.diagnostic['stage_reason'] == 'spherical_wait_budget'
+        assert case.diagnostic['reason'] == case.diagnostic['stage_busy_reason'] == 'floor_retirement_pending'
+        state = case.coordinator.snapshot()
+        assert state['spherical_retirement_request_count'] == 1
+        assert state['overlap_leases'] == {}
+    finally:
+        case.coordinator.cancel_spherical_retirement_request(floor)
+        case.coordinator.finish_inference(0)
+        case.coordinator.finish_inference(1)
+
+
+@pytest.mark.parametrize('condition,reason', [
+    ('credit', 'overlap_device_credit'),
+    ('disabled', 'overlap_disabled'),
+    ('unavailable', 'cuda_device_unavailable'),
+    ('probe_error', 'cuda_memory_probe_failed'),
+])
+def test_spherical_sibling_capacity_and_runtime_failures_do_not_retry(
+        spherical_sibling, monkeypatch, condition, reason):
+    case = spherical_sibling
+
+    def failed_probe(_device):
+        raise RuntimeError('driver probe failed')
+
+    if condition == 'credit':
+        case.torch.cuda.mem_get_info = lambda _device: (2 * GIB, 80 * GIB)
+    elif condition == 'disabled':
+        monkeypatch.setenv('YOLO_TTA_GPU_PROJECTION_OVERLAP', '0')
+    elif condition == 'unavailable':
+        case.torch.cuda.is_available = lambda: False
+    else:
+        case.torch.cuda.mem_get_info = failed_probe
+    with case.reader() as reader:
+        assert reader is None
+    assert case.events == []
+    assert case.diagnostic['stage_attempts'] == 1
+    assert case.diagnostic['reason'] == reason
+    assert case.coordinator.snapshot()['spherical_retirement_request_count'] == 0
+
+
+def test_spherical_sibling_failed_idle_probe_does_not_register_or_cancel_floor_turn(spherical_sibling):
+    case = spherical_sibling
+    case.coordinator.set_pending_inference_backlog(False)
+    floor = 'Spherical source projection floor'
+
+    def backlog_arrives_during_probe(_device):
+        case.coordinator.set_pending_inference_backlog(True)
+        case.coordinator.can_attempt_source_projection(floor)
+        raise RuntimeError('driver probe failed')
+
+    case.torch.cuda.mem_get_info = backlog_arrives_during_probe
+    try:
+        with case.reader() as reader:
+            assert reader is None
+        assert case.events == []
+        assert case.diagnostic['reason'] == 'cuda_memory_probe_failed'
+        assert case.coordinator.floor_retirement_pending(case.purpose)
+        state = case.coordinator.snapshot()
+        assert state['spherical_retirement_request_count'] == 1
+        assert state['stage_leases'] == {}
+    finally:
+        case.coordinator.cancel_spherical_retirement_request(floor)
+
+
+
+
+def test_spherical_sibling_safe_startup_decline_releases_once_without_retry(spherical_sibling, monkeypatch):
+    from XTA import spherical_projection_cuda
+
+    case = spherical_sibling
+
+    def unavailable(*args, **options):
+        case.events.append(('projector', options))
+        raise spherical_projection_cuda.SphericalCudaProjectionUnavailable('preflight declined')
+
+    monkeypatch.setattr(spherical_projection_cuda, 'SphericalCudaProjector', unavailable)
+    with case.reader() as reader:
+        assert reader is None
+    assert [event for event, _ in case.events] == ['projector']
+    assert case.diagnostic['reason'] == 'spherical_projector_unavailable'
+    assert case.diagnostic['unavailable_code'] == 'SphericalCudaProjectionUnavailable'
+    assert case.diagnostic['stage_attempts'] == 1
+    assert case.coordinator.snapshot()['overlap_leases'] == {}
+
+
+def test_spherical_sibling_unsafe_startup_retains_lease_and_propagates(spherical_sibling, monkeypatch):
+    from XTA import spherical_projection_cuda
+
+    case = spherical_sibling
+    owner = object()
+    unsafe = spherical_projection_cuda.SphericalCudaProjectionUnsafeFailure('unsettled', owner)
+
+    def fail(*args, **options):
+        raise unsafe
+
+    monkeypatch.setattr(spherical_projection_cuda, 'SphericalCudaProjector', fail)
+    try:
+        with pytest.raises(spherical_projection_cuda.SphericalCudaProjectionUnsafeFailure) as error:
+            with case.reader():
+                pytest.fail('An unfenced stage must not yield a CPU fallback')
+        assert error.value is unsafe and error.value.projector is owner
+        assert case.coordinator.snapshot()['overlap_leases'] == {0: case.purpose}
+        assert case.events == []
+    finally:
+        if getattr(unsafe, 'stage_lease', None) is not None:
+            unsafe.stage_lease.release()
+
+
+def test_spherical_sibling_gpu_mode_off_preserves_single_legacy_attempt(spherical_sibling, monkeypatch):
+    from XTA import spherical_projection
+
+    case = spherical_sibling
+    seen = []
+    monkeypatch.setenv('XTA_YOLO_SWEEP_RANK_GPU', '0')
+
+    def legacy(*args, **options):
+        assert 'acquire_lease' not in options and 'retry_state' not in options
+        seen.append(options['purpose'])
+        return None
+
+    monkeypatch.setattr(spherical_projection, '_try_spherical_cuda_stage', legacy)
+    with case.reader() as reader:
+        assert reader is None
+    assert seen == [case.purpose]
+    assert case.events == []
+
 def test_kill_switch_restores_the_sparse_native_decline(tmp_path, monkeypatch):
     monkeypatch.setenv('XTA_YOLO_SWEEP_RANK_GPU', '0')
     monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')

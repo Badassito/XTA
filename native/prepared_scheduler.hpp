@@ -800,9 +800,16 @@ public:
         StateLock lock(mutex_);
         healthy();
         auto &p = parent(id);
-        require(!p.tile_result && p.published && !p.retired && p.generation == generation &&
+        require(p.published && !p.retired && p.generation == generation &&
                 remaining >= 0 && remaining <= p.bytes && (remaining < p.bytes || p.file_result_bytes),
                 "invalid parent component retirement receipt");
+        if (p.tile_result) {
+            require(!p.unread_finals && remaining > 0, "invalid partial tile retirement receipt");
+            tile_used_ -= p.bytes - remaining;
+            p.bytes = remaining;
+            wake();
+            return;
+        }
         require(!p.file_result_bytes || (p.postprocess_adopted && !p.unread_finals),
                 "file-result retirement requires the completed science receipt");
         used_ -= p.bytes - remaining;

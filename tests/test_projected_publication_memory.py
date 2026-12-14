@@ -115,7 +115,222 @@ def test_parent_only_plan_can_admit_without_any_radial_tasks(tmp_path, monkeypat
         worker_count=0, publication_pending=0, unpack_bytes=0,
         projected_parent_outputs=[spec])
     assert len(plan['parent_outputs']) == len(fake_memfd_planner) == 1
-    assert plan['reserved_bytes'] == 5 * 7 * 2
+    assert plan['parent_outputs'][0]['payload_limit'] == 5 * 7 * 2
+    assert plan['reserved_bytes'] == plan['parent_reserved_bytes'] == mmap.PAGESIZE
+    assert plan['reuse_reserve_bytes'] == 0
+
+
+def _plan_payloads(tmp_path, monkeypatch, sizes, cap, **options):
+    monkeypatch.setattr(memory, 'publication_ram_headroom', lambda: 100 * GIB)
+    monkeypatch.setattr(memory, 'workspace_anon_cap_bytes', lambda: cap)
+    specs = [dict(key=('model', str(i)), path=tmp_path / str(i), shape=(1, n, 8))
+             for i, n in enumerate(sizes)]
+    return memory.plan_native_publication_memory([], worker_count=0, publication_pending=0,
+        unpack_bytes=0, projected_parent_outputs=specs, **options)
+
+
+def test_grants_round_each_backing_and_never_lend_a_partial_page(
+        tmp_path, monkeypatch, fake_memfd_planner):
+    page = mmap.PAGESIZE
+    plan = _plan_payloads(tmp_path, monkeypatch, [page + 1] * 2, 4 * page - 1)
+    assert plan['grants'] == [2 * page, 0]
+    assert plan['reuse_reserve_bytes'] == page
+    assert plan['reserved_bytes'] == 3 * page
+    fd, = fake_memfd_planner
+    os.write(fd, b'x' * (page + 1))
+    ledger = plan['ledger']
+    assert ledger.seal(('model', '0')) == 0
+    assert ledger.claim(('model', '1')) is None
+    assert ledger.available == page
+
+
+@pytest.mark.parametrize('limit_delta', [-1, 0])
+def test_initial_remainder_and_sealed_growth_combine_once(
+        tmp_path, monkeypatch, fake_memfd_planner, limit_delta):
+    page = mmap.PAGESIZE
+    limit = 2 * page + limit_delta
+    plan = _plan_payloads(tmp_path, monkeypatch, [limit] * 3, 3 * page)
+    assert plan['grants'] == [2 * page, 0, 0]
+    assert plan['reserved_bytes'] == plan['parent_reserved_bytes'] + plan['reuse_reserve_bytes'] == 3 * page
+    ledger = plan['ledger']
+    assert ledger.available == page
+    fd, = fake_memfd_planner
+    os.write(fd, b'x' * (page - 1))
+    with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as reader:
+        assert ledger.seal(('model', '0')) == page
+        assert ledger.seal(('model', '0')) == 0
+        assert ledger.available == 2 * page
+        assert ledger.claim(('model', '1'))['payload_limit'] == limit
+        os.write(fake_memfd_planner[1], b'y' * limit)
+        assert ledger.available == 0
+        assert ledger.claim(('model', '2')) is None
+        assert reader[:] == b'x' * (page - 1)
+
+
+def test_tile_journal_gets_remainder_but_sealed_pages_can_still_be_reused(
+        tmp_path, monkeypatch, fake_memfd_planner):
+    from XTA.tile_pipeline import tile_result_headroom
+    page = mmap.PAGESIZE
+    plan = _plan_payloads(tmp_path, monkeypatch, [2 * page - 1] * 2, 3 * page,
+                          reserve_remainder=False)
+    assert plan['reuse_reserve_bytes'] == 0
+    assert plan['reserved_bytes'] == 2 * page
+    assert tile_result_headroom(3 * page, shared_reserve=0, transient_reserve=0,
+        policy_non_tile_reserve=0, retained_publication=plan['reserved_bytes']) == page
+    ledger = plan['ledger']
+    assert ledger.seal(('model', '0')) == 2 * page
+    assert ledger.claim(('model', '1'))['payload_limit'] == 2 * page - 1
+    assert ledger.available == 0
+
+
+def test_no_remainder_for_unreachable_or_descriptor_limited_layers(
+        tmp_path, monkeypatch, fake_memfd_planner):
+    page = mmap.PAGESIZE
+    plan = _plan_payloads(tmp_path, monkeypatch, [page, 4 * page], 3 * page)
+    assert not plan['ledger'].waiting
+    assert plan['reserved_bytes'] == page
+    runtime.release_memfd_owners_under(tmp_path)
+    monkeypatch.setattr(sys.modules['resource'], 'getrlimit', lambda _: (66, 66))
+    plan = _plan_payloads(tmp_path, monkeypatch, [page, page], 3 * page)
+    assert not plan['ledger'].waiting
+    assert plan['reserved_bytes'] == page
+    assert plan['reuse_reserve_bytes'] == 0
+
+
+def test_failed_fd_neither_reserves_entire_pool_nor_spends_credit_twice(
+        tmp_path, monkeypatch, fake_memfd_planner):
+    page = mmap.PAGESIZE
+    create = memory.os.memfd_create
+    with mock.patch.object(memory.os, 'memfd_create',
+                           side_effect=[create(), OSError('fd unavailable'), OSError('fd unavailable')]):
+        plan = _plan_payloads(tmp_path, monkeypatch, [page, page + 1, page], 100 * page)
+    ledger = plan['ledger']
+    assert plan['reserved_bytes'] == 3 * page
+    assert ledger.available == plan['reuse_reserve_bytes'] == 2 * page
+    with mock.patch.object(memory.os, 'memfd_create', side_effect=OSError('fd unavailable')):
+        assert ledger.claim(('model', '1')) is None
+    assert ledger.available == 2 * page
+    assert ledger.claim(('model', '1')) is None
+    assert ledger.claim(('model', '2'))['payload_limit'] == page
+    assert ledger.available == page
+
+
+def test_exact_payload_limit_still_rejects_growth_within_same_page(
+        tmp_path, monkeypatch, fake_memfd_planner):
+    page = mmap.PAGESIZE
+    plan = _plan_payloads(tmp_path, monkeypatch, [page + 1] * 2, 3 * page)
+    ledger = plan['ledger']
+    os.write(fake_memfd_planner[0], b'x' * (page + 2))
+    with pytest.raises(RuntimeError, match='exceeds its retained payload grant'):
+        ledger.seal(('model', '0'))
+    assert ledger.available == page
+    assert ledger.claim(('model', '1')) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith('linux') or not hasattr(os, 'memfd_create'),
+                    reason='Kernel memfd integration requires Linux')
+def test_real_memfd_reused_credit_preserves_live_reader(tmp_path, monkeypatch):
+    page = mmap.PAGESIZE
+    monkeypatch.setenv('YOLO_TTA_MEMFD_WORKSPACES', '1')
+    monkeypatch.setattr(memory, 'scratch_dir_is_memory_backed', lambda: False)
+    try:
+        plan = _plan_payloads(tmp_path, monkeypatch, [2 * page - 1] * 2, 3 * page)
+        ledger = plan['ledger']
+        first, = plan['parent_outputs']
+        with open(first['payload_backing'], 'wb') as output:
+            output.write(b'a' * (page - 1))
+        with open(first['payload_backing'], 'rb') as reader:
+            assert ledger.seal(first['key']) == page
+            second = ledger.claim(('model', '1'))
+            with open(second['payload_backing'], 'wb') as output:
+                output.write(b'b' * second['payload_limit'])
+            assert ledger.available == 0
+            assert ledger.seal(second['key']) == 0
+            assert runtime.release_memfd_owners_under(tmp_path) == 2
+            assert reader.read() == b'a' * (page - 1)
+    finally:
+        runtime.release_memfd_owners_under(tmp_path)
+
+
+def test_sealed_parent_funds_later_radial_while_reader_holds_original(tmp_path, monkeypatch,
+                                                                    fake_memfd_planner):
+    page = mmap.PAGESIZE
+    parent = dict(key=('model', 'first'), path=str(tmp_path / 'first'), shape=(1, 4, page * 8))
+    radial = dict(projection_contract='radial_native_pull_v1', result_mode='d1_owner',
+        model_name='model', view=SimpleNamespace(name='later'),
+        d1_store_dir=str(tmp_path / 'later'), d1_output_shape=(1, 3, page * 8))
+    monkeypatch.setattr(memory, 'publication_ram_headroom', lambda: 100 * GIB)
+    monkeypatch.setattr(memory, 'workspace_anon_cap_bytes', lambda: 4 * page)
+    plan = memory.plan_native_publication_memory([radial], worker_count=0,
+        publication_pending=0, unpack_bytes=0, projected_parent_outputs=[parent])
+    grants = plan['ledger']
+    assert plan['grants'] == [4 * page, 0]
+    fd, = fake_memfd_planner
+    os.write(fd, b'original')
+    with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as reader:
+        assert grants.available == 0
+        with pytest.raises(RuntimeError, match='unexpected store'):
+            grants.seal(parent['key'], path=tmp_path / 'wrong')
+        assert grants.available == 0
+        assert grants.seal(parent['key']) == 3 * page
+        assert grants.seal(parent['key']) == 0
+        recovered = grants.claim(('model', 'later'))
+        assert recovered['payload_limit'] == 3 * page
+        assert radial['d1_memory_payload_path'] == recovered['payload_backing']
+        assert grants.available == 0 and grants.claim(('model', 'later')) is None
+        os.write(fake_memfd_planner[1], b'later')
+        assert reader[:] == b'original'
+
+
+def test_missing_or_replaced_backing_cannot_return_a_grant(tmp_path, monkeypatch, fake_memfd_planner):
+    page = mmap.PAGESIZE
+    projected = [dict(key=('model', name), path=str(tmp_path / name), shape=(1, 1, 8 * page))
+                 for name in ('removed', 'replaced', 'waiting')]
+    monkeypatch.setattr(memory, 'publication_ram_headroom', lambda: 100 * GIB)
+    monkeypatch.setattr(memory, 'workspace_anon_cap_bytes', lambda: 2 * page)
+    ledger = memory.plan_native_publication_memory([], worker_count=0,
+        publication_pending=0, unpack_bytes=0, projected_parent_outputs=projected)['ledger']
+    replacement_key = str(Path(projected[1]['path']) / 'chunks.bin')
+    # Keep the same FD, inode and description while simulating the registry
+    # state after an FD-number reuse for the same file.
+    with runtime._MEMFD_OWNER_LOCK:
+        original = runtime._MEMFD_OWNERS[replacement_key]
+        replacement = tuple(list(original))
+        assert replacement == original and replacement is not original
+        runtime._MEMFD_OWNERS[replacement_key] = replacement
+    runtime.release_memfd_owners_under(projected[0]['path'])
+    assert ledger.seal(projected[0]['key']) == ledger.seal(projected[1]['key']) == 0
+    assert ledger.claim(projected[2]['key']) is None
+
+
+@pytest.mark.parametrize('first_sealed', (False, True))
+def test_pending_radial_carries_recovered_grant_only_at_dispatch(tmp_path, monkeypatch,
+                                                                fake_memfd_planner, first_sealed):
+    from tests.native_detector_test_support import DetectorRun, detector_view
+    from tests.native_scheduler_cases import detector_task, finish_actor
+    page = mmap.PAGESIZE
+    parent = dict(key=('model', 'parent'), path=str(tmp_path / 'parent'), shape=(1, 1, page * 8))
+    view = detector_view(name='later', family='radial', num_slices=2)
+    radial = [detector_task(i, view=view, start=i, mode='d1_owner',
+        d1_store_dir=str(tmp_path / 'radial'), d1_output_shape=(1, 1, page * 8),
+        projection_contract='radial_native_pull_v1') for i in range(2)]
+    monkeypatch.setattr(memory, 'publication_ram_headroom', lambda: 100 * GIB)
+    monkeypatch.setattr(memory, 'workspace_anon_cap_bytes', lambda: page)
+    ledger = memory.plan_native_publication_memory(radial, worker_count=0,
+        publication_pending=0, unpack_bytes=0, projected_parent_outputs=[parent])['ledger']
+    with DetectorRun(tmp_path) as run:
+        actor = run.worker(0)
+        run.scheduler.publication_grants = ledger
+        run.start_transport()
+        run.declare(*radial)
+        if first_sealed:
+            assert ledger.seal(parent['key']) == page
+        run.drain_until(lambda: run.native.snapshot()['dispatched'] == 1)
+        for _ in radial:
+            command = run.take(0)
+            assert command.get('d1_memory_payload_limit', 0) == (page if first_sealed else 0)
+            finish_actor(actor, command)
+        run.drain_until(lambda: len(run.results) == 2)
 
 
 def test_160591_budget_funds_all_heavy_parent_outputs_before_radial(tmp_path, monkeypatch, fake_memfd_planner):
@@ -136,8 +351,11 @@ def test_160591_budget_funds_all_heavy_parent_outputs_before_radial(tmp_path, mo
         output_reserve_bytes=reserve - base, projected_parent_outputs=parents)
     one = shape[0] * shape[1] * ((shape[2] + 7) // 8)
     assert plan['parent_admitted_count'] == 27
-    assert plan['parent_reserved_bytes'] == 27 * one
-    assert plan['radial_admitted_count'] == int(plan['budget_bytes'] // one) - 27
+    rounded = ((one + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
+    assert plan['parent_reserved_bytes'] == 27 * rounded
+    assert plan['radial_admitted_count'] == int(plan['budget_bytes'] // rounded) - 27
+    assert plan['radial_reserved_bytes'] == plan['radial_admitted_count'] * rounded
+    assert plan['reserved_bytes'] == sum(plan['grants']) + plan['reuse_reserve_bytes']
     assert 120 <= plan['radial_admitted_count'] <= 125
     assert plan['reserved_bytes'] <= plan['budget_bytes']
     assert len(fake_memfd_planner) == plan['parent_admitted_count'] + plan['radial_admitted_count']

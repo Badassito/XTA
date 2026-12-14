@@ -575,7 +575,8 @@ def test_preview_archives_merge_without_nrrds_or_native_video(harness, monkeypat
         platform_imports.setattr(subprocess, 'Popen', _POPEN)
         from XTA.native_review_store import NativeReviewStore
         from XTA.outputs import resolve_save_grids
-        from XTA.review_archive import ReviewLayer, write_review_archive
+        from XTA.review_archive import _metadata
+        from XTA.review_layer_sources import stage_review_volume, write_review_contribution
 
     monkeypatch.delitem(sys.modules, 'XTA.sweep_publication')
     importlib.import_module('XTA.sweep_publication')
@@ -608,17 +609,20 @@ def test_preview_archives_merge_without_nrrds_or_native_video(harness, monkeypat
         video.write_bytes(bytes(video_shape[0] * ((video_shape[1] * video_shape[2] + 7) // 8)))
         receipt['confidence_sweep']['heatmap_inputs']['grids'] = {video_grid: list(video_shape)}
         receipt['confidence_sweep']['xtareview_grids'] = [archive_grid]
-        run_path.write_text(json.dumps(receipt), encoding='utf-8')
         shape = native_shape if wrong_shape else archive_spec.output_shape_t_y_x
         mask = np.zeros(shape, dtype=np.uint8)
         mask[0, int(cutoff == 75), 0] = 1
-        destination = Path(env[sweep.SWEEP_XTAREVIEW_STAGE_ENV]) / f'conf_{cutoff:03d}' / f'{archive_grid}.xtareview'
-        write_review_archive(destination, review_id=f'branch{cutoff}', grid_id=archive_grid,
-                             shape_tyx=shape, native_shape_tyx=native_shape, geometry=geometry,
-                             cutoffs_cent=(cutoff,), layers=[ReviewLayer(
-                                 {'logical_id': 'global', 'role': 'global', 'cutoff_cent': cutoff},
-                                 lambda z0, z1: mask[z0:z1],
-                             )])
+        stage = Path(env[sweep.SWEEP_XTAREVIEW_STAGE_ENV]) / f'conf_{cutoff:03d}'
+        path = stage / '.layers' / archive_grid / 'global.cvol'
+        stage_review_volume(path, mask)
+        metadata = _metadata(f'branch{cutoff}', archive_grid, shape, native_shape, geometry, (cutoff,), None,
+                             (32, 64, 64), {'confidence_threshold_exact': cutoff / 100}, None)
+        entry = dict(filename='global', source='global', stage='final_output_after_all_postprocessing',
+                     model_name='model', layer_key='global', suffix='global', segment_color_rgb=[1, 0, 0])
+        seal = write_review_contribution(stage / f'{archive_grid}.contribution.json', entries=[entry],
+                                         paths=[path], metadata=metadata)
+        receipt['confidence_sweep']['xtareview_seals'] = {archive_grid: seal}
+        run_path.write_text(json.dumps(receipt), encoding='utf-8')
         return returncode
 
     from XTA import sweep_heatmaps

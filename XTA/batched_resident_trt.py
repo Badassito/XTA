@@ -228,6 +228,7 @@ class _ForwardSlot:
         self.infer_done = torch.cuda.Event(blocking=False)
         self.read_done = torch.cuda.Event(blocking=False)
         self.read_pending = False
+        self.unfenced_reader = None
         self.rows = 0
         self.outputs = ()
         self.inputs = ()
@@ -458,6 +459,11 @@ class _BatchedForwardExecutor:
         self.drain_tail()
         for slot in self.slots:
             slot.stream.synchronize()
+            if slot.unfenced_reader is not None:
+                # Event recording itself can fail after kernels were submitted.
+                # Keep the reader and bindings until that stream is known idle.
+                slot.unfenced_reader.synchronize()
+                slot.unfenced_reader = None
             if slot.read_pending:
                 slot.read_done.synchronize()
                 slot.read_pending = False
@@ -610,6 +616,19 @@ def try_batched_resident_trt(predictor, source, cfg):
     return executor
 
 
+class PrivateSlotOutputs(tuple):
+    """Views of a private TRT slot, readable on one stream until iteration resumes."""
+
+    def __new__(cls, outputs, torch, reader_stream):
+        values = super().__new__(cls, outputs)
+        values.torch = torch
+        values.reader_stream = reader_stream
+        return values
+
+    def reader_context(self):
+        return self.torch.cuda.stream(self.reader_stream)
+
+
 def batched_resident_trt_outputs(executor, predictor, source):
     """Yield decoder-ready batches while owning the alternate CUDA binding slot."""
     from .backprojection import _ResidentTensorRTRingFatalError
@@ -631,14 +650,16 @@ def batched_resident_trt_outputs(executor, predictor, source):
     def retire(slot, tensor, observed_rows, rendered_rows):
         stream = torch.cuda.current_stream(executor.device)
         stream.wait_event(slot.infer_done)
+        slot.unfenced_reader = stream
         try:
-            output = tuple(value[:observed_rows] for value in slot.outputs)
+            output = PrivateSlotOutputs((value[:observed_rows] for value in slot.outputs), torch, stream)
             yield tensor[:observed_rows], output, rendered_rows
         finally:
             # On a generator error/close the partially consumed decoder may
             # already have issued kernels reading these bindings.
             slot.read_done.record(stream)
             slot.read_pending = True
+            slot.unfenced_reader = None
 
     try:
         _mark_native_fanout_consumed(source)

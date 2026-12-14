@@ -70,9 +70,17 @@ def _xta_native_review_support():
         if exc.name not in ("XTA", "XTA.slicer_native_window"):
             raise
         raise RuntimeError(
-            "Native-window review requires the XTA toolbar support modules. "
-            "Load the toolbar from the current XTA checkout or use the portable "
-            "Slicer ZIP described in docs/native_window_review.md."
+            "The XTA toolbar cannot find its review support package "
+            "(XTA.slicer_native_window). Copying xta_slicerrc.py into .slicerrc.py "
+            "or loading it with exec(open(...).read()) does not make the support "
+            "modules available. In Slicer's Python console, load the installer "
+            "from your XTA checkout (replace the example path):\n\n"
+            "import sys\n"
+            "sys.path.insert(0, r\"/path/to/XTA/tools/slicer\")\n"
+            "from xta_toolbar_startup import install\n"
+            "install()\n\n"
+            "For another workstation, use the complete portable Slicer ZIP "
+            "described in docs/native_window_review.md."
         ) from exc
 
 
@@ -9554,7 +9562,10 @@ class _XTAImportProgress:
             slicer.util.showStatusMessage(text)
 
     def cancelled(self):
-        return bool(self.dialog is not None and self.dialog.wasCanceled())
+        if self.dialog is None:
+            return False
+        cancelled = self.dialog.wasCanceled
+        return bool(cancelled() if callable(cancelled) else cancelled)
 
     def close(self):
         dialog, self.dialog = self.dialog, None
@@ -9760,6 +9771,12 @@ class XTAStoreReview:
         layer = self.store.layers[lid]
         node = self.node_for(lid)
         segmentation = node.GetSegmentation()
+        # Even resizing the source labelmap can invalidate its derived mesh.
+        # Open reviews always own a Global surface; initial import creates it
+        # after the first write and edit-log replay, before binding the display.
+        closed = slicer.vtkSegmentationConverter.GetSegmentationClosedSurfaceRepresentationName()
+        refresh_global_surface = lid == self.global_lid and (
+            self.display is not None or segmentation.ContainsRepresentation(closed))
         segment = segmentation.GetSegment(lid)
         if segment is None:
             segment = self._recreate_segment(lid)
@@ -9799,7 +9816,12 @@ class XTAStoreReview:
             else:
                 target[...] = layer.mask(k, source)
         image = segment.GetRepresentation(name)
+        # NumPy writes bypass VTK's scalar-range cache. Invalidate it before
+        # converting again, including transitions from an empty cutoff.
+        image.GetPointData().GetScalars().Modified()
         image.Modified()
+        if refresh_global_surface and not node.CreateClosedSurfaceRepresentation():
+            raise RuntimeError(f'Could not refresh the 3D surface of "{node.GetName()}".')
         self.labelmap_mtimes[lid] = image.GetMTime()
         if clear is not None:
             return np.minimum(clear[0], lo), np.maximum(clear[1], hi)

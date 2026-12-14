@@ -12,11 +12,58 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from weakref import ref
 
 import numpy as np
 
 from .native_cpu import kernels
 from .projection_coverage_cpu import _encoded_record_bytes
+
+
+class TerminalMaskPackingSupport:
+    """Track proved slice support for a newly allocated direct-union mask."""
+
+    def __init__(self, volume):
+        self._owner = ref(volume)
+        self._shape = volume.shape
+        self._bounds = np.full((volume.shape[0], 4), -1, dtype=np.int64)
+        self._seen = np.zeros(volume.shape[0], dtype=bool)
+        self._valid = True
+
+    def record(self, volume, first, count, metadata):
+        """Record one completed task extent, or mark its windows unproved."""
+        if self._owner() is not volume or first < 0 or count <= 0 or first + count > self._shape[0]:
+            self._valid = False
+            return
+        region = slice(first, first + count)
+        bounds = self._bounds[region]
+        overlap = self._seen[region].copy()
+        self._seen[region] = True
+        bounds[:] = -1
+        if not isinstance(metadata, dict):
+            return
+        present = metadata.get('slice_any')
+        boxes = metadata.get('slice_bboxes')
+        if (not isinstance(present, np.ndarray) or present.dtype != np.bool_ or present.shape != (count,)
+                or not isinstance(boxes, np.ndarray) or boxes.dtype != np.int64 or boxes.shape != (count, 4)):
+            return
+        _, height, width = self._shape
+        y0, y1, x0, x1 = boxes.T
+        active = (present & (y0 >= 0) & (y0 < y1) & (y1 <= height)
+                  & (x0 >= 0) & (x0 < x1) & (x1 <= width))
+        empty = ~present & np.all(boxes == 0, axis=1)
+        usable = (active | empty) & ~overlap
+        bounds[usable] = boxes[usable]
+
+    def invalidate_slice(self, index):
+        """A wrapped padding write can add foreground outside the task bounds."""
+        self._seen[index] = True
+        self._bounds[index] = -1
+
+    def for_volume(self, volume):
+        if self._valid and self._owner() is volume and np.any(self._bounds[:, 0] >= 0):
+            return self._bounds
+        return None
 
 
 def terminal_native_source_packing_eligible(view, *, native_bytes, retire_dense,
@@ -37,7 +84,7 @@ def terminal_native_source_packing_eligible(view, *, native_bytes, retire_dense,
         and int(extrapolate) <= 0)
 
 
-def pack_terminal_native_source(volume, store_dir, *, desc):
+def pack_terminal_native_source(volume, store_dir, *, desc, support=None):
     """Seal cropped row bits, using physical-headroom guarded memfd storage.
 
     Source admission is retained throughout packing. The caller can then return
@@ -91,6 +138,16 @@ def pack_terminal_native_source(volume, store_dir, *, desc):
     block_count = (min(MAX_DENSE_PACKED_BLOCK_SLICES, shape[0],
                        DENSE_PACKED_PAYLOAD_BYTES // max(1, packed_plane_bound))
                    if block_encoder else 1)
+    support_bounds = support.for_volume(volume) if block_encoder and support is not None else None
+    cropped_scan_slices = 0
+    scanned_pixels = shape[0] * shape[1] * shape[2]
+    if support_bounds is not None:
+        y0, y1, x0, x1 = support_bounds.T
+        crop_pixels = (y1 - y0) * (x1 - x0)
+        plane_pixels = shape[1] * shape[2]
+        cropped = (y0 >= 0) & (crop_pixels < plane_pixels)
+        cropped_scan_slices = int(np.count_nonzero(cropped))
+        scanned_pixels -= int(np.sum(plane_pixels - crop_pixels[cropped]))
     payload_slot = None
     complete = False
     completed_frames = 0
@@ -104,6 +161,8 @@ def pack_terminal_native_source(volume, store_dir, *, desc):
             timing_contract='xta.native_source_pack_timing/2',
             backend='nogil_u8_blocks' if block_encoder else 'bounded_row_slabs',
             block_slices=block_count, encode_seconds=encode_seconds, writer_seconds=writer_seconds,
+            cropped_scan_slices=cropped_scan_slices,
+            scan_pixels=scanned_pixels if block_encoder else None,
             ram_probe_seconds=ram_probe_seconds, ram_probe_calls=ram_probe_calls,
             progress_seconds=progress_seconds, progress_calls=progress_calls,
             setup_seconds=setup_seconds, imports_seconds=imports_seconds,
@@ -147,7 +206,8 @@ def pack_terminal_native_source(volume, store_dir, *, desc):
             if block_encoder:
                 phase_started = time.perf_counter()
                 fields, payload = encode_dense_fields(volume, z, count,
-                    payload_buffer=payload_slot)
+                    payload_buffer=payload_slot, certified_support=(
+                        support_bounds[z:z + count] if support_bounds is not None else None))
                 encode_seconds += time.perf_counter() - phase_started
                 phase_started = time.perf_counter()
                 writer.consume_encoded_fields(z, fields, payload, packed=True)
@@ -174,6 +234,8 @@ def pack_terminal_native_source(volume, store_dir, *, desc):
             packing_block_slices=block_count,
             packing_payload_workspace_bytes=0 if payload_slot is None else payload_slot.nbytes,
             packing_control_workspace_bytes=DENSE_PACKED_CONTROL_BYTES if block_encoder else 0,
+            packing_cropped_scan_slices=cropped_scan_slices,
+            packing_scan_pixels=scanned_pixels if block_encoder else None,
             packing_encode_seconds=encode_seconds, packing_writer_seconds=writer_seconds)
         complete = True
         final_timing(progress('complete'))

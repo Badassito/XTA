@@ -13,7 +13,8 @@ import queue
 import re
 import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
@@ -57,7 +58,7 @@ def _require_bin(name: str) -> None:
 
 
 
-def probe_image_dimensions(path: Path) -> Tuple[int, int]:
+def probe_image_dimensions(path: Path, *, metadata_only: bool = False) -> Tuple[int, int]:
     if shutil.which("ffprobe") is not None:
         try:
             proc = subprocess.run(
@@ -76,6 +77,12 @@ def probe_image_dimensions(path: Path) -> Tuple[int, int]:
             return int(height_text), int(width_text)
         except Exception:
             pass
+    if metadata_only:
+        # Image.open reads a header lazily. Admission must never start a
+        # full raster decode just to decide whether that decode can run.
+        from PIL import Image
+        with Image.open(path) as header:
+            return int(header.height), int(header.width)
     gray = _read_gray_image_opencv(path)
     return int(gray.shape[0]), int(gray.shape[1])
 
@@ -89,6 +96,7 @@ def parallel_for_indices(
     desc: str,
     show_progress: bool = True,
     worker_cpu_order: Sequence[int] = (),
+    chunk_size: int = 1,
 ) -> None:
     total = max(0, int(count))
     if total <= 0:
@@ -109,16 +117,30 @@ def parallel_for_indices(
         if affinity_values:
             bind_current_thread_to_cpus((affinity_queue.get(),))
 
+    chunk = max(1, int(chunk_size))
+    def run_chunk(start):
+        stop = min(start + chunk, total)
+        for index in range(start, stop):
+            func(index)
+        return stop - start
+
     with ThreadPoolExecutor(max_workers=nworkers, initializer=_initializer) as executor:
-        futures = [executor.submit(func, int(i)) for i in range(total)]
-        if show_progress:
-            with tqdm(total=total, desc=desc) as pbar:
-                for fut in as_completed(futures):
-                    fut.result()
-                    pbar.update(1)
-        else:
-            for fut in as_completed(futures):
-                fut.result()
+        with (tqdm(total=total, desc=desc) if show_progress else nullcontext()) as progress:
+            pending = set()
+            next_index = 0
+            try:
+                while next_index < total or pending:
+                    while next_index < total and len(pending) < 2 * nworkers:
+                        pending.add(executor.submit(run_chunk, next_index))
+                        next_index += chunk
+                    completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    count_done = sum(future.result() for future in completed)
+                    if progress is not None:
+                        progress.update(count_done)
+                    completed.clear()
+            finally:
+                for future in pending:
+                    future.cancel()
 
 
 
@@ -432,10 +454,6 @@ def _decode_jpeg_sequence_nvimgcodec(
     if not device_ids:
         raise RuntimeError("nvJPEG input decoding requested but no CUDA-visible GPU was discovered")
     batch = max(1, int(batch_size))
-    batches = [list(range(start, min(len(images), start + batch))) for start in range(0, len(images), batch)]
-    per_device: List[List[List[int]]] = [[] for _ in device_ids]
-    for batch_index, indices in enumerate(batches):
-        per_device[batch_index % len(device_ids)].append(indices)
 
     def _decode_device(slot: int) -> None:
         cpus = tuple(int(x) for x in (cpu_sets[slot] if slot < len(cpu_sets) else ()))
@@ -448,7 +466,8 @@ def _decode_jpeg_sequence_nvimgcodec(
             batch_size=batch,
         )
         params = _nvimgcodec_gray_params(nvimgcodec)
-        for indices in per_device[slot]:
+        for start in range(slot * batch, len(images), len(device_ids) * batch):
+            indices = range(start, min(start + batch, len(images)))
             paths = [str(images[i]) for i in indices]
             decoded = decoder.read(paths, params=params)
             arrays = _decoded_nvimgcodec_batch_to_arrays(decoded, len(indices))
@@ -461,7 +480,8 @@ def _decode_jpeg_sequence_nvimgcodec(
                 volume[frame_index] = gray
 
     with ThreadPoolExecutor(max_workers=len(device_ids), thread_name_prefix="nvjpeg-decode") as executor:
-        futures = [executor.submit(_decode_device, slot) for slot in range(len(device_ids)) if per_device[slot]]
+        futures = [executor.submit(_decode_device, slot)
+                   for slot in range(len(device_ids)) if slot * batch < len(images)]
         for future in futures:
             future.result()
 
@@ -487,16 +507,14 @@ def load_image_sequence_to_memory(
     first_gray = _read_gray_image_opencv(images[0])
     h, w = first_gray.shape
     t = len(images)
-    positions = list(range(t)) if required_positions is None else sorted({0, *(int(i) for i in required_positions)})
-    if any(i < 0 or i >= t for i in positions):
+    positions = range(t) if required_positions is None else sorted({0, *(int(i) for i in required_positions)})
+    if required_positions is not None and (positions[0] < 0 or positions[-1] >= t):
         raise ValueError('Required image-sequence positions are outside the source volume')
     if allocator is not None:
         volume, block = allocator((t, h, w))
     else:
         volume = np.empty((t, h, w), dtype=np.uint8) if required_positions is None else np.zeros((t, h, w), dtype=np.uint8)
         block = None
-    volume[0] = first_gray
-
     backend = str(jpeg_decode_backend).strip().lower()
     all_jpeg = all(path.suffix.lower() in {".jpg", ".jpeg"} for path in images)
     if backend == "nvjpeg" and not all_jpeg:
@@ -524,6 +542,10 @@ def load_image_sequence_to_memory(
             warnings.add("nvjpeg_fallback_to_opencv", f"{type(exc).__name__}: {exc}")
     elif backend == "nvjpeg":
         raise RuntimeError("--jpeg_decode_backend nvjpeg requires at least one discovered CUDA-visible GPU")
+
+    # A late nvJPEG failure may already have overwritten the first plane.
+    # The OpenCV reader below skips frame zero because this decode is available.
+    volume[0] = first_gray
 
     if required_positions is not None:
         import struct
@@ -557,6 +579,10 @@ def load_image_sequence_to_memory(
         workers=workers,
         desc="Reading image sequence into in-memory gray8 volume",
         worker_cpu_order=load_cpu_order,
+        # Small, same-shape decodes amortize scheduling while large images
+        # retain per-frame load balancing. A chunk decodes one image at a time.
+        chunk_size=(min(8, max(1, len(positions) // (4 * max(1, workers))))
+                    if h * w <= 65536 else 1),
     )
     warnings.add("image_sequence_decoded_direct_grayscale", f"frames={len(images)}, backend=opencv")
     warnings.add("input_volume_loaded_in_memory", f"{volume.shape}, {volume.nbytes / GIB:.2f} GiB")

@@ -1,5 +1,6 @@
 """Bounded, non-editable navigation over an exact native review."""
 from contextlib import closing, contextmanager
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -97,6 +98,41 @@ class NativeOverviewAccumulator:
                                "(cutoff INTEGER PRIMARY KEY, layout TEXT NOT NULL, packed BLOB NOT NULL)")
             connection.execute("INSERT INTO native_surface_counts_v1 VALUES (?, ?, ?)",
                                (int(cutoff), self._counts.layout_key(), zlib.compress(self._counts.data, 1)))
+        return hashlib.sha256(packed).hexdigest()
+
+    def add_packed_plane(self, z, y, x, rows, width):
+        """Pool packed little-endian crop rows on the global navigation lattice."""
+        if self._counts is not None:
+            self.add((z, y, x), np.unpackbits(rows, axis=1, count=width, bitorder="little")[None])
+            return
+        if self.step != 1:
+            starts = np.arange(self.step - y % self.step, len(rows), self.step)
+            rows = np.bitwise_or.reduceat(rows, np.r_[0, starts], axis=0)
+        # Only the Y-pooled crop expands, and its X tail is excluded.
+        pixels = np.unpackbits(rows, axis=1, count=width, bitorder="little")
+        if self.step != 1:
+            starts = np.arange(self.step - x % self.step, width, self.step)
+            pixels = np.logical_or.reduceat(pixels, np.r_[0, starts], axis=1)
+        top, left = y // self.step, x // self.step
+        self.data[z // self.step, top:top + len(pixels), left:left + pixels.shape[1]] |= pixels.view(np.bool_)
+
+
+def _read_overview(db, cutoff, shape):
+    voxels = math.prod(shape)
+    packed_size = (voxels + 7) // 8
+    row = db.execute("SELECT length(packed), substr(packed, 1, ?) FROM native_overviews WHERE cutoff=?",
+                     (packed_size + packed_size // 100 + 128, int(cutoff))).fetchone()
+    if row is None or len(row[1]) != row[0]:
+        raise ValueError(f"Missing or oversized navigation overview for cutoff {cutoff}")
+    decoder = zlib.decompressobj()
+    try:
+        packed = decoder.decompress(row[1], packed_size + 1)
+    except zlib.error as error:
+        raise ValueError("Invalid compressed navigation overview") from error
+    if (len(packed) != packed_size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+            or voxels % 8 and packed[-1] >> (voxels % 8)):
+        raise ValueError("Invalid navigation overview")
+    return row[1], packed
 
 
 def overview_volume(store, cutoff):
@@ -104,17 +140,12 @@ def overview_volume(store, cutoff):
     step, shape = overview_layout(store.shape)
     if not any(layer["role"] == "global" and cutoff in layer["cutoffs"] for layer in store.layers.values()):
         return np.zeros(shape, np.uint8), overview_ijk_to_ras(store.geometry, step)
-    voxels = math.prod(shape)
-    packed_size = (voxels + 7) // 8
     with store.read_connection() as db:
-        row = db.execute("SELECT length(packed), substr(packed, 1, ?) FROM native_overviews WHERE cutoff=?",
-                         (packed_size + packed_size // 100 + 128, int(cutoff))).fetchone()
-    if row is None or len(row[1]) != row[0]:
-        raise ValueError(f"Missing or oversized navigation overview for cutoff {cutoff}")
-    decoder = zlib.decompressobj()
-    packed = decoder.decompress(row[1], packed_size + 1)
-    if len(packed) != packed_size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
-        raise ValueError("Invalid navigation overview")
+        _, packed = _read_overview(db, cutoff, shape)
+    commitment = getattr(store, 'overview_digests', {}).get(str(cutoff))
+    if commitment is not None and hashlib.sha256(packed).hexdigest() != commitment:
+        raise ValueError("Native navigation overview differs from its sealed digest")
+    voxels = math.prod(shape)
     data = np.unpackbits(np.frombuffer(packed, np.uint8), count=voxels, bitorder="little")
     return data.reshape(shape), overview_ijk_to_ras(store.geometry, step)
 

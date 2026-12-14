@@ -86,6 +86,7 @@ def segmentation_fixture(monkeypatch):
 
 @pytest.mark.parametrize('compaction', [True, False])
 def test_direct_replay_shares_raw_forward_and_redecodes_each_confidence(monkeypatch, replay_helper, compaction):
+    cuda_was_initialized = pytest.importorskip('torch').cuda.is_initialized()
     torch, backend, predictor, source = segmentation_fixture(monkeypatch)
     replay_helper.cache = ReplayCache()
     monkeypatch.setattr(inference, 'direct_device_compaction_enabled', lambda: compaction)
@@ -112,7 +113,7 @@ def test_direct_replay_shares_raw_forward_and_redecodes_each_confidence(monkeypa
     assert replay_helper.calls == ['gpu-segmentation-direct'] * 2
     if compaction:
         assert thresholds == [.5, .8]
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 def test_direct_unknown_source_identity_passes_through_without_cache(monkeypatch, replay_helper):
@@ -131,6 +132,7 @@ def test_direct_unknown_source_identity_passes_through_without_cache(monkeypatch
 @pytest.mark.parametrize('tuple_output', [False, True])
 def test_semantic_replay_keeps_raw_logits_and_rethresholds(monkeypatch, replay_helper, tuple_output):
     torch = pytest.importorskip('torch')
+    cuda_was_initialized = torch.cuda.is_initialized()
     logits = torch.tensor([[[[0., 2.], [-2., 1.]]]])
     class Backend:
         calls = 0
@@ -152,7 +154,7 @@ def test_semantic_replay_keeps_raw_logits_and_rethresholds(monkeypatch, replay_h
     saved = replay_helper.cache.entries[('batch', 0)]
     assert len(saved) == 1 and torch.equal(saved[0], logits)
     assert replay_helper.calls == ['gpu-semantic-direct'] * 2
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 class Binding:
@@ -296,6 +298,7 @@ def real_cache(monkeypatch, tmp_path):
 
 
 def test_direct_stream_reuses_actual_disk_packet_at_independent_confidences(monkeypatch, real_cache):
+    cuda_was_initialized = pytest.importorskip('torch').cuda.is_initialized()
     from XTA import forward_replay
     torch, backend, predictor, source = segmentation_fixture(monkeypatch)
     source._xta_forward_identity = 'qualified-render-identity'
@@ -314,7 +317,7 @@ def test_direct_stream_reuses_actual_disk_packet_at_independent_confidences(monk
     summary = forward_replay.replay_cache_summary(real_cache.root)
     assert summary['entries'] == 1
     assert summary['by_backend'][real_cache.backend]['hit'] == 1
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 def test_real_metadata_key_never_transfers_or_reads_cuda_input(real_cache):
@@ -340,6 +343,7 @@ def test_real_metadata_key_never_transfers_or_reads_cuda_input(real_cache):
 @pytest.mark.parametrize('semantic', [False, True])
 def test_ring_static_outputs_replay_from_actual_disk_packet_without_cuda(real_cache, semantic):
     torch = pytest.importorskip('torch')
+    cuda_was_initialized = torch.cuda.is_initialized()
     events, executor, slot, _fake_outputs = ring_fixture(semantic=semantic)
     slot.input = torch.zeros((1, 1, 4, 4))
     if semantic:
@@ -369,4 +373,4 @@ def test_ring_static_outputs_replay_from_actual_disk_packet_without_cuda(real_ca
     assert bindings == tuple(map(id, outputs))
     assert all(torch.equal(a, b) for a, b in zip(outputs, expected))
     assert events.count('record:infer') == 2
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized

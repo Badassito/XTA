@@ -66,49 +66,50 @@ def predict_cpu_policy_source(runner: Any, source: Any, *, task: dict[str, Any],
                                            backend='cpu', policy_sha256=settings.content_sha256)
                            if settings.coverage == 'packed' else None)
         batch_start = 0
-        for paths, original, info in iter(source):
-            real_count = max(0, min(len(paths), total - batch_start))
-            if real_count <= 0:
-                raise RuntimeError('unexpected standalone CPU synthetic batch')
-            specs = [prediction_result_frame_spec(source, batch_start + j, num_frames=total)
-                     for j in range(len(paths))]
-            local_specs = [None if spec is None else replace(spec, result_index=j,
-                           task_index=spec.task_index - batch_start if not spec.is_azimuthal_padding else spec.task_index)
-                           for j, spec in enumerate(specs)]
-            for i, sibling in enumerate(pass_tasks):
-                active, replay = original, None
-                if i:
-                    trajectory = f'{task["view"].name}/{task["kind"]}/{task["job_id"]}'
-                    seeds = [policy_seed(seed_settings, trajectory=trajectory, pass_index=i,
-                                         slice_index=(int(spec.global_destination_index) if spec else
-                                                      int(task.get('slice_start', 0)) + total - 1),
-                                         lease_start=int(task.get('slice_start', 0))) for spec in specs]
-                    active, replay = adapter.apply(original, seeds)
-                    if writers[i] is not None:
-                        for j, spec in enumerate(specs):
-                            if spec is not None:
-                                writers[i].put(batch_start + j, spec, seeds[j], replay[j])
-                mask, conf, pad_mask, pad_conf = targets[i]
-                local_source = CpuPolicyBatchSource(paths, active, info, local_specs, replay)
-                result = runner.infer_source_to_union(local_source, **{
-                    **predict_kwargs, 'num_frames': real_count,
-                    'view_union_mm': mask[batch_start:batch_start + real_count],
-                    'view_confmap_mm': conf[batch_start:batch_start + real_count] if conf is not None else None,
-                    'azimuthal_padding_union_mm': pad_mask,
-                    'azimuthal_padding_confmap_mm': pad_conf,
-                })
-                for key in ('prediction_count', 'frames_with_predictions', 'device_hole_filled_frames',
-                            'azimuthal_padding_processed'):
-                    stats[i][key] += int(result.get(key, 0))
-                for key, value in result.items():
-                    if key in {'openvino_output_copy_count', 'openvino_output_copy_bytes',
-                               'openvino_forward_replay_hits', 'openvino_forward_replay_misses'}:
-                        stats[i][key] = int(stats[i].get(key, 0)) + int(value)
-                    elif key.startswith('openvino_'):
-                        stats[i][key] = value
-                metadata[i].merge(result.get('slice_meta'), batch_start, real_count)
-            batch_start += len(paths)
-            rendered_batches += 1
+        with runner.output_session() as infer:
+            for paths, original, info in iter(source):
+                real_count = max(0, min(len(paths), total - batch_start))
+                if real_count <= 0:
+                    raise RuntimeError('unexpected standalone CPU synthetic batch')
+                specs = [prediction_result_frame_spec(source, batch_start + j, num_frames=total)
+                         for j in range(len(paths))]
+                local_specs = [None if spec is None else replace(spec, result_index=j,
+                               task_index=spec.task_index - batch_start if not spec.is_azimuthal_padding else spec.task_index)
+                               for j, spec in enumerate(specs)]
+                for i, sibling in enumerate(pass_tasks):
+                    active, replay = original, None
+                    if i:
+                        trajectory = f'{task["view"].name}/{task["kind"]}/{task["job_id"]}'
+                        seeds = [policy_seed(seed_settings, trajectory=trajectory, pass_index=i,
+                                             slice_index=(int(spec.global_destination_index) if spec else
+                                                          int(task.get('slice_start', 0)) + total - 1),
+                                             lease_start=int(task.get('slice_start', 0))) for spec in specs]
+                        active, replay = adapter.apply(original, seeds)
+                        if writers[i] is not None:
+                            for j, spec in enumerate(specs):
+                                if spec is not None:
+                                    writers[i].put(batch_start + j, spec, seeds[j], replay[j])
+                    mask, conf, pad_mask, pad_conf = targets[i]
+                    local_source = CpuPolicyBatchSource(paths, active, info, local_specs, replay)
+                    result = infer(local_source, **{
+                        **predict_kwargs, 'num_frames': real_count,
+                        'view_union_mm': mask[batch_start:batch_start + real_count],
+                        'view_confmap_mm': conf[batch_start:batch_start + real_count] if conf is not None else None,
+                        'azimuthal_padding_union_mm': pad_mask,
+                        'azimuthal_padding_confmap_mm': pad_conf,
+                    })
+                    for key in ('prediction_count', 'frames_with_predictions', 'device_hole_filled_frames',
+                                'azimuthal_padding_processed'):
+                        stats[i][key] += int(result.get(key, 0))
+                    for key, value in result.items():
+                        if key in {'openvino_output_copy_count', 'openvino_output_copy_bytes',
+                                   'openvino_forward_replay_hits', 'openvino_forward_replay_misses'}:
+                            stats[i][key] = int(stats[i].get(key, 0)) + int(value)
+                        elif key.startswith('openvino_'):
+                            stats[i][key] = value
+                    metadata[i].merge(result.get('slice_meta'), batch_start, real_count)
+                batch_start += len(paths)
+                rendered_batches += 1
         if batch_start < total:
             raise RuntimeError(f'CPU augmentation source exhausted at {batch_start}/{total} frames')
         records = [dict(writer.finish(), backend='cpu', policy_sha256=settings.content_sha256)

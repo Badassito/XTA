@@ -69,35 +69,24 @@ class RadialEmptyPublicationTests(unittest.TestCase):
                 finally:
                     store.close()
 
-    def test_planned_payload_backing_and_spill_match_zero_bitset(self):
+    def test_empty_payload_with_zero_growth_never_probes_or_spills(self):
         # Windows test sandboxes may lack symlink privilege. An empty payload
         # hardlink exercises the same planned-backing and spill decisions.
         def link_backing(link, target, *args, **kwargs):
             os.link(target, link)
 
-        for spill in (False, True):
-            with self.subTest(spill=spill):
+        for limit in (0, 10**12):
+            with self.subTest(limit=limit):
                 outputs = []
-                spill_calls = []
-
-                def windows_empty_spill(writer):
-                    # Windows cannot replace an open hardlink. For this
-                    # zero-payload fixture, changing the planned-backing
-                    # state tests the branch and metadata; Linux runs the
-                    # actual spill implementation with a real symlink.
-                    spill_calls.append(writer)
-                    writer._ram_payload = False
-
-                spill_patch = (mock.patch.object(
-                    IncrementalRawBBoxMaskStoreWriter, 'spill_payload_to_disk',
-                    windows_empty_spill) if spill and os.name == 'nt' else nullcontext())
+                spill_patch = mock.patch.object(IncrementalRawBBoxMaskStoreWriter,
+                    'spill_payload_to_disk', side_effect=AssertionError('Unexpected empty spill'))
                 link_patch = (mock.patch.object(Path, 'symlink_to', link_backing)
                               if os.name == 'nt' else nullcontext())
                 with link_patch, \
                         mock.patch.object(cuda_d1, 'publication_ram_headroom',
-                                          return_value=10**12), spill_patch:
+                                          side_effect=AssertionError('Unexpected growth probe')), spill_patch:
                     for proven_empty in (False, True):
-                        label = f'backing-{spill}-{proven_empty}'
+                        label = f'backing-{limit}-{proven_empty}'
                         backing = self.root / f'{label}.raw'
                         backing.touch()
                         words = (None if proven_empty else
@@ -108,16 +97,13 @@ class RadialEmptyPublicationTests(unittest.TestCase):
                             view=self.view,
                             projection_kind=cylindrical_owner.RADIAL_OWNER_CONTRACT,
                             memory_payload_path=str(backing),
-                            memory_payload_limit=0 if spill else 10**12,
+                            memory_payload_limit=limit,
                             proven_empty=proven_empty)
                         outputs.append(result)
-                if spill and os.name == 'nt':
-                    self.assertEqual(len(spill_calls), 2)
                 a, b = (result['d1_layer_ref'].path for result in outputs)
                 self.assertEqual(outputs[0]['d1_cvol_stats'], outputs[1]['d1_cvol_stats'])
-                expected_backing = 'disk' if spill else 'planned_memfd'
                 self.assertEqual(outputs[0]['d1_cvol_stats']['payload_backing'],
-                                 expected_backing)
+                                 'planned_memfd')
                 for filename in ('meta.json', 'index.bin', 'chunks.bin'):
                     self.assertEqual((a / filename).read_bytes(),
                                      (b / filename).read_bytes(), filename)

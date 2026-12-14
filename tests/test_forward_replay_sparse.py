@@ -178,16 +178,18 @@ def test_corrupt_envelopes_rejected(bad):
 
 def test_torch_pack_owns_values_and_does_not_initialize_cuda():
     torch=pytest.importorskip('torch')
+    cuda_was_initialized = torch.cuda.is_initialized()
     head,proto=[torch.from_numpy(v) for v in fixture()]
     packet=check_packet(head,proto)
     saved=[v.clone() for v in packet]
     head.fill_(100);proto.fill_(100)
     assert all(torch.equal(a,b) for a,b in zip(packet,saved))
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 def test_host_packet_validated_then_sparse_upload_to_requested_device():
     torch=pytest.importorskip('torch')
+    cuda_was_initialized = torch.cuda.is_initialized()
     packet=check_packet(*fixture('float16','float32'))
     numpy_values=unpack_instance_packet(packet)
     torch_values=unpack_instance_packet(packet,device='cpu')
@@ -195,7 +197,7 @@ def test_host_packet_validated_then_sparse_upload_to_requested_device():
     for a,b in zip(numpy_values,torch_values):
         np.testing.assert_array_equal(a,b.numpy())
         assert tuple(s//a.itemsize for s in a.strides)==b.stride()
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 @pytest.mark.parametrize('container',['numpy','torch'])

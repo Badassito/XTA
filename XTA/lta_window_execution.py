@@ -16,7 +16,7 @@ from typing import Callable, Mapping, Sequence, TYPE_CHECKING
 
 from .lta_propagation import read_seed_artifact, write_seed_artifact
 from .lta_scheduler import LtaSessionWork, LtaViewAffinityScheduler
-from .lta_workers import LtaWorkerPool
+from .lta_workers import LtaWorkerPool, poll_leased_result
 from .lta_runtime import LtaRuntimeViewPlan
 from .lta_rendering import LtaPhysicalViewCacheRef
 
@@ -40,6 +40,7 @@ class WindowExecution:
     trace: object | None = None
     enable_2D_hole_fill: bool = False
     handoff: object | None = None
+    frontier_reduction_credit_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -264,26 +265,16 @@ def _drive_windows_with_coverage(
                 active_started,
                 key=lambda work_id: active_started[work_id],
             )
-            remaining = (
-                float(worker_task_timeout)
-                - (time.monotonic() - active_started[oldest_work_id])
-            )
-            if remaining <= 0.0:
-                raise TimeoutError(
-                    f"LTA worker task {oldest_work_id!r} exceeded its "
-                    f"{float(worker_task_timeout):.1f}-second lease"
-                )
             wait_phase = trace.phase("wait_for_window_result", **scheduler.queue_counts()) if trace is not None else nullcontext({})
             with wait_phase as wait_details:
-                try:
-                    worker_result = pool.wait_result(timeout=min(remaining, 10.0))
-                except TimeoutError:
-                    worker_result = None
+                worker_result = poll_leased_result(
+                    pool, deadline=active_started[oldest_work_id] + float(worker_task_timeout),
+                    lease_description=f"LTA worker task {oldest_work_id!r} exceeded its {float(worker_task_timeout):.1f}-second lease",
+                )
+                if worker_result is None:
                     wait_details["poll_timeout"] = True
             if worker_result is None:
                 progress(force=True)
-                if time.monotonic() - active_started[oldest_work_id] >= float(worker_task_timeout):
-                    raise TimeoutError(f"LTA worker task {oldest_work_id!r} exceeded its {float(worker_task_timeout):.1f}-second lease")
                 continue
             claim = active.pop(worker_result.work_id, None)
             active_started.pop(worker_result.work_id, None)

@@ -998,12 +998,12 @@ def materialize_nrrd_view_layer(
     return layer_ref
 
 
-def _numba_sparse_component_accumulate_bounds(crop, source_slice, first_t, first_x, coronal, bounds):
+def _native_sparse_component_accumulate_bounds(crop, source_slice, first_t, first_x, coronal, bounds):
     return _native_cpu.sparse_component_accumulate_bounds(
         crop, source_slice, first_t, first_x, coronal, bounds,
     )
 
-def _numba_sparse_component_scatter_crop(crop, source_slice, first_t, first_x, coronal, bounds, offsets, payload):
+def _native_sparse_component_scatter_crop(crop, source_slice, first_t, first_x, coronal, bounds, offsets, payload):
     return _native_cpu.sparse_component_scatter_crop(
         crop, source_slice, first_t, first_x, coronal, bounds, offsets, payload,
     )
@@ -1091,7 +1091,7 @@ def _transpose_sparse_component_store(
     for source_slice in active:
         for y0, x0, crop in _iter_sparse_component_decoded_slabs(store, int(source_slice)):
             max_crop_bytes = max(max_crop_bytes, int(crop.nbytes))
-            foreground += int(_numba_sparse_component_accumulate_bounds(crop, int(source_slice), y0, x0, coronal, bounds))
+            foreground += int(_native_sparse_component_accumulate_bounds(crop, int(source_slice), y0, x0, coronal, bounds))
             del crop
 
     index = np.zeros(out_t, dtype=CTILE_INDEX_DTYPE)
@@ -1125,7 +1125,7 @@ def _transpose_sparse_component_store(
             payload = np.memmap(chunks, mode='r+', dtype=np.uint8, shape=(payload_bytes,))
             for source_slice in active:
                 for y0, x0, crop in _iter_sparse_component_decoded_slabs(store, int(source_slice)):
-                    _numba_sparse_component_scatter_crop(crop, int(source_slice), y0, x0, coronal, bounds, offsets, payload)
+                    _native_sparse_component_scatter_crop(crop, int(source_slice), y0, x0, coronal, bounds, offsets, payload)
                     del crop
             # Close mapping before rename (including on Windows). No durability
             # barrier is necessary for this disposable same-node intermediate.
@@ -1975,8 +1975,11 @@ def prepare_view_volume_after_fullframe(
             from .packed_tilted_projection import pack_terminal_native_source
             from .view_prepare import _array_lifetime_owner, scratch_unlink_path_for_memmap
             packed_path = temp_dir / 'packed_native_parents' / str(model_name) / str(view.name)
+            support = (slice_meta.get('terminal_packing_support') if slice_meta is not None and
+                       (precleaned_slice_cleanup or (float(min_conf) <= 0.0 and float(min_radius) <= 0.0))
+                       else None)
             packed_stats = pack_terminal_native_source(baseline_native_volume, packed_path,
-                desc=f'Packed terminal native parent {model_name}/{view.name}')
+                desc=f'Packed terminal native parent {model_name}/{view.name}', support=support)
             native_bytes = int(baseline_native_volume.nbytes)
             retired_bytes = max(0, native_bytes - int(packed_stats['resident_bytes']))
             if retired_bytes:

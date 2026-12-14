@@ -74,7 +74,7 @@ def _runner(cache, *, semantic=False):
     runner.input_element_type = 'f32'
     runner.input_name = 'images'
     runner.task = 'semantic' if semantic else 'segment'
-    runner.infer_queue = _InferQueue(semantic=semantic)
+    runner._configure_infer_queue(_InferQueue(semantic=semantic))
     runner.output_ports = (object(),) if semantic else (object(), object())
     runner.expected_class_count = 1
     runner.resolved_precision = 'fp32'
@@ -239,6 +239,40 @@ class OpenVinoForwardReplayTests(unittest.TestCase):
         hit, mask, _scores = _run(runner, conf=.8)
         self.assertEqual(int(mask.sum()), 0)
         self.assertEqual(hit['openvino_forward_replay_hits'], 1)
+        self.assertEqual(runner.infer_queue.calls, 1)
+
+    def test_reused_pool_applies_current_inverse_to_replayed_real_and_seam_frames(self):
+        from XTA.geometry import BatchResultFrameSpec
+        from XTA.tta_augmentation_cpu import CpuSpatialReplay
+        from XTA.tta_augmentation_cpu_runtime import CpuPolicyBatchSource
+
+        runner = _runner(_MemoryReplay(), semantic=True)
+        runner.batch = 2
+        images = [np.full((8, 8, 1), 20, np.uint8)] * 2
+        specs = [BatchResultFrameSpec(0, 0, 5, False), BatchResultFrameSpec(1, 0, 6, True, 0)]
+        yy, xx = np.indices((8, 8), dtype=np.float32)
+        grid = np.stack((xx, yy), axis=-1)
+        with runner.output_session() as infer:
+            for pass_index in (0, 1):
+                columns = (1 + pass_index, 4 + pass_index)
+                inverse = [CpuSpatialReplay(None, grid, xx == column) for column in columns]
+                source = CpuPolicyBatchSource([], images, None, specs, inverse)
+                mask, scores, seam, seam_scores = np.zeros((4, 1, 8, 8), np.uint8)
+                stats = infer(
+                    source, num_frames=1, out_size=8, conf_threshold=.2, min_conf=0., min_radius=0.,
+                    view_union_mm=mask, view_confmap_mm=scores, azimuthal_padding_union_mm=seam,
+                    azimuthal_padding_confmap_mm=seam_scores,
+                    M_out_to_native=np.eye(2, 3, dtype=np.float32), native_h=8, native_w=8,
+                )
+                np.testing.assert_array_equal(mask[0], xx == columns[0])
+                np.testing.assert_array_equal(seam[0], xx == 7 - columns[1])
+                np.testing.assert_array_equal(scores, 134 * mask)
+                np.testing.assert_array_equal(seam_scores, 134 * seam)
+                self.assertEqual(stats['azimuthal_padding_processed'], 1)
+                self.assertEqual(stats['prediction_count'], 1)
+                self.assertEqual(stats['frames_with_predictions'], 1)
+                self.assertEqual(stats['openvino_forward_replay_hits'], pass_index)
+                self.assertEqual(stats['openvino_output_copy_count'], 1 - pass_index)
         self.assertEqual(runner.infer_queue.calls, 1)
 
     def test_repeated_submission_index_uses_prepared_pixels(self):

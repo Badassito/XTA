@@ -7,7 +7,8 @@ from contextlib import nullcontext
 from dataclasses import asdict, replace
 import hashlib
 from pathlib import Path
-import time
+
+from .lta_workers import poll_leased_result
 
 
 CANONICAL_FRONTIER_POLICY = "canonical_temporal_frontier/1"
@@ -42,7 +43,7 @@ def _drive_canonical_relay_frontier(
     dispatched, first_plan_order, max_relay_generations,
     device_ids=None, workers_per_device=None,
     enable_2D_hole_fill=False,
-    handoff=None,
+    handoff=None, reduction_credit_bytes=0,
 ):
     """Advance merged relay masks one canonical slab at a time.
 
@@ -72,6 +73,8 @@ def _drive_canonical_relay_frontier(
         "waves": 0, "tasks": 0, "maximum_wave_tasks": 0,
         "spatial_seed_candidates": 0, "spatial_seed_handoffs": 0,
         "boundary_seed_handoffs": 0, "generations": [],
+        "reduction_credit_bytes": reduction_credit_bytes,
+        "peak_overlap_artifact_bytes": 0, "early_refills": 0,
     }
     worker_audit["canonical_frontier"] = audit
     next_order = int(first_plan_order)
@@ -230,23 +233,25 @@ def _drive_canonical_relay_frontier(
                     scheduler.mark_projection_ready(view_key, device_id=scheduler.owner_for_view(view_key))
                     payloads = {task.work.work_id: task.payload for task in tasks}
                     active, started = {}, {}
-                    while len(received) < len(tasks):
+                    held_until_barrier = 0
+
+                    def dispatch_ready():
                         execution._dispatch_available(
                             scheduler, pool, payloads, active, started, dispatched,
                             tasks_root=temp_root / "frontier-tasks", trace=trace,
                             generation_override=generation)
+                    while len(received) < len(tasks):
+                        dispatch_ready()
                         if not active:
                             raise RuntimeError("canonical frontier wave has no active or ready work")
                         oldest = min(started, key=started.get)
-                        remaining = float(worker_task_timeout) - (time.monotonic() - started[oldest])
-                        if remaining <= 0:
-                            raise TimeoutError(f"frontier worker task {oldest!r} exceeded its lease")
                         with phase("wait_for_window_result", generation=generation, wave=wave_index,
                                    **scheduler.queue_counts()):
-                            try:
-                                result = pool.wait_result(timeout=min(remaining, 10.0))
-                            except TimeoutError:
-                                pool.check_liveness()
+                            result = poll_leased_result(
+                                pool, deadline=started[oldest] + float(worker_task_timeout),
+                                lease_description=f"frontier worker task {oldest!r} exceeded its lease",
+                            )
+                            if result is None:
                                 continue
                         claim = active.pop(result.work_id, None)
                         started.pop(result.work_id, None)
@@ -266,6 +271,34 @@ def _drive_canonical_relay_frontier(
                             observation = manifest.get("relay_observation_artifact")
                             if observation is None or manifest.get("lineage_coverage") is None:
                                 raise RuntimeError("canonical frontier requires per-lineage worker evidence")
+                            # This scheduler owns only independent tasks from the sealed
+                            # wave. The pool has authenticated the attempt, PID and slot.
+                            # Return its execution lease while this single reducer owns
+                            # the evidence. All dependent frontiers remain below the barrier.
+                            scheduler.complete(claim, result)
+                            if reduction_credit_bytes > 0 and scheduler.queue_counts()["ready"]:
+                                deferred_paths = [
+                                    result.artifact_path, observation["path"],
+                                    *(record["path"] for record in manifest.get("dogfood_seed_artifacts", ())),
+                                    *(record["seed_artifact_path"] for record in manifest.get("relays", ())),
+                                ]
+                                deferred_bytes = sum(contained(path).stat().st_size for path in deferred_paths)
+                                reduction_bytes = sum(contained(manifest[field]["path"]).stat().st_size
+                                                      for field in ("lineage_coverage", "union"))
+                                total = held_until_barrier + deferred_bytes + reduction_bytes
+                                if total <= reduction_credit_bytes:
+                                    before = len(active)
+                                    dispatch_ready()
+                                    if len(active) > before:
+                                        # Only the union and coverage are retired below.
+                                        # All other charged files survive through the
+                                        # ordered unlink loop at the end of this wave.
+                                        held_until_barrier += deferred_bytes
+                                        audit["early_refills"] += 1
+                                        audit["peak_overlap_artifact_bytes"] = max(
+                                            audit["peak_overlap_artifact_bytes"], total)
+                                        event("frontier_refill", wave=wave_index, work_id=result.work_id,
+                                              charged_bytes=total, held_until_barrier=held_until_barrier)
                             contained(observation["path"])
                             observations = read_relay_observations(observation)
                             input_seeds = read_seed_artifact(
@@ -293,7 +326,6 @@ def _drive_canonical_relay_frontier(
                             )
                         execution._unlink_consumed_temp_artifacts((union_path,), temp_root=temp_root)
                         received[result.work_id] = (result, manifest, observations, outgoing, legacy_paths)
-                        scheduler.complete(claim, result)
                     scheduler.drain_committable()
                     scheduler.seal_view(view_key)
 

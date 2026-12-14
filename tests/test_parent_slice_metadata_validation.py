@@ -6,22 +6,27 @@ import contextlib
 import io
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from XTA import assembly, geometry, outputs, pipeline
+from XTA import assembly, geometry, outputs, packed_tilted_projection, pipeline
 
 
 class ParentSliceMetadataValidationTests(unittest.TestCase):
     def setUp(self):
         source = Path(pipeline.__file__).read_text(encoding='utf-8')
-        function = next(node for node in ast.walk(ast.parse(source))
-                        if isinstance(node, ast.FunctionDef)
-                        and node.name == '_accumulate_fullframe_slice_metadata')
-        namespace = dict(vars(pipeline), view_slice_meta={})
-        program = ast.Module(body=[function], type_ignores=[])
+        methods = {'_accumulate_fullframe_slice_metadata', '_merge_pending_azimuthal_padding_for_parent'}
+        functions = [node for node in ast.walk(ast.parse(source))
+                     if isinstance(node, ast.FunctionDef) and node.name in methods]
+        namespace = dict(vars(pipeline), view_slice_meta={}, baseline_union_by_model_view={},
+                         baseline_confmap_by_model_view={}, direct_union_backing_leases={},
+                         pending_azimuthal_padding_by_parent={})
+        program = ast.Module(body=functions, type_ignores=[])
         exec(compile(ast.fix_missing_locations(program), '<parent-slice-metadata>', 'exec'), namespace)
+        self.namespace = namespace
         self.accumulate = namespace['_accumulate_fullframe_slice_metadata']
         self.registry = namespace['view_slice_meta']
         self.view = geometry.get_view_infos(3, 4, 5, cartesian_views=('transverse',))[0]
@@ -106,6 +111,64 @@ class ParentSliceMetadataValidationTests(unittest.TestCase):
                             dict(slice_meta=metadata), self.view)
         self.assertTrue(self.holder()['valid'])
         self.assertEqual(self.holder()['slice_row_any'].shape, (3, 1))
+
+    def test_terminal_packing_rescans_wrapped_and_unproved_slices(self):
+        view = geometry._build_azimuthal_view_info(
+            5, 7, 9, base_view='transverse', azimuth_angle=30., azimuthal_native_raster=0,
+            request_token='packing-support')
+        volume = np.zeros((view.num_slices, 8, 17), dtype=np.uint8)
+        volume[0, 0, 0] = 1
+        volume[1, 1:3, 4:5] = 1
+        volume[3, 7, 16] = 1
+        volume[4, 4, 5] = 1
+        key = ('model', view.name)
+        self.namespace['baseline_union_by_model_view'][key] = volume
+        self.namespace['direct_union_backing_leases'][key] = SimpleNamespace(
+            memfd_owner_proofs=(('mask',),))
+        task = dict(self.task, view=view, kind='fullframe', processing_shape=volume.shape,
+                    result_mode='direct_union')
+
+        def collect(first, boxes, **stats):
+            boxes = np.asarray(boxes, dtype=np.int64)
+            return self.accumulate(dict(task, slice_start=first, slice_count=len(boxes)),
+                dict(slice_meta=dict(slice_any=np.any(boxes != 0, axis=1), slice_bboxes=boxes),
+                     **stats), view)
+
+        collect(4, [(4, 5, 5, 6)])
+        self.accumulate(dict(task, slice_start=3, slice_count=1), {}, view)
+        collect(0, [(0, 1, 0, 1), (1, 3, 4, 5), (0, 0, 0, 0)])
+        volume[4, 6, 15] = 1   # A repeated writer revokes the earlier proof.
+        collect(4, [(6, 7, 15, 16)])
+        volume[5, 0, 0] = 1   # Recovery cannot certify the pre-union bounds.
+        collect(5, [(0, 0, 0, 0)], render_recovered_on_cpu=True)
+        support = self.registry[key]['terminal_packing_support']
+        self.assertFalse(self.registry[key]['valid'])
+        self.assertIsNone(support.for_volume(volume.copy()))
+        pad = np.zeros((1, *volume.shape[1:]), dtype=np.uint8)
+        pad[0, 7, 16] = 1
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            self.namespace['pending_azimuthal_padding_by_parent'][key] = [(task, dict(
+                azimuthal_padding_count=1, azimuthal_padding_shape=pad.shape,
+                azimuthal_padding_mask_path=str(root / 'seam.dat'), azimuthal_padding_destinations=(0,)))]
+            with patch.dict(self.namespace, {'_ensure_baseline_workspaces': lambda *_: None,
+                    'open_existing_gray_memmap': lambda *_args, **_kwargs: pad,
+                    'close_memmap_array': lambda *_args, **_kwargs: None,
+                    'args': SimpleNamespace(imgsz=17)}):
+                self.namespace['_merge_pending_azimuthal_padding_for_parent']('model', view)
+            self.assertEqual(volume[0, 7, 16], 1)
+            expected = np.full((view.num_slices, 4), -1, np.int64)
+            expected[1:3] = [[1, 3, 4, 5], [0, 0, 0, 0]]
+            np.testing.assert_array_equal(support.for_volume(volume), expected)
+            optimized = root / 'optimized.cvol'
+            reference = root / 'reference.cvol'
+            stats = packed_tilted_projection.pack_terminal_native_source(
+                volume, optimized, desc='certified', support=support)
+            packed_tilted_projection.pack_terminal_native_source(volume, reference, desc='reference')
+            self.assertEqual(stats['packing_cropped_scan_slices'], 2)
+            self.assertEqual(stats['packing_scan_pixels'], (view.num_slices - 2) * 8 * 17 + 2)
+            for member in ('index.bin', 'chunks.bin'):
+                self.assertEqual((optimized / member).read_bytes(), (reference / member).read_bytes())
 
 
 if __name__ == '__main__':

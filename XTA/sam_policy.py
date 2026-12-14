@@ -935,13 +935,6 @@ def _original_endpoint_root(endpoint):
                or endpoint["observation_id"])
 
 
-def _original_endpoint_frame(endpoint,addressing):
-    frame=endpoint.get("native_frame_index",endpoint.get("lineage",{}).get("native_frame_index"))
-    if frame is not None: return int(frame)
-    stored=int(endpoint["frame_index"])
-    return int(addressing["addresses"][stored]["native_index"]) if addressing else stored
-
-
 def _cyclic_group_geometry(bundle,group):
     """Saved bounded metadata controls comparisons; never infer a cyclic view."""
     owner = bundle.bundle if isinstance(bundle, SamMaskReader) else bundle

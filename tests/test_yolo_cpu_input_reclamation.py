@@ -48,7 +48,7 @@ def test_preview_is_pure_and_enough_room_discards_nothing():
         assert not owner.can_yield_capacity(100)
         assert owner.can_reclaim_capacity(100)
         assert owner.snapshot() == before
-        assert owner.try_yield_capacity(1000) == 1000
+        assert owner.try_yield_capacity(1000) == min(1000, owner.max_bytes)
         assert owner.ready(descriptor)
         assert not owner.packets[0].revoked
         assert closed == []
@@ -74,7 +74,8 @@ def test_slow_retirement_keeps_credit_and_stops_refill_until_commit():
             assert owner.bytes == owner.reserved_bytes == 0
             assert owner.set_capacity(100000) == 0  # Claim not yet committed.
             assert owner.try_yield_capacity(0) == 0
-            assert owner.set_capacity(100000) == 100000
+            assert owner.set_capacity(100000) == owner.max_bytes
+            assert owner.reserved_bytes == 0
             idle(owner)
             assert len(executor.jobs) == 1  # No revoke/rebuild thrash.
         finally:

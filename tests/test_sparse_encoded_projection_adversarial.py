@@ -279,8 +279,11 @@ def test_sparse_owned_directory_cleanup_waits_for_actual_delayed_unlink(tmp_path
 
     def delayed_unlink(path, *args, **kwargs):
         if (path.name == 'source.bits' and path.parent.parent == tmp_path
-                and '.delayed.cvol.projection-' in path.parent.name
-                and threading.current_thread().name == 'xta-memmap-unlink'):
+                and '.delayed.cvol.projection-' in path.parent.name):
+            # The runtime may succeed on its first, synchronous unlink attempt.
+            # Force a sharing failure there so this test always exercises retry.
+            if threading.current_thread().name != 'xta-memmap-unlink':
+                raise PermissionError('simulated sharing violation on source.bits')
             if not worker_entered.is_set():
                 paths.append(path)
                 worker_entered.set()

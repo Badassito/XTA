@@ -62,6 +62,14 @@ def test_dense_scan_and_crop_pack_boundaries(simd_tier):
             expected_fields, expected_bytes = _reference_fields(view, 1, 4, 13)
             fields, payload_size = kernels.dense_mask_fields(view, 1, 4, 13)
             np.testing.assert_array_equal(fields, expected_fields)
+            # Mix a cropped scan, an unproved plane, and a proved empty
+            # plane in one block. The cropped scan can tighten its input.
+            support = fields[:, 1:5].copy()
+            support[0, 0] = 0
+            support[1] = -1
+            cropped_fields, cropped_size = kernels.dense_mask_fields(view, 1, 4, 13, support)
+            np.testing.assert_array_equal(cropped_fields, expected_fields)
+            assert cropped_size == payload_size
             np.testing.assert_array_equal(kernels.dense_mask_metadata(view, 1, 4), fields[:, 1:6])
             output = np.full(payload_size + 2, 213, np.uint8)
             kernels.dense_mask_encode(view, 1, fields[:, 1:6], output[1:-1])

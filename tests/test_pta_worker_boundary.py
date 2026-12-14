@@ -224,10 +224,9 @@ class PtaWorkerBoundaryTests(unittest.TestCase):
             def join(self) -> None:
                 calls["joined"] = True
 
-        class FakeContext:
-            def Pool(self, **kwargs: object) -> FakePool:
-                calls.update(kwargs)
-                return FakePool()
+        def spawn_pool(**kwargs: object) -> FakePool:
+            calls.update(kwargs)
+            return FakePool()
 
         with tempfile.TemporaryDirectory() as temp_dir:
             pta_workers.set_worker_static_context(
@@ -242,11 +241,7 @@ class PtaWorkerBoundaryTests(unittest.TestCase):
                 gpu_device_ids=(),
                 augmentation=None,
             )
-            with mock.patch.object(
-                pta_workers.multiprocessing,
-                "get_context",
-                return_value=FakeContext(),
-            ):
+            with mock.patch.object(multiprocessing.get_context("spawn"), "Pool", spawn_pool):
                 pool = pta_workers.PersistentRenderPool(
                     backend="process",
                     workers=1,

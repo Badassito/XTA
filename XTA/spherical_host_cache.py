@@ -28,6 +28,19 @@ def _physical_headroom():
     return int(publication_ram_headroom())
 
 
+def pta_spherical_host_cache_budget():
+    try:
+        mib = max(0, int(os.environ.get('YOLO_TTA_PTA_SPHERICAL_HOST_CACHE_MIB', _DEFAULT_CACHE_MIB)))
+    except (TypeError, ValueError):
+        mib = _DEFAULT_CACHE_MIB
+    return mib * 1024**2
+
+
+def spherical_host_table_bytes(rows, columns, itemsize):
+    return (rows * columns * (3 * itemsize + 1),
+            min(rows, _ROW_BLOCK) * columns * _ROW_SCRATCH_BYTES_PER_PIXEL)
+
+
 @dataclass
 class _Entry:
     identity: int
@@ -179,8 +192,7 @@ class HostDirectionCache:
         if min(rows, columns) <= 0:
             raise ValueError('Host QSC directions require positive raster dimensions')
         host_key = tuple(key[1:]) + (dtype.str,)
-        size = rows * columns * (3 * dtype.itemsize + 1)
-        scratch = min(rows, _ROW_BLOCK) * columns * _ROW_SCRATCH_BYTES_PER_PIXEL
+        size, scratch = spherical_host_table_bytes(rows, columns, dtype.itemsize)
         with self._condition:
             if self._closed or not self.max_bytes:
                 self._counts['denials'] += 1
@@ -330,12 +342,7 @@ def install_spherical_host_cache(engine, owner_count=1, *, budget_bytes=None):
     cache = getattr(engine, '_spherical_host_direction_cache', None)
     if cache is None:
         if budget_bytes is None:
-            raw = os.environ.get('YOLO_TTA_PTA_SPHERICAL_HOST_CACHE_MIB', str(_DEFAULT_CACHE_MIB))
-            try:
-                mib = max(0, int(raw))
-            except (TypeError, ValueError):
-                mib = _DEFAULT_CACHE_MIB
-            budget_bytes = mib * 1024**2
+            budget_bytes = pta_spherical_host_cache_budget()
         cache = HostDirectionCache(budget_bytes, owner_count=owner_count)
         engine._spherical_host_direction_cache = cache
     return cache

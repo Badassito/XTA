@@ -356,3 +356,123 @@ def test_failed_single_lane_reader_is_not_called_for_later_planes(tmp_path, monk
             read_mask_plane=lambda c, z: masks[c][z], native_shape=shape, output_shape=(5, 7, 9),
             work_dir=tmp_path / "w", workers=4)
     assert len(calls) == 1, calls
+
+
+@pytest.mark.parametrize("payload_cap", [15 * 1024, 64 * 1024])
+def test_adjacent_rank_commits_preserve_store_bytes_and_bound_each_write(tmp_path, monkeypatch, payload_cap):
+    import weakref
+
+    from XTA import sweep_backprojection as sweep
+
+    shape = (25, 128, 512)
+    view = geometry.ViewInfo("transverse", *shape, "clamp", full_t=25, full_h=128, full_w=512)
+    rank = np.zeros(shape, np.uint8)
+    rank[1:12, :, :256] = 2
+    rank[12, 0, 0] = 2                       # Tiny sparse row takes the direct route.
+    rank[13, :, :] = 2                       # Oversize record for the small slot.
+    rank[15:23, :, :256] = 2
+    rank[17, :, :256] = 1                    # A gap only in the higher cutoff.
+    cuts = (50, 75)
+    calls = []
+    writer = sweep.IncrementalRawBBoxMaskStoreWriter
+    original_write = writer.consume_encoded_fields
+    original_encode = sweep._encode_rank_plane
+    previous_plane = None
+
+    def encode(*args):
+        nonlocal previous_plane
+        assert previous_plane is None or previous_plane() is None
+        counts, packed = original_encode(*args)
+        previous_plane = None if packed is None else weakref.ref(packed[2])
+        return counts, packed
+
+    def observe(self, start, fields, payload, *, packed):
+        calls.append((self.store_dir.name, start, len(fields), payload.size))
+        np.testing.assert_array_equal(fields[:, 0], np.arange(start, start + len(fields)))
+        np.testing.assert_array_equal(fields[:, 6], np.cumsum(fields[:, 7]) - fields[:, 7])
+        original_write(self, start, fields, payload, packed=packed)
+
+    def project(directory, metrics):
+        return sweep.project_sweep_view(
+            view=view, model_name="m", cutoffs_hundredths=cuts, native_shape=shape,
+            output_shape=shape, work_dir=tmp_path / directory, metrics=metrics,
+            read_mask_plane=lambda cut, z: rank[z] >= cuts.index(cut) + 1,
+            memory_bytes=128 * 1024**2,
+        )
+
+    monkeypatch.setattr(writer, "consume_encoded_fields", observe)
+    monkeypatch.setattr(sweep, "_encode_rank_plane", encode)
+    with monkeypatch.context() as direct:
+        direct.setattr(sweep, "_rank_commit_credit", lambda *_: (0, 0))
+        unbatched_stats = {}
+        unbatched = project("direct", unbatched_stats)
+    direct_calls = calls.copy()
+    calls.clear()
+
+    monkeypatch.setattr(sweep, "_RANK_COMMIT_MAX_PAYLOAD_BYTES", payload_cap)
+    stats = {}
+    batched = project("batched", stats)
+    batch_info = stats["projectors"][0]
+    assert len(direct_calls) == 41
+    expected_appends = 18 if payload_cap < 16 * 1024 else 11
+    assert batch_info["rank_commit_appends"] == len(calls) == expected_appends
+    assert batch_info["rank_commit_batched_appends"] == sum(count > 1 for _, _, count, _ in calls)
+    assert batch_info["rank_commit_batched_records"] == sum(count for _, _, count, _ in calls if count > 1)
+    assert batch_info["rank_commit_batched_appends"] > 0
+    assert batch_info["rank_commit_buffer_bytes_per_cutoff"] <= payload_cap
+    direct_info = unbatched_stats["projectors"][0]
+    assert batch_info["rank_pack_credit_bytes"] - direct_info["rank_pack_credit_bytes"] == (
+        direct_info["rank_reader_budget_bytes"] - batch_info["rank_reader_budget_bytes"]
+    ) == batch_info["rank_commit_buffer_credit_bytes"]
+    assert stats["output_payload_bytes"] == unbatched_stats["output_payload_bytes"]
+    assert all((count <= sweep._RANK_COMMIT_MAX_PLANES and size <= payload_cap) or count == 1
+               for _, _, count, size in calls)
+    assert any(start == 12 and count == size == 1 for _, start, count, size in calls)
+    if payload_cap < 16 * 1024:
+        assert max(count for _, _, count, _ in calls) == 3
+        assert any(start == 13 and count == 1 and size == 8 * 1024 for _, start, count, size in calls)
+    else:
+        assert max(count for _, _, count, _ in calls) == sweep._RANK_COMMIT_MAX_PLANES
+    for i, cut in enumerate(cuts, 1):
+        for filename in ("chunks.bin", "index.bin", "meta.json"):
+            assert (unbatched[cut].path / filename).read_bytes() == (batched[cut].path / filename).read_bytes()
+        np.testing.assert_array_equal(read(batched[cut]), rank >= i)
+
+
+def test_final_rank_batch_write_failure_never_publishes_a_view(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    import errno
+
+    from XTA import sweep_backprojection as sweep
+
+    shape = (3, 128, 512)
+    view = geometry.ViewInfo("transverse", *shape, "clamp", full_t=3, full_h=128, full_w=512)
+    plane = np.ones(shape[1:], np.uint8)
+    writer = sweep.IncrementalRawBBoxMaskStoreWriter
+    failure = OSError(errno.ENOSPC, "simulated final batch write failure")
+    product = tmp_path / "projection"
+    original_reader = sweep.sweep_rank_projection_reader
+    reader_exited = False
+
+    @contextmanager
+    def reader(*args, **kwargs):
+        nonlocal reader_exited
+        with original_reader(*args, **kwargs) as project:
+            yield project
+        reader_exited = True
+
+    def fail(self, z, fields, payload, *, packed):
+        assert reader_exited
+        assert (z, len(fields), payload.size) == (0, 3, 24 * 1024)
+        raise failure
+
+    monkeypatch.setattr(sweep, "sweep_rank_projection_reader", reader)
+    monkeypatch.setattr(writer, "consume_encoded_fields", fail)
+    with pytest.raises(SweepProjectionUnsupported, match="private scratch is full") as captured:
+        sweep.project_sweep_view(
+            view=view, model_name="m", cutoffs_hundredths=(50,), native_shape=shape,
+            output_shape=shape, work_dir=product, read_mask_plane=lambda *_: plane,
+            memory_bytes=128 * 1024**2,
+        )
+    assert captured.value.__cause__ is failure
+    assert not any(path.is_dir() for path in product.iterdir())

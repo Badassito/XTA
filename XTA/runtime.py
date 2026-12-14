@@ -1202,23 +1202,6 @@ def gpu_worker_fullframe_task_ranges(
         for start in range(0, int(total), int(chunk))
     ]
 
-def gpu_worker_tail_split_point(
-    slice_start: int,
-    slice_count: int,
-    inference_batch: int,
-) -> Optional[int]:
-    """Batch-aligned midpoint for a dispatch-time tail lease split."""
-    if not _env_flag('YOLO_TTA_GPU_WORKER_ADAPTIVE_TAIL_LEASES', True):
-        return None
-    tail0 = int(slice_start)
-    tail1 = int(slice_start) + max(0, int(slice_count))
-    align = max(1, int(inference_batch))
-    min_tail = max(align, _env_int('YOLO_TTA_GPU_WORKER_TAIL_MIN_SLICES', 128))
-    midpoint = int(tail0) + ((int(tail1 - tail0) // 2) // int(align)) * int(align)
-    if int(midpoint - tail0) >= int(min_tail) and int(tail1 - midpoint) >= int(min_tail):
-        return int(midpoint)
-    return None
-
 def gpu_worker_target_lease_seconds() -> float:
     """Target render+TensorRT+resident-post duration for one full-frame lease."""
     value = _env_float('YOLO_TTA_GPU_WORKER_LEASE_TARGET_SECONDS', 2.0)
@@ -1231,7 +1214,7 @@ def gpu_worker_max_lease_slices() -> int:
     return max(gpu_worker_min_lease_slices(), _env_int('YOLO_TTA_GPU_WORKER_MAX_LEASE_SLICES', 128))
 
 def gpu_worker_default_seconds_per_frame(view: 'ViewInfo') -> float:
-    """Cold-start cost prior used until measured worker telemetry is available."""
+    """Per-frame estimate used to size the initial full-frame ranges."""
     # Local import keeps the package dependency graph acyclic.
     from .geometry import (
         is_azimuthal_view,
@@ -1260,28 +1243,6 @@ def gpu_worker_initial_lease_slices(view: 'ViewInfo', batch: int = 1) -> int:
     estimate = max(align, (int(estimate) // align) * align)
     return int(estimate)
 
-def gpu_worker_task_cost_key(task: Dict[str, object]) -> Tuple[object, ...]:
-    # Local import keeps the package dependency graph acyclic.
-    from .geometry import (
-        ViewInfo,
-        is_azimuthal_view,
-        azimuthal_base_view_name,
-        tilted_base_view_name,
-    )
-
-    view = task.get('view')
-    if not isinstance(view, ViewInfo):
-        return (str(task.get('kind', 'unknown')),)
-    return (
-        str(task.get('kind', 'unknown')),
-        str(task.get('result_mode', 'file')),
-        str(view.family),
-        str(azimuthal_base_view_name(view) if is_azimuthal_view(view) else tilted_base_view_name(view)),
-        int(task.get('out_size', 0)),
-        int(getattr(view, 'src_h', 0)),
-        int(getattr(view, 'src_w', 0)),
-    )
-
 def cpu_inference_supports_view(view: object) -> bool:
     """OpenVINO accepts Cartesian, Tilted Cartesian, and native shell patches."""
     # Local import keeps the package dependency graph acyclic.
@@ -1299,30 +1260,9 @@ def cpu_inference_supports_view(view: object) -> bool:
         and str(view.family) in {'orthogonal', TILTED_VIEW_FAMILY, RADIAL_VIEW_FAMILY, SPHERICAL_VIEW_FAMILY}
     )
 
-def cpu_inference_task_priority(task: Dict[str, object]) -> int:
-    """Cartesian first (right-angle TTA first), then Tilted Cartesian and Radial."""
-    # Local import keeps the package dependency graph acyclic.
-    from .geometry import ViewInfo
-
-    view = task.get('view')
-    if not cpu_inference_supports_view(view):
-        return 100
-    assert isinstance(view, ViewInfo)
-    tile_penalty = 1 if str(task.get('kind', '')) == 'tile' else 0
-    if str(view.family) == 'orthogonal':
-        angle = float(getattr(view, 'tta_angle_deg', 0.0)) % 90.0
-        right_angle = bool(
-            math.isclose(angle, 0.0, rel_tol=0.0, abs_tol=1e-7)
-            or math.isclose(angle, 90.0, rel_tol=0.0, abs_tol=1e-7)
-        )
-        return int((0 if right_angle else 2) + tile_penalty)
-    return int(4 + tile_penalty)
-
 def cpu_worker_target_lease_seconds() -> float:
-    # v17.0.3 retains the measured 10-second lease target from v17.0.2: it cut the bounded task window
-    # from 8,083 to 3,447 and improved wall time from 19:31 to 17:51. Use that
-    # demonstrated target by default; claim-time splitting still prevents a backend
-    # from being forced to consume an arbitrarily oversized seed range.
+    # The planner clamps the estimate to the configured slice bounds before
+    # aligning each range to the OpenVINO batch size.
     return max(0.5, min(30.0, _env_float('YOLO_TTA_CPU_WORKER_LEASE_TARGET_SECONDS', 10.0)))
 
 def cpu_worker_min_lease_slices() -> int:
@@ -1348,35 +1288,6 @@ def cpu_worker_initial_lease_slices(view: 'ViewInfo', batch: int = 1) -> int:
     return int(estimate)
 
 HYBRID_DEFERRED_RESULT_MODE = 'hybrid_unclaimed'
-
-def hybrid_cpu_reserved_view_count() -> int:
-    """Number of ordered full-frame views reserved for sequential OpenVINO ownership.
-
-    The default reserves the first transverse/sagittal/coronal TTA set. Remaining eligible
-    views stay immediately available to CUDA D1. Set the value to zero to disable hybrid CPU
-    full-frame reservation without disabling the OpenVINO backend itself.
-    """
-    return max(0, min(64, _env_int('YOLO_TTA_HYBRID_CPU_RESERVED_VIEW_COUNT', 3)))
-
-def hybrid_gpu_stealback_min_cpu_samples() -> int:
-    """Completed active-view OpenVINO leases required before early ETA assistance.
-
-    Mandatory GPU work continues normally during this warmup. Once that work is exhausted,
-    CUDA may assist immediately rather than idle, even if the sample floor was not reached.
-    """
-    return max(0, min(32, _env_int('YOLO_TTA_HYBRID_GPU_STEALBACK_MIN_CPU_SAMPLES', 2)))
-
-def hybrid_gpu_stealback_eta_ratio() -> float:
-    """Active CPU-view ETA must exceed this multiple of mandatory-GPU ETA."""
-    return max(0.25, min(4.0, _env_float('YOLO_TTA_HYBRID_GPU_STEALBACK_ETA_RATIO', 1.0)))
-
-def hybrid_gpu_stealback_min_lead_seconds() -> float:
-    """Absolute CPU-over-GPU ETA lead required before early stealback."""
-    return max(0.0, min(300.0, _env_float('YOLO_TTA_HYBRID_GPU_STEALBACK_MIN_LEAD_SECONDS', 5.0)))
-
-def hybrid_gpu_stealback_max_fraction() -> float:
-    """Maximum fraction of CUDA workers borrowed while mandatory GPU work remains."""
-    return max(0.0, min(1.0, _env_float('YOLO_TTA_HYBRID_GPU_STEALBACK_MAX_FRACTION', 0.75)))
 
 def hybrid_cpu_affinity_overlap_enabled() -> bool:
     """Share OpenVINO CPU masks with low-duty parent/CUDA helper threads in hybrid runs.
@@ -1655,12 +1566,13 @@ def _close_all_memfd_owners() -> None:
         except OSError:
             pass
 
-def _register_memfd_owner(key: object, fd: int, desc: str) -> None:
+def _register_memfd_owner(key: object, fd: int, desc: str) -> Tuple[int, str]:
     global _MEMFD_ATEXIT_REGISTERED
     key_s = str(key)
+    entry = (int(fd), str(desc))
     with _MEMFD_OWNER_LOCK:
         previous = _MEMFD_OWNERS.pop(key_s, None)
-        _MEMFD_OWNERS[key_s] = (int(fd), str(desc))
+        _MEMFD_OWNERS[key_s] = entry
         if not _MEMFD_ATEXIT_REGISTERED:
             atexit.register(_close_all_memfd_owners)
             _MEMFD_ATEXIT_REGISTERED = True
@@ -1669,6 +1581,7 @@ def _register_memfd_owner(key: object, fd: int, desc: str) -> None:
             os.close(int(previous[0]))
         except OSError:
             pass
+    return entry
 
 def _release_memfd_owner_key(key: object) -> bool:
     key_s = str(key)

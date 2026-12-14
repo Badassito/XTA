@@ -629,6 +629,18 @@ def _worker_main(
         trace.close()
 
 
+def poll_leased_result(pool, *, deadline: float, lease_description: str):
+    """Check receipts already waiting even when parent reduction used up the lease."""
+    remaining = deadline - time.monotonic()
+    try:
+        return pool.wait_result(timeout=max(0.0, min(remaining, 10.0)))
+    except TimeoutError:
+        pool.check_liveness()
+        if remaining <= 0:
+            raise TimeoutError(lease_description) from None
+        return None
+
+
 class LtaWorkerPool:
     """Bounded persistent process slots on each selected physical CUDA device.
 
@@ -646,6 +658,7 @@ class LtaWorkerPool:
         startup_timeout: Optional[float] = 120.0,
         workers_per_device: int = 1,
         cancel_event: object | None = None,
+        prepare_during_startup: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(init, LtaWorkerInit):
             raise TypeError("init must be an LtaWorkerInit")
@@ -722,6 +735,13 @@ class LtaWorkerPool:
                 )
                 self._processes[(device, index)] = process
                 process.start()
+            if prepare_during_startup is not None:
+                # Parent-only work. No task is submitted until this returns
+                # and every spawned child provides an authenticated ready event.
+                started = time.monotonic()
+                prepare_during_startup()
+                if startup_timeout is not None:
+                    startup_timeout = max(0.0, float(startup_timeout) - (time.monotonic() - started))
             self.ready_events = self._await_ready(startup_timeout)
             atexit.register(self._atexit_shutdown)
             self._atexit_registered = True

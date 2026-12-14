@@ -32,7 +32,7 @@ def test_keep_objects_compiled_apply_failure_is_visible(tmp_path: Path) -> None:
     mask[0, 1:3, 1:3] = 1
     mask[1, 4:6, 4:6] = 1
     with mock.patch.object(
-        finalization, '_numba_sparse_keep_lut_apply_kernel',
+        finalization, '_native_sparse_keep_lut_apply_kernel',
         side_effect=RuntimeError('compiled apply failed'),
     ), pytest.raises(RuntimeError, match='compiled apply failed'):
         finalization.apply_keep_largest_objects_inplace(

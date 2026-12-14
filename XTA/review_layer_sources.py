@@ -1,6 +1,9 @@
 """Private packed staging for the selected editable review grids."""
-from contextlib import closing
+from contextlib import ExitStack, closing
+import hashlib
+import json
 from pathlib import Path
+import tempfile
 
 import numpy as np
 
@@ -109,37 +112,92 @@ def _layer_record(entry, cutoff, review_id, grid_id):
                 color_rgb=entry['segment_color_rgb'])
 
 
-def review_layers(entries, paths, shape, cutoff, review_id, grid_id):
-    """Read private sealed stores one layer and one bounded Z band at a time."""
-    from .review_archive import ReviewLayer
+def _source_digest(store):
+    digest = hashlib.sha256(json.dumps(store.meta, sort_keys=True, allow_nan=False).encode())
+    digest.update(store.index)
+    return digest
 
-    for entry, path in zip(entries, paths, strict=True):
+
+def _open_layer(path, shape, *, mmap_payload):
+    store = RawBBoxMaskStore.open(path, mmap_payload=mmap_payload)
+    if store.shape != tuple(shape) or store.meta['format'] != INTERNAL_PACKED_CVOL_FORMAT:
+        store.close()
+        raise ValueError(f'Review layer source has the wrong shape or raster format: {path}')
+    return store
+
+
+def review_layers(entries, paths, shape, cutoff, review_id, grid_id, *, source_hashes=None):
+    """Keep one packed source open through its last synchronous archive write."""
+    from .review_archive import PackedReviewLayer
+
+    for i, (entry, path) in enumerate(zip(entries, paths, strict=True)):
         record = _layer_record(entry, cutoff, review_id, grid_id)
-        with closing(RawBBoxMaskStore.open(path, mmap_payload=True)) as store:
-            if store.shape != tuple(shape) or store.meta['format'] != INTERNAL_PACKED_CVOL_FORMAT:
-                raise ValueError(f'Review layer source has the wrong shape or raster format: {path}')
-            x0, x1, y0, y1, z0, z1 = store.meta['segment_extent_ijk']
-            if not store.meta['stats']['foreground_voxels']:
-                yield ReviewLayer(record, lambda first, stop: np.zeros((stop - first, 1, 1), np.uint8),
-                                  bounds_tyx=((0, 1), (0, 1), (0, 1)))
-                continue
-            bounds = ((z0, z1 + 1), (y0, y1 + 1), (x0, x1 + 1))
-            yield ReviewLayer(record, _slab_reader(store, bounds), bounds_tyx=bounds)
+        with ExitStack() as resources:
+            store = resources.enter_context(closing(_open_layer(path, shape, mmap_payload=source_hashes is None)))
+            positions = np.flatnonzero(store.index['kind'])
+            read_crop = store.read_encoded_slice_crop
+            if source_hashes is not None:
+                digest = _source_digest(store)
+                stream = resources.enter_context(store.chunks_path.open('rb'))
+
+                def read_crop(z):
+                    # Hash and retile the same immutable bytes from one open
+                    # descriptor, even if the private source is later replaced.
+                    crop = store.read_encoded_slice_crop(z, payload_stream=stream)
+                    digest.update(crop[-1])
+                    return crop
+
+            yield PackedReviewLayer(record, positions, read_crop, tuple(store.meta['segment_extent_ijk']),
+                                    store.meta['stats']['foreground_voxels'])
+            if source_hashes is not None and digest.hexdigest() != source_hashes[i]:
+                raise ValueError(f'Review contribution source digest changed: {path}')
 
 
-def _slab_reader(store, bounds):
-    (_z0, _z1), (y0, y1), (x0, x1) = bounds
+def write_review_contribution(path, *, entries, paths, metadata):
+    """Seal existing CVOLs into a small private handoff covered by the scalar receipt."""
+    from .run_transport import _publish_fresh
 
-    def read_slab(first, stop):
-        slab = np.zeros((stop - first, y1 - y0, x1 - x0), dtype=np.uint8)
-        for z in range(first, stop):
-            record = store.decode_slice_crop(z)
-            if record is None:
-                continue
-            top, left, bottom, right, crop = record
-            if not (y0 <= top < bottom <= y1 and x0 <= left < right <= x1):
-                raise ValueError('Review layer crop falls outside its settled extent')
-            slab[z - first, top-y0:bottom-y0, left-x0:right-x0] = crop
-        return slab
+    members = []
+    for entry, source in zip(entries, paths, strict=True):
+        version = layer_file_identities(source)
+        with (closing(_open_layer(source, metadata['shape'], mmap_payload=False)) as store,
+              store.chunks_path.open('rb') as stream):
+            digest = _source_digest(store)
+            for z in np.flatnonzero(store.index['kind']):
+                digest.update(store.read_encoded_slice_crop(z, payload_stream=stream)[-1])
+            members.append(dict(entry=entry, sha256=digest.hexdigest()))
+        if layer_file_identities(source) != version:
+            raise ValueError(f'Review layer changed while sealing its contribution: {source}')
+    raw = json.dumps(dict(schema='xta.packed_review_contribution/1', metadata=metadata, members=members),
+                     separators=(',', ':'), allow_nan=False).encode()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.review-seal-', dir=path.parent) as directory:
+        stage = Path(directory) / 'contribution.json'
+        stage.write_bytes(raw)
+        _publish_fresh(stage, path)
+    return hashlib.sha256(raw).hexdigest()
 
-    return read_slab
+
+def read_review_contribution(path, expected_digest, source_dir):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ValueError('Review contribution differs from the scalar receipt')
+    document = json.loads(raw)
+    if document['schema'] != 'xta.packed_review_contribution/1':
+        raise ValueError('Invalid packed review contribution')
+    metadata = document['metadata']
+    members = document['members']
+    entries = [member['entry'] for member in members]
+    paths = []
+    for entry in entries:
+        name = entry['filename']
+        if not name or Path(name).name != name or name in ('.', '..') or '/' in name or '\\' in name:
+            raise ValueError('Review contribution has an invalid layer filename')
+        source = source_dir / (name + '.cvol')
+        if source.resolve() != source or any((source / part).is_symlink()
+                                              for part in ('index.bin', 'chunks.bin', 'meta.json')):
+            raise ValueError('Review contribution layer is outside its private grid directory')
+        paths.append(source)
+    layers = review_layers(entries, paths, metadata['shape'], metadata['cutoffs'][0], metadata['sweep_id'],
+                           metadata['grid_id'], source_hashes=[member['sha256'] for member in members])
+    return metadata, layers

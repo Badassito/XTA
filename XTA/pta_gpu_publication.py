@@ -9,6 +9,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
+import math
 import os
 import threading
 import time
@@ -34,6 +35,27 @@ class _GpuBatch:
     kwargs: dict
     ready: object
     source_owners: tuple
+
+
+def _snapshot_charge(owners, private_zero_indices, metadata):
+    """Bytes retained from source storage plus the contiguous snapshots to be allocated."""
+    storage_bytes, copies = {}, 0
+    for index, tensor in enumerate(owners + metadata):
+        logical = math.prod(int(value) for value in tensor.shape)
+        if hasattr(tensor, 'element_size'):
+            logical *= tensor.element_size()
+        # A policy may return a slice of a larger allocation or several aliases.
+        storage_method = getattr(tensor, 'untyped_storage', None)
+        if storage_method is not None:
+            storage = storage_method()
+            key, size = (str(tensor.device), storage.data_ptr()), storage.nbytes()
+        else:
+            key = id(tensor)
+            size = 1 if index in private_zero_indices else logical
+        storage_bytes[key] = size
+        if index < len(owners) and index not in private_zero_indices:
+            copies += logical
+    return sum(storage_bytes.values()) + copies
 
 
 class GpuPublicationResources:
@@ -207,34 +229,48 @@ class GpuPublicationTask:
                 raise RuntimeError(f'PTA background publication stopped: {type(exc).__name__}: {exc}') from exc
             raise
 
-    def submit(self, reservation, kwargs):
+    def submit(self, reservation, kwargs, *, private_identity_zeros=False):
         torch = self.resources.torch
         images, masks = kwargs['batch_images'], kwargs['batch_masks']
         coverage = kwargs.get('semantic_coverage_masks')
         owners = (images, masks) + ((coverage,) if coverage is not None else ())
+        occupancy = kwargs.get('source_mask_nonempty')
+        metadata = (occupancy,) if getattr(occupancy, 'is_cuda', False) else ()
+        if private_identity_zeros and any(candidate.label_enabled for candidate in kwargs['candidates']):
+            # Any path that exports mask pixels uses a funded dense snapshot.
+            private_identity_zeros = False
+        # Only the worker's internal identity branch issues this provenance.
+        # A custom policy can return an expanded view of its own mutable scalar.
+        zero_indices = range(1, len(owners)) if private_identity_zeros else ()
         with torch.cuda.device(self.resources.device):
             producer = torch.cuda.current_stream(self.resources.device)
             # The original API permits reuse on the next policy call. Owning a
             # reference alone would not prevent the policy overwriting storage.
-            retained = list(owners)
+            retained = list(owners + metadata)
             try:
+                charge = _snapshot_charge(owners, zero_indices, metadata)
+                if charge != reservation.byte_count:
+                    reservation.resize(charge)
                 with self.measure('output_snapshot'):
-                    for value in owners:
+                    for value in owners + metadata:
                         value.record_stream(producer)
                     images = images.clone(memory_format=torch.contiguous_format)
                     retained.append(images)
-                    masks = masks.clone(memory_format=torch.contiguous_format)
-                    retained.append(masks)
-                    if coverage is not None:
+                    if not private_identity_zeros:
+                        masks = masks.clone(memory_format=torch.contiguous_format)
+                        retained.append(masks)
+                    if coverage is not None and not private_identity_zeros:
                         coverage = coverage.clone(memory_format=torch.contiguous_format)
                         retained.append(coverage)
                     ready = torch.cuda.Event()
                     ready.record(producer)
                     retained.append(ready)
                 payload_kwargs = dict(kwargs, batch_images=images, batch_masks=masks)
+                if private_identity_zeros:
+                    payload_kwargs['private_identity_zeros'] = True
                 if 'semantic_coverage_masks' in kwargs:
                     payload_kwargs['semantic_coverage_masks'] = coverage
-                payload = _GpuBatch(payload_kwargs, ready, owners)
+                payload = _GpuBatch(payload_kwargs, ready, owners + metadata)
                 reservation.submit(payload)
             except BaseException:
                 try:
@@ -266,8 +302,10 @@ class GpuPublicationTask:
         with torch.cuda.device(resource.device), torch.cuda.stream(stream):
             try:
                 stream.wait_event(payload.ready)
+                occupancy = payload.kwargs.get('source_mask_nonempty')
                 for value in (payload.kwargs['batch_images'], payload.kwargs['batch_masks'],
-                              payload.kwargs.get('semantic_coverage_masks')):
+                              payload.kwargs.get('semantic_coverage_masks'),
+                              occupancy if getattr(occupancy, 'is_cuda', False) else None):
                     if value is None:
                         continue
                     value.record_stream(stream)

@@ -60,6 +60,12 @@ See the
 
 ## Tickets, receipts, and retirement
 
+See [admission and publication](execution_efficiency.md) for the distinction
+between prospective grants and reader-owned storage. Closed independent tile
+results can release their share before siblings finish. A sealed packed owner
+can transfer only its proven unused grant; live pages and copy peaks remain
+charged under a generation-bound registry identity.
+
 1. Python declares the known detector inventory and byte requirements. For an
    immutable descriptor-only parent, Python registers every task range before
    funding. Native admission moves that full inventory directly to its ready

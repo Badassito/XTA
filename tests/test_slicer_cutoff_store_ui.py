@@ -92,6 +92,9 @@ class Scalars:
     def Fill(self, value):
         self.array[...] = value
 
+    def Modified(self):
+        pass
+
 
 class Image:
     """vtkOrientedImageData: extent, image-to-world matrix and one scalar array (zyx)."""
@@ -203,12 +206,17 @@ class Segmentation(Observable):
     def __init__(self):
         super().__init__()
         self.segments, self.params, self.shared, self.closed = {}, {}, set(), False
+        self.closed_masks = {}
 
     def AddSegment(self, segment, sid):
         self.segments[sid] = segment
         image = segment.GetRepresentation(BINARY)
         if image is not None:
-            image.listener = lambda: self.fire(self.SourceRepresentationModified)
+            image.listener = self._source_modified
+
+    def _source_modified(self):
+        self.RemoveRepresentation(CLOSED)
+        self.fire(self.SourceRepresentationModified)
 
     def GetSegment(self, sid):
         return self.segments.get(sid)
@@ -243,6 +251,7 @@ class Segmentation(Observable):
     def RemoveRepresentation(self, name):
         if name == CLOSED:
             self.closed = False
+            self.closed_masks.clear()
 
 
 class DisplayNode(Observable):
@@ -275,7 +284,7 @@ class DisplayNode(Observable):
     def GetSegmentVisibility(self, sid):
         return self.segment_eyes.get(sid, True)
 
-    def GetSegmentVisibility3D(self, sid):  # per-cutoff segments only (the 3D toggle)
+    def GetSegmentVisibility3D(self, sid):
         return self.segment_eyes_3d.get(sid, True)
 
     def SetSegmentVisibility3D(self, sid, value):
@@ -329,6 +338,11 @@ class Node(Observable):
         return self.segmentation
 
     def CreateClosedSurfaceRepresentation(self):
+        self.segmentation.closed_masks = {
+            sid: labelmap.scalars.array == segment.GetLabelValue()
+            for sid, segment in self.segmentation.segments.items()
+            if (labelmap := segment.GetRepresentation(BINARY)) is not None and labelmap.scalars is not None
+        }
         self.segmentation.closed = True
         return True
 
@@ -509,6 +523,7 @@ def fake_modules(scene, record):
         def setValue(self, value):
             self.values.append(value)
 
+        @property
         def wasCanceled(self):
             return self.cancel_at is not None and len(self.values) >= self.cancel_at
 
@@ -654,6 +669,14 @@ def assert_working_at(h, review, k):
         np.testing.assert_array_equal(mask, expected[lid], err_msg=f"{lid} at k={k}")
 
 
+def assert_global_surface_matches_cutoff(review):
+    global_segmentation = review.global_node.GetSegmentation()
+    assert global_segmentation.closed
+    np.testing.assert_array_equal(global_segmentation.closed_masks[review.global_lid],
+                                  review.store.layers[review.global_lid].mask(review.k0))
+    assert not review.layers_node.GetSegmentation().closed
+
+
 def open_review(h, path, **kwargs):
     kwargs.setdefault("grid_id", LOW)
     return h["ImportXTASegments"](path, kwargs.pop("grid_id"), **kwargs)
@@ -661,6 +684,31 @@ def open_review(h, path, **kwargs):
 
 # --------------------------------------------------------------------------------------------
 # Importer
+
+@pytest.mark.parametrize("callable_getter", [False, True])
+def test_import_progress_reads_live_cancel_state_and_handles_closed_dialog(ui, callable_getter):
+    progress = ui["_XTAImportProgress"]("Importer", "Reading review", False)
+    assert not progress.cancelled()
+    state = [False]
+
+    class Dialog:
+        @property
+        def wasCanceled(self):
+            return (lambda: state[0]) if callable_getter else state[0]
+
+        def close(self):
+            pass
+
+        def deleteLater(self):
+            pass
+
+    progress.dialog = Dialog()
+    assert not progress.cancelled()
+    state[0] = True
+    assert progress.cancelled()
+    progress.close()
+    assert not progress.cancelled()
+
 
 @pytest.mark.parametrize("blank_segment", [False, True])
 def test_importer_chooses_native_review_for_geometryless_placeholder(ui, tmp_path, blank_segment):
@@ -695,7 +743,8 @@ def test_importer_chooses_native_review_for_geometryless_placeholder(ui, tmp_pat
     assert placeholder.GetSegmentation().GetNumberOfSegments() == int(blank_segment)
 
 
-def test_importer_and_exporter_use_full_field_preview_archive(ui, tmp_path):
+@pytest.mark.parametrize("mode", ["headless", "interactive", "cancel"])
+def test_importer_and_exporter_use_full_field_preview_archive(ui, tmp_path, mode):
     from XTA.native_review_store import NativeReviewStore
     from XTA.review_archive import ReviewLayer, write_review_archive
 
@@ -708,17 +757,39 @@ def test_importer_and_exporter_use_full_field_preview_archive(ui, tmp_path):
     higher = lower.copy()
     higher[2, 4, 8] = 1
     layers = []
-    for cutoff, mask in ((80, lower), (90, higher)):
+    for cutoff, mask in ((80, lower), (90, higher), (95, np.zeros_like(lower))):
         for lid, role in (("radial", "direct"), ("global", "global")):
             row = dict(logical_id=lid, cutoff_cent=cutoff, role=role, segment_name=lid)
             layers.append(ReviewLayer(row, lambda a, b, m=mask: m[a:b]))
     write_review_archive(archive, review_id="preview", grid_id=LOW, shape_tyx=shape, native_shape_tyx=(6, 10, 18),
-                         geometry=geometry, cutoffs_cent=(80, 90), layers=layers,
+                         geometry=geometry, cutoffs_cent=(80, 90, 95), layers=layers,
                          source_record={"source_stem": "sample"})
+    if mode != "headless":
+        h.interactive([])  # The explicit cutoff bypasses the chooser.
+    if mode == "cancel":
+        h.record["cancel_progress_at"] = 2  # Cancel after reading the first archive layer.
+    before = list(h.scene.nodes)
+    archive_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     review = h["ImportXTASegments"](archive, cutoff_cents=90)
+    if mode == "cancel":
+        assert review is None and h.review is None
+        assert "cancelled" in h.record["statuses"][-1]
+        assert h.scene.nodes == before
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == archive_digest
+        assert not h["_xta_store_edit_log_path"](archive, LOW).exists()
+        return
+    if mode == "interactive":
+        assert h.record["progress"][0].values[-1] == 1000
     assert review.plan.shape == shape and review.cutoff == 90
     assert set(review.store.layers) == {"radial", "global"}
     np.testing.assert_array_equal(working_masks(h, review)["radial"], higher)
+    assert_global_surface_matches_cutoff(review)
+    assert h["SelectReviewCutoff"](95) == 95
+    assert_global_surface_matches_cutoff(review)
+    assert not working_masks(h, review)["global"].any()
+    assert h["SelectReviewCutoff"](90) == 90
+    assert_global_surface_matches_cutoff(review)
+    np.testing.assert_array_equal(working_masks(h, review)["global"], higher)
     h["_xta_store_sync_erase"](review.store, "global", review.k0, np.array([[2, 4, 8]]))
     review.apply_store_changes(review.store.last_changed_boxes)
     output = tmp_path / "edited"
@@ -1089,6 +1160,7 @@ def test_swap_order_persistence_and_failure_rewrite(ui, review_path):
     write_layer = review.write_layer
 
     def traced_write(lid, k=None, box=None):
+        assert not review.layers_node.GetSegmentation().closed
         order.append(("write", k, display._updating, display._own_edits > 0))
         return write_layer(lid, k, box)
     review.write_layer = traced_write
@@ -1109,6 +1181,7 @@ def test_swap_order_persistence_and_failure_rewrite(ui, review_path):
     assert not review.layers_node.GetSegmentation().closed
     assert review.k0 == 1 and review.layers_node.GetAttribute("XTA.StoreCutoff") == "80"
     assert_working_at(h, review, 1)
+    assert_global_surface_matches_cutoff(review)
     assert display.stats["display_source"] == "live_segments" and display.stats["cutoff_cent"] == 80
     # A failed swap rewrites the previous cutoff and keeps the persisted one.
     fail_at = review.plan.order[len(review.plan.order) // 2]
@@ -1124,6 +1197,7 @@ def test_swap_order_persistence_and_failure_rewrite(ui, review_path):
     assert display.owner_node.GetParameter("SelectedCutoff") == "80"
     assert review.layers_node.GetAttribute("XTA.StoreCutoff") == "80"
     assert_working_at(h, review, 1)
+    assert_global_surface_matches_cutoff(review)
     review.write_layer = write_layer
     # Shared, relabelled or reshaped labelmaps are repaired by the next write.
     lid = review.plan.order[0]
@@ -1140,12 +1214,49 @@ def test_swap_order_persistence_and_failure_rewrite(ui, review_path):
     assert_working_at(h, review, 1)
 
 
-def test_store_changes_rewrite_boxes_in_place(ui, review_path):
+def test_failed_global_surface_conversion_restores_previous_cutoff(ui, review_path, monkeypatch):
+    open_review(ui, review_path)
+    review, display = ui.review, ui.display
+    node = review.global_node
+    node_display = node.GetDisplayNode()
+    node_display.SetSegmentVisibility3D(review.global_lid, False)
+    create_surface = node.CreateClosedSurfaceRepresentation
+    masks_at_conversion = []
+
+    def fail_once():
+        masks_at_conversion.append(working_masks(ui, review)[review.global_lid])
+        return len(masks_at_conversion) > 1 and create_surface()
+
+    monkeypatch.setattr(node, "CreateClosedSurfaceRepresentation", fail_once)
+    with pytest.raises(RuntimeError, match="3D surface|closed surface"):
+        ui["SelectReviewCutoff"](80)
+
+    assert review.cutoff == display.selected_cutoff == 50
+    assert display.owner_node.GetParameter("SelectedCutoff") == "50"
+    assert_working_at(ui, review, 0)
+    assert_global_surface_matches_cutoff(review)
+    assert not node_display.GetSegmentVisibility3D(review.global_lid)
+    assert len(masks_at_conversion) == 2
+    np.testing.assert_array_equal(masks_at_conversion[0], masks_at(ui, review.store, review.plan, 1)[review.global_lid])
+
+    assert ui["SelectReviewCutoff"](80) == 80
+    assert_global_surface_matches_cutoff(review)
+    assert not node_display.GetSegmentVisibility3D(review.global_lid)
+
+    # An already open review can be missing its mesh after a swap on the old toolbar.
+    node.GetSegmentation().RemoveRepresentation(CLOSED)
+    assert ui["SelectReviewCutoff"](50) == 50
+    assert_global_surface_matches_cutoff(review)
+
+
+@pytest.mark.parametrize("role", ["layers", "global"])
+def test_store_changes_rewrite_boxes_in_place(ui, review_path, role):
     h = ui
     open_review(h, review_path)
-    review, display = h.review, h.display
+    review = h.review
     store = review.store
-    lid = next(lid for lid in review.plan.order if store.layers[lid].counts[0])
+    lid = (review.global_lid if role == "global"
+           else next(lid for lid in review.plan.order if lid != review.global_lid and store.layers[lid].counts[0]))
     layer = store.layers[lid]
     voxels = np.argwhere(layer.mask(0))[:3] + layer.origin
     stats = h["_xta_store_sync_erase"](store, lid, 0, voxels)
@@ -1155,10 +1266,16 @@ def test_store_changes_rewrite_boxes_in_place(ui, review_path):
     review.apply_store_changes(store.last_changed_boxes)
     assert image.scalars.array is before  # written in place
     assert_working_at(h, review, 0)
+    assert_global_surface_matches_cutoff(review)
     assert review.labelmap_mtimes[lid] == image.GetMTime()
     assert store.undo()
     review.apply_store_changes(store.last_changed_boxes)
     assert_working_at(h, review, 0)
+    assert_global_surface_matches_cutoff(review)
+    assert store.redo()
+    review.apply_store_changes(store.last_changed_boxes)
+    assert_working_at(h, review, 0)
+    assert_global_surface_matches_cutoff(review)
 
 
 # --------------------------------------------------------------------------------------------

@@ -93,7 +93,10 @@ class LtaVideoMaterializationTests(unittest.TestCase):
 class _FakeWorkerPool:
     instances: list["_FakeWorkerPool"] = []
 
-    def __init__(self, device_ids, _init, *, startup_timeout, directional_difference=False):
+    def __init__(self, device_ids, _init, *, startup_timeout, directional_difference=False,
+                 prepare_during_startup=None):
+        if prepare_during_startup is not None:
+            prepare_during_startup()
         self.device_ids = tuple(device_ids)
         self.pids = {device: 1000 + device for device in self.device_ids}
         self.pending = []
@@ -445,6 +448,7 @@ class LtaProductionExecutionTests(unittest.TestCase):
             self.assertEqual(len(shared["filesystem_reservations"]), 1)
             self.assertEqual(shared["estimated_bytes_before_headroom"], combined_estimate)
             self.assertEqual(shared["required_bytes_with_headroom"], (1 << 30) + combined_estimate)
+            self.assertEqual(shared["frontier_reduction_credit_bytes"], 0)
 
     def test_storage_reserves_every_filter_checkpoint_and_final_nrrd_on_output(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1054,9 +1058,10 @@ class LtaProductionExecutionTests(unittest.TestCase):
         self.assertEqual(actual["status"], "settled")
         self.assertEqual(actual["policy"], "physical_view_affinity_with_bounded_head_assist")
         self.assertEqual(actual["helper_queue_order"], "head")
-        self.assertEqual(actual["maximum_uncommitted_worker_unions"], 4)
+        self.assertEqual(actual["maximum_uncommitted_worker_unions"], 5)
         storage = manifest["execution"]["storage_preflight"]
-        self.assertEqual(storage["maximum_uncommitted_worker_unions"], 4)
+        self.assertGreater(storage["frontier_reduction_credit_bytes"], 0)
+        self.assertEqual(storage["maximum_uncommitted_worker_unions"], 5)
         self.assertEqual(storage["components"]["bounded_worker_union_reserve"], 4 * 4 * 4 * 4)
         self.assertEqual(storage["postprocessing_checkpoint_count"], 1)
         self.assertTrue(storage["compressed_postprocessing_checkpoints_included"])
@@ -1210,8 +1215,10 @@ class LtaProductionExecutionTests(unittest.TestCase):
         # the previous per-device commit slots held dispatch at four tasks.
         self.assertEqual(dispatch_counts[:8], [4, 5, 6, 7, 8, 8, 8, 8])
         self.assertEqual(pool.used_devices[:8], [0, 1, 2, 3, 3, 3, 3, 3])
-        self.assertEqual(max(union_file_counts), 4)
-        self.assertTrue(all(count <= 4 for count in union_file_counts))
+        # One verified route may refill during reduction within the sealed
+        # frontier. Its complete artifacts are charged separately from four slots.
+        self.assertEqual(max(union_file_counts), 5)
+        self.assertEqual(max(union_file_counts), manifest["execution"]["storage_preflight"]["maximum_uncommitted_worker_unions"])
         self.assertEqual(straggler_bytes, ordered_bytes)
         order_by_work = {
             record["work_id"]: record["plan_order"]

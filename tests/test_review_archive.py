@@ -1,6 +1,8 @@
 from pathlib import Path
 from contextlib import closing
+import json
 import sqlite3
+import zlib
 
 import numpy as np
 import pytest
@@ -170,3 +172,82 @@ def test_native_archive_keeps_a_navigation_overview_when_merged(tmp_path):
         for cutoff in session.cutoffs:
             overview, _ = overview_volume(session.store, cutoff)
             np.testing.assert_array_equal(overview, mask)
+
+
+def test_shifted_packed_rows_match_dense_blocks_catalogues_and_overviews(tmp_path):
+    from XTA.review_archive import PackedReviewLayer
+
+    # Native overview cells span three input voxels. Crops straddle chunk,
+    # overview and final-grid boundaries, including a valid dirty tail.
+    shape = (7, 11, 389)
+    dense = np.zeros(shape, np.uint8)
+    crops = {}
+    for z, y, x, width in [(0, 1, 3, 5), (1, 2, 7, 1), (2, 5, 15, 7), (4, 3, 24, 8),
+                           (5, 2, 63, 9), (6, 6, 380, 9)]:
+        height = min(5, shape[1] - y)
+        values = np.zeros((height, width), np.uint8)
+        values[:, 0] = 1
+        if z:
+            values[-1, -1] = 1
+        dense[z, y:y + height, x:x + width] = values
+        rows = np.packbits(values, axis=1, bitorder="little")
+        if width % 8:
+            rows[:, -1] |= (0xff << (width % 8)) & 0xff
+        crops[z] = (y, x, y + height, x + width, rows)
+    assert crops[0][-1][0, 0] == 0xe1
+    direct = make_layer(np.zeros(shape, np.uint8), "empty", 80, "direct")
+    packed_layers, dense_layers = [], []
+    for cutoff in (80, 90):
+        layer = make_layer(dense, "global", cutoff, "global")
+        dense_layers.append(layer)
+        packed_layers.append(PackedReviewLayer(layer.metadata, np.asarray(list(crops)), crops.__getitem__,
+                                              (3, 388, 1, 10, 0, 6), int(dense.sum())))
+    dense_layers.append(direct)
+    packed_layers.append(PackedReviewLayer(direct.metadata, np.array([], int), None, (0, -1) * 3, 0))
+    options = dict(review_id="same", grid_id="native", shape_tyx=shape, native_shape_tyx=shape,
+                   geometry=GEOMETRY, chunk_shape=(2, 4, 8), cutoffs_cent=(80, 90))
+    a = write_review_archive(tmp_path / "reference.xtareview", layers=dense_layers, **options)
+    b = write_review_archive(tmp_path / "packed.xtareview", layers=packed_layers, **options)
+    with NativeReviewStore(a) as reference, NativeReviewStore(b) as packed:
+        assert reference.identity == packed.identity
+        assert reference.layers == packed.layers
+        assert packed.layers["empty"]["cutoffs"] == (80,)
+        assert packed.layers["empty"]["segments_by_cutoff"]["80"]["foreground_voxels"] == 0
+        for cutoff in (80, 90):
+            np.testing.assert_array_equal(packed.read_region("global", cutoff, tuple((0, n) for n in shape)), dense)
+            np.testing.assert_array_equal(overview_volume(reference, cutoff)[0], overview_volume(packed, cutoff)[0])
+
+
+@pytest.mark.parametrize("damage", ["invalid_zlib", "unused_bits", "valid_empty", "legacy_valid_empty"])
+def test_family_rejects_damaged_or_substituted_overview_before_publication(tmp_path, damage):
+    from XTA.native_review_store import _archive_digest
+
+    shape = (2, 3, 5)
+    mask = np.zeros(shape, np.uint8)
+    mask[1, 2, 4] = 1
+    source = write_review_archive(tmp_path / "source.xtareview", review_id="source", grid_id="native",
+                                  shape_tyx=shape, native_shape_tyx=shape, geometry=GEOMETRY, cutoffs_cent=[80],
+                                  layers=[make_layer(mask, "global", 80, "global")])
+    with closing(sqlite3.connect(source)) as db, db:
+        payload, = db.execute("SELECT packed FROM native_overviews").fetchone()
+        packed = bytearray(zlib.decompress(payload))
+        if damage == "invalid_zlib":
+            damaged = bytes(len(payload))
+        else:
+            if damage == "unused_bits":
+                packed[-1] |= 0x80
+            else:
+                packed[:] = bytes(len(packed))
+            damaged = zlib.compress(packed, 1)
+        db.execute("UPDATE native_overviews SET packed=?", (damaged,))
+        if damage == "legacy_valid_empty":
+            meta = json.loads(db.execute("SELECT document FROM review").fetchone()[0])
+            for key in ("identity", "manifest_sha256", "overview_sha256"):
+                del meta[key]
+            meta["identity"] = meta["manifest_sha256"] = _archive_digest(meta)
+            db.execute("UPDATE review SET document=?", (json.dumps(meta),))
+    destination = tmp_path / "family.xtareview"
+    with pytest.raises(ValueError, match="overview"):
+        merge_review_archives(destination, {80: source}, review_id="family")
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".xta-review-build-*"))

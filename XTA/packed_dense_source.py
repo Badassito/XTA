@@ -28,11 +28,13 @@ def encode_dense_u8_packed_block(volume, first, count, *, payload_buffer=None,
 
 
 def encode_dense_fields(volume, source_first, count, *, output_first=None, payload_buffer=None,
-                        max_payload_bytes=DENSE_PACKED_PAYLOAD_BYTES):
+                        max_payload_bytes=DENSE_PACKED_PAYLOAD_BYTES, certified_support=None):
     """Return native int64 CVOL fields and packed bytes for at most 64 borrowed slices.
 
     Source slices are local to the volume. Destination z defaults to source_first.
     The caller may reuse its payload slot after the synchronous writer returns.
+    Certified support is the caller's proof for this block. Four -1 coordinates
+    request a full scan. Four zeros prove an empty plane.
     """
     if not isinstance(volume, np.ndarray) or volume.dtype != np.uint8 or volume.ndim != 3:
         raise ValueError('Dense packed encoding requires a borrowed TYX uint8 array')
@@ -55,7 +57,10 @@ def encode_dense_fields(volume, source_first, count, *, output_first=None, paylo
             raise ValueError('Dense packed payload cannot alias its borrowed source')
     # The extension pins the original strided source for each synchronous call.
     destination = first if output_first is None else operator.index(output_first)
-    fields, cursor = kernels.dense_mask_fields(volume, first, count, destination)
+    if certified_support is None:
+        fields, cursor = kernels.dense_mask_fields(volume, first, count, destination)
+    else:
+        fields, cursor = kernels.dense_mask_fields(volume, first, count, destination, certified_support)
     if cursor > cap:
         raise RuntimeError('Dense packed metadata exceeded its preflight bound')
     if payload_buffer is None:

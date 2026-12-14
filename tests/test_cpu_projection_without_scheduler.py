@@ -61,6 +61,37 @@ def test_standalone_stage_facades_decline_without_cuda(monkeypatch):
     assert backprojection._try_acquire_main_process_overlap_gpu_stage(NoCudaProbe(), purpose) is None
 
 
+@pytest.mark.parametrize('family', ['radial', 'spherical'])
+def test_standalone_shell_ranks_fall_back_before_device_admission(tmp_path, monkeypatch, family):
+    import numpy as np
+    from XTA import backprojection, cylindrical_projection, geometry, spherical_projection
+    from XTA.sweep_projection import sweep_rank_projection_reader
+
+    shape = (11, 19, 23)
+    views = geometry.get_view_infos(*shape, cartesian_views=(), radial_views=('transverse',),
+                                    radial_patch_size=13, spherical_views=('transverse',),
+                                    spherical_patch_size=13)
+    view = next(v for v in views if v.family == family)
+    source = np.full((view.num_slices, 13, 13), 137, dtype=np.uint8)
+    coordinator = backprojection._MainProcessGpuStageCoordinator()
+    monkeypatch.setattr(backprojection, '_MAIN_PROCESS_GPU_STAGE_COORDINATOR', coordinator)
+    monkeypatch.setattr(backprojection, 'gpu_backproject_enabled', lambda: True)
+    monkeypatch.setenv('XTA_YOLO_SWEEP_RANK_GPU', '1')
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', '0')
+
+    def unexpected(*args, **kwargs):
+        pytest.fail('Unbound shell reader attempted GPU admission')
+
+    monkeypatch.setattr(cylindrical_projection, '_try_radial_cuda_stage', unexpected)
+    monkeypatch.setattr(spherical_projection, '_try_spherical_cuda_stage', unexpected)
+    with sweep_rank_projection_reader(source, view, shape, tmp_path, level_count=255,
+                                      memory_bytes=64 * 1024**2) as read:
+        assert read.projection_diagnostics()['cuda_reason'] == 'scheduler_unavailable'
+        projected = np.stack([read(z) for z in range(shape[0])])
+    assert np.max(projected) == 137
+    assert not coordinator.is_bound and not coordinator._identities
+
+
 def test_registered_request_cannot_silently_cancel_after_losing_owner(request, monkeypatch):
     from tests.native_stage_test_support import native_coordinator
     coordinator = native_coordinator(request, monkeypatch)

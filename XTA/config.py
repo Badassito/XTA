@@ -1246,11 +1246,11 @@ def build_argparser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
-        "--device", nargs="+", default=None, type=str, metavar="GPU_INDEXES[:cpu]",
+        "--device", nargs="+", default=None, type=str, metavar="GPU_INDEXES|cpu",
         help=(
-            "Inference backends. GPU indexes and cpu both default to absent. Use 0,1,2,3 "
-            "for GPU-only, cpu for CPU-only, or 0,1,2,3:cpu for hybrid inference. GPU "
-            "indexes are torch logical indexes into CUDA_VISIBLE_DEVICES"
+            "Choose one detector backend. Use 0,1,2,3 for CUDA or cpu for OpenVINO. "
+            "GPU indexes are torch logical indexes into CUDA_VISIBLE_DEVICES. "
+            "The native scheduler rejects combined CPU and GPU detector requests."
         ),
     )
     p.add_argument(
@@ -1270,12 +1270,11 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--model", required=True, nargs="+", type=str, metavar="{gpu,cpu,sam}:PATH",
         help=(
-            "Tagged model artifacts. Supply gpu:/path/to/engine, cpu:/path/to/openvino, "
-            "or both detector entries, plus sam:/path/to/bundle for SAM interpolation or extrapolation. "
+            "Tagged model artifacts. Supply gpu:/path/to/engine or cpu:/path/to/openvino, "
+            "plus sam:/path/to/bundle for SAM interpolation or extrapolation. "
             "The SAM bundle is separate from detector scheduling, precision and channels. "
             "The CPU artifact must be an ordinary raw-head OpenVINO segmentation "
-            "IR, not an end-to-end/NMS-embedded export. Hybrid inference requires both "
-            "entries"
+            "IR without embedded NMS."
         ),
     )
     p.add_argument(
@@ -1300,8 +1299,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument(
         "--batch", nargs="+", default=None, type=str, metavar="[{gpu,cpu}:]N",
         help=(
-            "Backend-specific static model batch. Use gpu:1 cpu:1 in hybrid mode; a "
-            "single untagged value is accepted for a single-backend run. Cartesian sources "
+            "Static model batch for the selected backend. Use gpu:1, cpu:1 or a single "
+            "untagged value. Cartesian sources "
             "extend a final partial batch by repeating the last real slice and discard those "
             "synthetic results. Azimuthal sources wrap across the 0/180 seam, mirror radius (u) "
             "after odd seam crossings, and merge each prediction into its wrapped destination"
@@ -1330,8 +1329,8 @@ def build_argparser() -> argparse.ArgumentParser:
         "--quantize", nargs="+", default=None, type=str, metavar="[{gpu,cpu}:]PRECISION",
         help=(
             "Backend-specific execution precision. GPU accepts auto/fp16/fp32 and exported "
-            "quantized schemes; CPU accepts auto/bf16/fp32/fp16/int8. Hybrid values must be "
-            "tagged, for example gpu:fp16 cpu:bf16"
+            "quantized schemes. CPU accepts auto/bf16/fp32/fp16/int8. "
+            "Use a matching tag such as gpu:fp16 or cpu:bf16."
         ),
     )
     p.add_argument(

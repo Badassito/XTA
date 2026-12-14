@@ -270,7 +270,7 @@ def _publish_metadata(path, record):
 
 def _header(path):
     try:
-        record, _ = _read_json(path/_HEADER/_METADATA)
+        record, state = _read_json(path/_HEADER/_METADATA)
     except FileNotFoundError as error:
         raise GrayCacheUnavailable('Gray cache initialization has not committed a header') from error
     except OSError as error:
@@ -281,7 +281,7 @@ def _header(path):
     if hashlib.sha256(encoded).hexdigest() != record.get('spec_digest'):
         raise GrayCacheError('Gray cache header identity differs from its digest')
     return dict(schema=SCHEMA, spec=spec, spec_digest=record['spec_digest'], sealed=False,
-                content_digest=None, chunk_shape=[DEPTH, TILE, TILE], codecs=[]), shape, centers
+                content_digest=None, chunk_shape=[DEPTH, TILE, TILE], codecs=[]), shape, centers, state
 
 
 def _tile_boxes(shape):
@@ -392,7 +392,7 @@ class GrayCacheWriter:
             (self.path/_FRAME_CLAIMS).mkdir(exist_ok=True)
             if not (self.path/_HEADER/_METADATA).is_file():
                 _publish_metadata(self.path/_HEADER, dict(schema=SCHEMA, spec=self.spec, spec_digest=self.spec_digest))
-            metadata, _, _ = _header(self.path)
+            metadata, _, _, self._header_state = _header(self.path)
             if metadata['spec_digest'] != self.spec_digest:
                 raise GrayCacheError('Existing gray cache has a different identity')
         except OSError as error:
@@ -498,11 +498,26 @@ class GrayCacheWriter:
                  write_host_seconds=write_seconds, **counters)
         return True
 
+    def _check_header_identity(self):
+        # The header is immutable. A single stat keeps incomplete attempts
+        # cheap even when the view specification is large.
+        if _file_state(self.path/_HEADER/_METADATA) != self._header_state:
+            raise GrayCacheError('Gray cache header identity changed during capture')
+
+    def _validate_published_seal(self):
+        # Only the winner knows which packet index it published. A racing
+        # writer must authenticate the actual index before reporting success.
+        record, _ = _read_json(self.path/_SEAL/_METADATA)
+        _sealed_index(record, self.spec_digest, self.centers)
+        self._check_header_identity()
+        return True
+
     def seal(self):
         try:
+            self._check_header_identity()
             seal_path = self.path/_SEAL
             if seal_path.exists():
-                return True
+                return self._validate_published_seal()
             candidates = sorted(item for item in self.path.iterdir() if _PACKET_NAME.fullmatch(item.name))
             # Most task tails are incomplete. Use committed filenames for the
             # cheap count test and inspect metadata only at full coverage.
@@ -522,9 +537,12 @@ class GrayCacheWriter:
                 rows.append([path.name, ids, index_digest, info.st_size, pixel_digest, codecs])
             if seen != self.centers:
                 return False
-            _publish_metadata(seal_path, dict(schema=SCHEMA, spec_digest=self.spec_digest,
+            record = dict(schema=SCHEMA, spec_digest=self.spec_digest,
                 packets=rows, content_digest=_content_digest(rows, self.spec_digest),
-                packet_index_digest=hashlib.sha256(_json_bytes(rows)).hexdigest()))
+                packet_index_digest=hashlib.sha256(_json_bytes(rows)).hexdigest())
+            self._check_header_identity()
+            if not _publish_metadata(seal_path, record):
+                return self._validate_published_seal()
             return True
         except GrayCacheUnavailable as error:
             self.disabled_reason = str(error)
@@ -558,7 +576,7 @@ class GrayCacheReader:
         self._frames, self._seal_state = None, None
         self._packet_states = {}
         self._last_packet = None
-        self._metadata, self.shape, self.centers = _header(self.path)
+        self._metadata, self.shape, self.centers, _ = _header(self.path)
         if expected_spec is not None and _spec(expected_spec)[0] != self._metadata['spec']:
             raise GrayCacheError('Gray cache identity does not match the requested view')
         self._check()

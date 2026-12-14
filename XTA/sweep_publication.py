@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import time
 from urllib.parse import quote
@@ -697,3 +698,105 @@ def publish_sweep_archives(destination, archive_branches, *, sweep_id, expected_
         for directory, _, _ in os.walk(stage, topdown=False):
             _fsync_parent_directory(Path(directory))
     return records
+
+
+class SweepArchiveWriter:
+    """One private family writer consumes settled CVOLs while later children run."""
+
+    def __init__(self, destination, *, sweep_id, cutoffs, expected_grids, native_shape):
+        self.destination = Path(destination)
+        self.sweep_id = sweep_id
+        self.cutoffs = tuple(sorted(cutoffs))
+        self.expected_grids = expected_grids
+        self.native_shape = tuple(native_shape)
+        self.metadata = {}
+        self.rows = defaultdict(list)
+        self.seals = defaultdict(dict)
+        self.pending = deque()
+        self.directory = _staged_sweep_directory(self.destination, prefix=".review-archives.atomic-result-")
+        self.stage = self.directory.__enter__()
+        try:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="review-family")
+        except BaseException as error:
+            self.directory.__exit__(type(error), error, error.__traceback__)
+            raise
+        self.closed = False
+
+    def submit(self, cutoff, contributions):
+        # Only small path/digest descriptors queue. A single writer owns all
+        # packed preparation memory and all SQLite writes across all grids.
+        while self.pending and (self.pending[0].done() or len(self.pending) >= 2):
+            self.pending.popleft().result()
+        self.pending.append(self.executor.submit(self._ingest, cutoff, contributions))
+
+    def _ingest(self, cutoff, contributions):
+        from .review_archive import _emit_layers, _initialize_archive, _metadata, _source_without_scalar_cutoff
+        from .review_layer_sources import read_review_contribution
+
+        if cutoff not in self.cutoffs or set(contributions) != set(self.expected_grids):
+            raise ValueError("Review contribution grid or cutoff inventory differs from the request")
+        for grid, (path, seal, source_dir) in contributions.items():
+            branch, layers = read_review_contribution(path, seal, source_dir)
+            with closing(layers):
+                if (branch["grid_id"] != grid or tuple(branch["shape"]) != tuple(self.expected_grids[grid])
+                        or tuple(branch["native_shape_tyx"]) != self.native_shape):
+                    raise ValueError("Review archive geometry differs from the requested output grid")
+                source = branch["source_record"]
+                if (branch["cutoffs"] != [cutoff] or source.get("confidence_threshold_exact") != cutoff / 100
+                        or "preview_edit" in source or cutoff in self.seals[grid]):
+                    raise ValueError("Review contribution does not bind a unique original scalar cutoff")
+                family = _metadata(self.sweep_id, grid, branch["shape"], self.native_shape, branch["geometry"],
+                                   self.cutoffs, None, branch["chunk_shape"], _source_without_scalar_cutoff(source),
+                                   branch["axial_crop"])
+                if family != self.metadata.setdefault(grid, family) or family["grid_role"] != branch["grid_role"]:
+                    raise ValueError("Review branches disagree on source or grid geometry")
+                archive = self.stage / f"{grid}.xtareview"
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(archive)) as db:
+                    if not self.seals[grid]:
+                        _initialize_archive(db)
+                    else:
+                        db.execute("PRAGMA journal_mode=OFF")
+                        db.execute("PRAGMA synchronous=OFF")
+                    self.rows[grid].extend(_emit_layers(db, branch, layers))
+                    db.commit()
+                self.seals[grid][cutoff] = seal
+
+    def finish(self):
+        from .review_archive import _seal_archive
+
+        try:
+            for future in self.pending:
+                future.result()
+            records = []
+            for grid, shape in self.expected_grids.items():
+                if set(self.seals[grid]) != set(self.cutoffs):
+                    raise ValueError("Review contributions are incomplete")
+                relative = Path(f"{grid}.xtareview")
+                path = self.stage / relative
+                metadata = self.metadata[grid]
+                metadata["source_contribution_ids"] = self.seals[grid]
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("PRAGMA journal_mode=OFF")
+                    db.execute("PRAGMA synchronous=OFF")
+                    _seal_archive(db, metadata, self.rows[grid])
+                with path.open("rb+") as stream:
+                    os.fsync(stream.fileno())
+                records.append(dict(grid=grid, path=(Path(self.destination.name) / relative).as_posix(),
+                                    shape_t_y_x=list(shape), cutoffs_hundredths=list(self.cutoffs)))
+            for directory, _, _ in os.walk(self.stage, topdown=False):
+                _fsync_parent_directory(Path(directory))
+        except BaseException:
+            self.abort()
+            raise
+        self.executor.shutdown(wait=True)
+        self.closed = True
+        self.directory.__exit__(None, None, None)
+        return records
+
+    def abort(self):
+        if not self.closed:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+            self.closed = True
+            error = RuntimeError("Discarding incomplete private review archives")
+            self.directory.__exit__(type(error), error, None)

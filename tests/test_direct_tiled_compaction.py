@@ -130,7 +130,7 @@ class DirectTiledDispatchTests(unittest.TestCase):
         self.assertEqual(len(actual), 4)
         lines = [line for line in output.getvalue().splitlines() if line.startswith('Direct compaction summary-test:')]
         self.assertEqual(len(lines), 1)
-        self.assertIn('exact_retina=4, synchronized=0, failed_probes=0', lines[0])
+        self.assertIn('exact_retina=4, batched_retina=0, synchronized=0, failed_probes=0', lines[0])
         self.assertEqual(build.call_count, 4)
 
     def test_fp32_guard_preserves_precision_and_qualified_shapes(self):

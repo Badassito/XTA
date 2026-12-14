@@ -1,4 +1,4 @@
-"""Durable, atomic publication for small JSON artifacts."""
+"""Atomic publication for small artifacts, durable by default."""
 
 from __future__ import annotations
 
@@ -172,8 +172,11 @@ def _replace_published_json(stage: Path, destination: Path) -> None:
 
 
 @contextmanager
-def _atomic_file_writer(destination: Path, *, suffix: str = ".assembling", encoding: str | None = None):
-    """Write a sibling stage and commit it after the supported syncs."""
+def _atomic_file_writer(
+    destination: Path, *, suffix: str = ".assembling", encoding: str | None = None,
+    durable: bool = True,
+):
+    """Close a sibling stage before replacing its destination atomically."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, stage_name = tempfile.mkstemp(
         prefix=f".{destination.name}.", suffix=suffix, dir=destination.parent
@@ -183,13 +186,15 @@ def _atomic_file_writer(destination: Path, *, suffix: str = ".assembling", encod
         mode = "wb" if encoding is None else "w"
         with os.fdopen(descriptor, mode, encoding=encoding, newline=None if encoding is None else "\n") as handle:
             yield handle
-            handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
         # Windows can reject simultaneous replacements of one destination.
         # Independent artifacts remain free to publish concurrently.
         with _destination_lock(destination):
             _replace_published_json(stage, destination)
-            _fsync_parent_directory(destination.parent)
+            if durable:
+                _fsync_parent_directory(destination.parent)
     finally:
         stage.unlink(missing_ok=True)
 
@@ -202,13 +207,16 @@ def write_json_atomic(
     trailing_newline: bool = False,
     suffix: str = ".assembling",
     return_byte_count: bool = False,
+    durable: bool = True,
 ) -> Path | int:
-    """Publish strict JSON, acknowledging success only after supported syncs.
+    """Publish strict JSON, syncing the file and its parent by default.
 
     A unique sibling stage keeps concurrent writers independent. A failed write or
     file sync leaves the previous artifact intact; a failed supported directory
     sync raises even if the replacement has already become visible. Callers can
     request the exact serialized size instead of the destination path.
+    Pass ``durable=False`` for private job records that only need atomic
+    visibility to other processes. Archive members always require durability.
     """
 
     serialized = json.dumps(
@@ -224,10 +232,12 @@ def write_json_atomic(
     destination = Path(path)
     archived = split_reference(destination)
     if archived is not None:
+        if not durable:
+            raise ValueError("Transient JSON publication requires a standalone file")
         archive, member = archived
         append_members(archive, {member: serialized.encode("utf-8")}, replace=True)
     else:
-        with _atomic_file_writer(destination, suffix=suffix, encoding="utf-8") as handle:
+        with _atomic_file_writer(destination, suffix=suffix, encoding="utf-8", durable=durable) as handle:
             handle.write(serialized)
     # ensure_ascii=True and explicit LF newlines make every character one byte.
     return len(serialized) if return_byte_count else destination

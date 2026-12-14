@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import unittest
+import weakref
 from unittest import mock
 
 import numpy as np
@@ -46,7 +47,7 @@ def _runner(request_count: int = 2) -> workers._OpenVinoCpuSegmenter:
     runner = workers._OpenVinoCpuSegmenter.__new__(workers._OpenVinoCpuSegmenter)
     runner.request_count = int(request_count)
     runner.batch = 1
-    runner.infer_queue = _FakeAsyncInferQueue()
+    runner._configure_infer_queue(_FakeAsyncInferQueue())
     runner.output_ports = (object(),)
     runner.expected_class_count = None
     runner.input_name = 'images'
@@ -65,13 +66,15 @@ def _source(batch_count: int) -> list[tuple[None, list[np.ndarray], None]]:
 
 
 def _run(
-    runner: workers._OpenVinoCpuSegmenter,
+    infer,
     source: object,
     *,
     num_frames: int,
+    destination=None,
 ) -> tuple[dict[str, object], np.ndarray]:
-    destination = np.zeros((int(num_frames), 1, 1), dtype=np.uint8)
-    stats = runner.infer_source_to_union(
+    if destination is None:
+        destination = np.zeros((int(num_frames), 1, 1), dtype=np.uint8)
+    stats = infer(
         source,
         num_frames=int(num_frames),
         out_size=1,
@@ -139,7 +142,7 @@ class OpenVinoOutputConcurrencyTests(unittest.TestCase):
                 workers, '_cleanup_prediction_slice_inplace', return_value=True,
             ),
         ):
-            stats, destination = _run(runner, _source(2), num_frames=2)
+            stats, destination = _run(runner.infer_source_to_union, _source(2), num_frames=2)
 
         self.assertEqual(maximum_active, 2)
         self.assertEqual(stats['prediction_count'], 3)
@@ -174,13 +177,104 @@ class OpenVinoOutputConcurrencyTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 RuntimeError, 'earliest submitted batch failed',
             ) as raised:
-                _run(runner, _source(2), num_frames=2)
+                _run(runner.infer_source_to_union, _source(2), num_frames=2)
 
         self.assertIsInstance(raised.exception.__cause__, ValueError)
         self.assertFalse(any(
             thread.name.startswith('openvino-output-consumer-')
             for thread in threading.enumerate()
         ))
+
+    def test_failed_native_wait_rejects_late_callback_during_next_pass(self) -> None:
+        runner = _runner()
+        requests = runner.infer_queue
+        stale_destination = np.zeros((1, 1, 1), dtype=np.uint8)
+        delayed = []
+
+        def wait_all():
+            submission = requests.pending.pop()
+            if not delayed:
+                delayed.append(submission)
+                raise RuntimeError('injected wait failure')
+            # OpenVINO userdata can outlive a failed wait. Keep the failed pass
+            # traceback alive so this also exercises an owner that still exists.
+            requests.callback(_FakeInferRequest(19), delayed[0])
+            requests.callback(_FakeInferRequest(42), submission)
+
+        def process(frame_index, value, _size, target, *args, **kwargs):
+            target[frame_index] = value
+            return 1, 1
+
+        with (
+            mock.patch.object(requests, 'wait_all', side_effect=wait_all),
+            mock.patch.object(workers, '_openvino_cpu_payloads_from_outputs',
+                              side_effect=lambda payload, **kwargs: [int(payload[0][0])]),
+            mock.patch.object(workers, '_process_cpu_retina_prediction_frame', side_effect=process),
+            mock.patch.object(workers, '_cleanup_prediction_slice_inplace', return_value=True),
+            runner.output_session() as infer,
+        ):
+            try:
+                _run(infer, _source(1), num_frames=1, destination=stale_destination)
+            except RuntimeError as exc:
+                self.assertEqual(str(exc), 'injected wait failure')
+                stats, destination = _run(infer, _source(1), num_frames=1)
+            else:
+                self.fail('the wait failure was lost')
+
+        self.assertEqual(int(stale_destination[0, 0, 0]), 0)
+        self.assertEqual(int(destination[0, 0, 0]), 42)
+        self.assertEqual(stats['openvino_output_copy_count'], 1)
+        self.assertEqual(stats['frames_with_predictions'], 1)
+
+    def test_callback_copy_failure_is_scoped_to_its_pass(self) -> None:
+        runner = _runner()
+        requests = runner.infer_queue
+        bad_request = mock.Mock()
+        bad_request.get_output_tensor.side_effect = ValueError('tensor copy failed')
+        responses = iter((bad_request, _FakeInferRequest(20)))
+
+        def wait_all():
+            requests.callback(next(responses), requests.pending.pop())
+
+        with (
+            mock.patch.object(requests, 'wait_all', side_effect=wait_all),
+            mock.patch.object(workers, '_openvino_cpu_payloads_from_outputs', return_value=[object()]),
+            mock.patch.object(workers, '_process_cpu_retina_prediction_frame', return_value=(1, 1)),
+            mock.patch.object(workers, '_cleanup_prediction_slice_inplace', return_value=True),
+            runner.output_session() as infer,
+        ):
+            with self.assertRaisesRegex(RuntimeError, 'tensor copy failed') as caught:
+                _run(infer, _source(1), num_frames=1)
+            self.assertIsInstance(caught.exception.__cause__, ValueError)
+            stats, _ = _run(infer, _source(1), num_frames=1)
+            self.assertEqual(stats['openvino_output_copy_count'], 1)
+            self.assertEqual(stats['prediction_count'], 1)
+
+    def test_successful_wait_requires_every_forward_callback(self) -> None:
+        runner = _runner()
+        with mock.patch.object(runner.infer_queue, 'wait_all'):
+            with self.assertRaisesRegex(RuntimeError, 'completed 0/1 forward callbacks'):
+                _run(runner.infer_source_to_union, _source(1), num_frames=1)
+
+    def test_idle_consumers_and_native_userdata_release_finished_pass(self) -> None:
+        runner = _runner()
+        with (
+            mock.patch.object(workers, '_openvino_cpu_payloads_from_outputs', return_value=[object()]),
+            mock.patch.object(workers, '_process_cpu_retina_prediction_frame',
+                              new=lambda *args, **kwargs: (0, 0)),
+            mock.patch.object(workers, '_cleanup_prediction_slice_inplace', new=lambda *a, **k: False),
+            runner.output_session() as infer,
+        ):
+            stats, destination = _run(infer, _source(1), num_frames=1)
+            self.assertEqual(stats['openvino_output_copy_count'], 1)
+            # This fixture retains the submitted userdata like a reusable request slot.
+            self.assertEqual(len(runner.infer_queue.pending), 1)
+            ref = weakref.ref(destination)
+            del destination
+            self.assertIsNone(ref())
+
+        with self.assertRaisesRegex(RuntimeError, 'active task thread'):
+            _run(infer, _source(1), num_frames=1)
 
     def test_source_failure_still_drains_submitted_inference(self) -> None:
         runner = _runner(request_count=2)

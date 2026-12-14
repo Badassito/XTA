@@ -124,6 +124,87 @@ Index source_pixel(Index pixel, Index native_length, Index source_length) {
     return scaled >= double(source_length) ? source_length - 1 : Index(scaled);
 }
 
+struct XSpan {
+    Index first, stop;
+};
+
+// Clip only the broad phase. The pixel loop still decides all closed boundaries,
+// nearest-shell ties, shared cube edges and patch membership in its original order.
+class SphericalRowBounds {
+    struct Plane { double x, y, z; };
+    std::array<Plane, 4> planes_{};
+    double outer_squared_ = 0., inner_squared_ = 0., face_slack_ = 0.;
+    bool enabled_ = false;
+
+public:
+    SphericalRowBounds(const Projection& cfg, const double (&matrix)[3][3]) {
+        const auto extent = std::max({cfg.work_w, cfg.work_h, cfg.work_t});
+        // Direct kernel callers can supply extreme shapes, radii or non-rigid
+        // matrices. Outside this arithmetic envelope keep the literal traversal.
+        if (std::max({extent, cfg.out_w, cfg.out_h, cfg.out_t}) > std::numeric_limits<int>::max()
+            || cfg.maximum < 0. || cfg.maximum > 2. * extent) return;
+        for (const auto& row : matrix) {
+            for (double value : row) if (std::abs(value) > 2.) return;
+        }
+        auto coefficients = [&](int axis) {
+            const auto [n, r, u] = face_direction(cfg.face, matrix[axis][0],
+                                                  matrix[axis][1], matrix[axis][2]);
+            return std::array<double, 4>{n - r, n + r, n - u, n + u};
+        };
+        const auto x = coefficients(0), y = coefficients(1), z = coefficients(2);
+        for (int i = 0; i < 4; ++i) planes_[i] = {x[i], y[i], z[i]};
+
+        // In work coordinates each centered component is bounded by extent,
+        // every matrix term by 2*extent, and each squared radius by 4*extent^2.
+        // Absolute slack covers cancellation, reordered dot products and the
+        // normalized face and radial tolerances (8 eps), even at tangencies.
+        face_slack_ = 1024. * std::numeric_limits<double>::epsilon() * extent;
+        const double radius_slack = face_slack_ * extent;
+        const double inner = std::max(0., cfg.minimum);
+        inner_squared_ = inner * inner - radius_slack;
+        outer_squared_ = cfg.maximum * cfg.maximum + radius_slack;
+        enabled_ = true;
+    }
+
+    std::array<XSpan, 2> spans(const Projection& cfg, double dy, double dz,
+                               Index first, Index stop) const {
+        const XSpan empty{stop, stop};
+        if (!enabled_ || stop - first < 64) return {XSpan{first, stop}, empty};
+        const double transverse = dy * dy + dz * dz;
+        if (transverse > outer_squared_) return {empty, empty};
+        double hi = std::sqrt(outer_squared_ - transverse), lo = -hi;
+        for (const auto& p : planes_) {
+            const double offset = p.y * dy + p.z * dz + face_slack_;
+            // A face plane almost parallel to the row can only reject the
+            // whole interval if even its best endpoint is strictly outside.
+            if (std::abs(p.x) <= roundoff) {
+                if (offset + p.x * (p.x < 0. ? lo : hi) < 0.) return {empty, empty};
+            } else if (p.x > 0.) {
+                lo = std::max(lo, -offset / p.x);
+            } else {
+                hi = std::min(hi, -offset / p.x);
+            }
+            if (lo > hi) return {empty, empty};
+        }
+        // Round outwards in global output coordinates, then intersect with
+        // this strip. Clamp before converting to Index for anisotropic grids.
+        auto column = [&](double dx) {
+            return dx * double(cfg.out_w) / double(cfg.work_w) + (double(cfg.out_w) - 1.) * .5;
+        };
+        auto clipped = [&](double x) {
+            return static_cast<Index>(std::clamp(x, double(first), double(stop)));
+        };
+        first = clipped(std::floor(column(lo)));
+        stop = clipped(std::ceil(column(hi)) + 1.);
+        if (inner_squared_ <= transverse) return {XSpan{first, stop}, empty};
+        const double hole = std::sqrt(inner_squared_ - transverse);
+        const auto left = clipped(std::floor(column(-hole)) + 1.);
+        const auto right = clipped(std::ceil(column(hole)));
+        if (left >= right) return {XSpan{first, stop}, empty};
+        return {XSpan{first, left}, XSpan{right, stop}};
+    }
+};
+
 template<bool UseHint>
 void project_pixels(const ShellSource& source, const Buffer& radii, const Buffer& boxes,
                     const Projection& cfg, const Buffer& output, const ShellIndexHint& shell_hint,
@@ -135,6 +216,7 @@ void project_pixels(const ShellSource& source, const Buffer& radii, const Buffer
     const double dz_rotation[] = {dz * matrix[2][0], dz * matrix[2][1], dz * matrix[2][2]};
     const double dz_squared = dz * dz;
     ShellSearch shell_search;
+    const SphericalRowBounds bounds(cfg, matrix);
     Index pixel = cfg.first, x = pixel % width + cfg.rectangle_x, y = pixel / width + cfg.rectangle_y;
     while (pixel < cfg.stop) {
         const Index row_end = pixel + std::min(cfg.stop - pixel, width - (x - cfg.rectangle_x));
@@ -147,57 +229,61 @@ void project_pixels(const ShellSource& source, const Buffer& radii, const Buffer
             pixel = row_end;
         } else {
             const double dy_rotation[] = {dy * matrix[1][0], dy * matrix[1][1], dy * matrix[1][2]};
-            for (; pixel < row_end; ++pixel, ++x) {
-                const auto dx = ((double(x) + 0.5) - double(cfg.out_w) / 2.0) * double(cfg.work_w) / double(cfg.out_w);
-                const auto radius = std::sqrt((dx * dx + dy * dy) + dz_squared);
-                if ((radius < cfg.minimum && cfg.minimum - radius > roundoff * std::max(radius, cfg.minimum))
-                    || (radius > cfg.maximum && radius - cfg.maximum > roundoff * std::max(radius, cfg.maximum))) {
-                    continue;
-                }
-
-                Index shell = -1;
-                if (cfg.use_boxes) {
-                    shell = shell_search.nearest<UseHint>(radii, shell_hint, radius);
-                    if (boxes.load<std::int64_t>(shell, 1) <= boxes.load<std::int64_t>(shell, 0)
-                        || boxes.load<std::int64_t>(shell, 3) <= boxes.load<std::int64_t>(shell, 2)) {
+            const auto spans = bounds.spans(cfg, dy, dz, x, x + (row_end - pixel));
+            for (const auto& span : spans) {
+                for (Index column_x = span.first; column_x < span.stop; ++column_x) {
+                    const auto dx = ((double(column_x) + 0.5) - double(cfg.out_w) / 2.0) * double(cfg.work_w) / double(cfg.out_w);
+                    const auto radius = std::sqrt((dx * dx + dy * dy) + dz_squared);
+                    if ((radius < cfg.minimum && cfg.minimum - radius > roundoff * std::max(radius, cfg.minimum))
+                        || (radius > cfg.maximum && radius - cfg.maximum > roundoff * std::max(radius, cfg.maximum))) {
                         continue;
                     }
+
+                    Index shell = -1;
+                    if (cfg.use_boxes) {
+                        shell = shell_search.nearest<UseHint>(radii, shell_hint, radius);
+                        if (boxes.load<std::int64_t>(shell, 1) <= boxes.load<std::int64_t>(shell, 0)
+                            || boxes.load<std::int64_t>(shell, 3) <= boxes.load<std::int64_t>(shell, 2)) {
+                            continue;
+                        }
+                    }
+                    auto local = [&](int col) {
+                        return (dx * matrix[0][col] + dy_rotation[col]) + dz_rotation[col];
+                    };
+                    double lx = local(0), ly = local(1), lz = local(2);
+                    const double scale = std::max({std::abs(lx), std::abs(ly), std::abs(lz)});
+                    if (scale == 0.0 || !std::isfinite(scale)) {
+                        continue;
+                    }
+                    lx /= scale;
+                    ly /= scale;
+                    lz /= scale;
+                    auto [normal, right, up] = face_direction(cfg.face, lx, ly, lz);
+                    if (normal <= 0.0 || normal + roundoff < std::max(std::abs(right), std::abs(up))) {
+                        continue;
+                    }
+                    const double norm = std::sqrt((lx * lx + ly * ly) + lz * lz);
+                    auto [u, v] = face_coordinates(normal / norm, right / norm, up / norm);
+                    u = std::min(1.0, std::max(-1.0, u));
+                    v = std::min(1.0, std::max(-1.0, v));
+                    const Index column = round_even((u + 1.0) * double(cfg.intervals) / 2.0) - cfg.origin_u;
+                    const Index row = round_even((1.0 - v) * double(cfg.intervals) / 2.0) - cfg.origin_v;
+                    if (row < 0 || row >= cfg.native_h || column < 0 || column >= cfg.native_w) {
+                        continue;
+                    }
+                    const auto pr = source_pixel(row, cfg.native_h, source_h);
+                    const auto pc = source_pixel(column, cfg.native_w, source_w);
+                    if (!cfg.use_boxes) {
+                        shell = shell_search.nearest<UseHint>(radii, shell_hint, radius);
+                    } else if (pr < boxes.load<std::int64_t>(shell, 0) || pr >= boxes.load<std::int64_t>(shell, 1)
+                               || pc < boxes.load<std::int64_t>(shell, 2) || pc >= boxes.load<std::int64_t>(shell, 3)) {
+                        continue;
+                    }
+                    const auto value = source.uint8(shell, pr, pc);
+                    output.store(cfg.scalar_max ? value : std::uint8_t(value != 0), (pixel - cfg.first) + (column_x - x));
                 }
-                auto local = [&](int col) {
-                    return (dx * matrix[0][col] + dy_rotation[col]) + dz_rotation[col];
-                };
-                double lx = local(0), ly = local(1), lz = local(2);
-                const double scale = std::max({std::abs(lx), std::abs(ly), std::abs(lz)});
-                if (scale == 0.0 || !std::isfinite(scale)) {
-                    continue;
-                }
-                lx /= scale;
-                ly /= scale;
-                lz /= scale;
-                auto [normal, right, up] = face_direction(cfg.face, lx, ly, lz);
-                if (normal <= 0.0 || normal + roundoff < std::max(std::abs(right), std::abs(up))) {
-                    continue;
-                }
-                const double norm = std::sqrt((lx * lx + ly * ly) + lz * lz);
-                auto [u, v] = face_coordinates(normal / norm, right / norm, up / norm);
-                u = std::min(1.0, std::max(-1.0, u));
-                v = std::min(1.0, std::max(-1.0, v));
-                const Index column = round_even((u + 1.0) * double(cfg.intervals) / 2.0) - cfg.origin_u;
-                const Index row = round_even((1.0 - v) * double(cfg.intervals) / 2.0) - cfg.origin_v;
-                if (row < 0 || row >= cfg.native_h || column < 0 || column >= cfg.native_w) {
-                    continue;
-                }
-                const auto pr = source_pixel(row, cfg.native_h, source_h);
-                const auto pc = source_pixel(column, cfg.native_w, source_w);
-                if (!cfg.use_boxes) {
-                    shell = shell_search.nearest<UseHint>(radii, shell_hint, radius);
-                } else if (pr < boxes.load<std::int64_t>(shell, 0) || pr >= boxes.load<std::int64_t>(shell, 1)
-                           || pc < boxes.load<std::int64_t>(shell, 2) || pc >= boxes.load<std::int64_t>(shell, 3)) {
-                    continue;
-                }
-                const auto value = source.uint8(shell, pr, pc);
-                output.store(cfg.scalar_max ? value : std::uint8_t(value != 0), pixel - cfg.first);
             }
+            pixel = row_end;
         }
         x = cfg.rectangle_x;
         ++y;

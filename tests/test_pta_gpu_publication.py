@@ -800,6 +800,48 @@ class GpuPublicationTests(unittest.TestCase):
                 self.assertEqual(fixture.execute()[0], 2)
                 self.assertEqual(fixture.charges, [2 * 2 * 3 * (channels + 1)] * 2)
 
+    def test_worker_reserves_sparse_storage_only_for_private_unlabeled_identity(self):
+        fixture = self.worker_fixture(labels=False)
+        items = fixture.namespace['_render_gpu_item_group']()
+        for item in items:
+            candidate, = item.candidates
+            candidate.augmentation_index = 0
+            candidate.augmentation_seed = None
+            candidate.foreground = False
+        fixture.namespace['_gpu_identity_fast_path_eligible'] = lambda batch, seeds: all(
+            all(seed is None for seed in row) for row in seeds)
+        def identity(runtime, batch):
+            images, masks = self.images_masks()
+            masks.array = np.broadcast_to(np.zeros((1, 1, 1), np.uint8), masks.shape)
+            masks.clone_error = AssertionError('identity mask became dense')
+            return images, masks
+        fixture.namespace['_apply_gpu_identity_batch_many'] = identity
+        self.assertEqual(fixture.execute()[0], 2)
+        self.assertEqual(fixture.charges, [13, 13])
+        self.assertEqual(fixture.calls, [])
+
+    def test_label_export_funds_dense_materialization_before_snapshot(self):
+        entered, release = threading.Event(), threading.Event()
+        images, masks = self.images_masks()
+        masks.array = np.broadcast_to(np.zeros((1, 1, 1), np.uint8), masks.shape)
+        masks.untyped_storage = lambda: SimpleNamespace(data_ptr=lambda: 1, nbytes=lambda: 1)
+        def consume(**kwargs):
+            self.assertNotIn('private_identity_zeros', kwargs)
+            self.assertIs(kwargs['batch_masks'], masks.last_clone)
+            entered.set()
+            self.assertTrue(release.wait(5))
+        task = self.resources.task(consume, None)
+        try:
+            with task.reserve(13) as slot:
+                task.submit(slot, dict(batch_images=images, batch_masks=masks,
+                                       candidates=[SimpleNamespace(label_enabled=True)]),
+                            private_identity_zeros=True)
+            self.assertTrue(entered.wait(5))
+            self.assertEqual(task.gpu.pending_bytes, 19)
+        finally:
+            release.set()
+            task.close()
+
     def test_worker_host_write_failure_prevents_successful_result(self):
         fixture = self.worker_fixture()
         file_entered, release_file = threading.Event(), threading.Event()
@@ -882,6 +924,56 @@ class GpuPublicationTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('XTA_TEST_PTA_GPU_PUBLICATION') == '1',
                      'opt-in real CUDA; run only while holding Scratch/Temp/GPU_LOCK')
 class GpuPublicationCudaTests(unittest.TestCase):
+    def test_private_identity_keeps_one_byte_backing_through_late_reader(self):
+        import torch
+        from XTA.pta_workers import _apply_gpu_identity_batch_many
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA unavailable')
+        runtime = {'torch': torch, 'device_id': 0}
+        candidate = SimpleNamespace(label_enabled=False)
+        image = torch.full((1024, 1024), 11, dtype=torch.uint8, device='cuda:0')
+        item = SimpleNamespace(image=image, candidates=(candidate,), output_size=image.shape,
+                               channel_kind='gray', channel_count=1)
+        images, masks = _apply_gpu_identity_batch_many(runtime, [item])
+        self.assertEqual(masks.untyped_storage().nbytes(), 1)
+        self.assertEqual(masks.stride()[-2:], (0, 0))
+        resources = publication.GpuPublicationResources(runtime, cpu_threads=1)
+        entered, release = threading.Event(), threading.Event()
+        results = []
+        def read(batch_images, batch_masks, candidates, publication, private_identity_zeros=False):
+            if private_identity_zeros:
+                entered.set()
+                self.assertTrue(release.wait(10))
+            return (batch_masks.untyped_storage().nbytes(), int(batch_masks.max()),
+                    int(batch_images[0, 0, 0, 0]))
+
+        task = resources.task(read, results.append)
+        try:
+            before = torch.cuda.memory_allocated()
+            kwargs = dict(batch_images=images, batch_masks=masks, candidates=[candidate])
+            with task.reserve(2 * images.numel() + 1) as slot:
+                task.submit(slot, kwargs, private_identity_zeros=True)
+            self.assertTrue(entered.wait(10))
+            self.assertEqual(task.gpu.pending_bytes, 2 * images.numel() + 1)
+            self.assertLess(torch.cuda.memory_allocated() - before, images.numel() + masks.numel() // 4)
+            images.fill_(29)
+            external = torch.full((1, 1, 1), 7, device='cuda:0', dtype=torch.uint8)
+            kwargs['batch_masks'] = external.expand_as(masks)
+            with task.reserve(2 * (images.numel() + masks.numel())) as slot:
+                task.submit(slot, kwargs)
+            external.fill_(99)
+            images.fill_(99)
+            release.set()
+            task.close()
+            self.assertEqual(results, [(1, 0, 11), (masks.numel(), 7, 29)])
+        finally:
+            release.set()
+            try:
+                task.close()
+            finally:
+                resources.finalizer.cancel()
+                resources.close()
+
     def test_policy_buffer_reuse_preserves_previous_batch_while_cpu_consumer_blocks(self):
         import torch
         if not torch.cuda.is_available():

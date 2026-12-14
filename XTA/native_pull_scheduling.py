@@ -1,10 +1,10 @@
 """Bounded CPU sharing for native destination projections in a pipeline run.
 
 Each stream retains destination order and owns its output planes. The shared
-executor schedules independent planes fairly without changing Numba's global
-thread settings. CPU permits cover running operations only. Each caller funds
-its complete ordered result window separately, including completed unconsumed
-planes; a slow consumer therefore cannot reserve another stream's CPU permits.
+executor schedules independent planes fairly. CPU permits cover running
+operations only. Each caller funds its complete ordered result window,
+including completed but unconsumed planes. A slow consumer therefore cannot
+reserve another stream's CPU permits.
 """
 
 from __future__ import annotations

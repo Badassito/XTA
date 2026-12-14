@@ -23,8 +23,7 @@ class ScoreProjectionWorkspace:
 
     The output plane and control allowance are reserved separately from the
     prepared native plan's build/runtime peak or the reference strip arrays.
-    Plans own no source or output cache. Process-wide JIT compiler/code-cache
-    initialization is separate fixed control memory, as for other Numba routes.
+    Plans own no source or output cache.
     """
     backend: str
     fixed_bytes: int

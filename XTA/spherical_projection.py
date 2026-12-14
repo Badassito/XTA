@@ -108,18 +108,27 @@ class _SphericalCudaStage:
 
 
 def _try_spherical_cuda_stage(source, view, shape, bboxes, *, quiet=False,
-                              scalar_max=False, block_bytes=None, upload_bytes=None, purpose=None):
+                              scalar_max=False, block_bytes=None, upload_bytes=None, purpose=None,
+                              retry_state=None, acquire_lease=None):
+    """Start an admitted projector, leaving the floor's retirement path unchanged."""
+    def unavailable(reason):
+        if retry_state is not None:
+            retry_state.update(reason=reason, retryable=False)
+
     if not spherical_cuda_backproject_enabled():
+        unavailable('spherical_cuda_disabled')
         if not quiet:
             print(f'Spherical CUDA disabled {view.name}: using bounded CPU projection.', flush=True)
         return None
     try:
         import torch
         if not torch.cuda.is_available():
+            unavailable('cuda_device_unavailable')
             if not quiet:
                 print(f'Spherical CUDA fallback {view.name}: CUDA unavailable; using CPU.', flush=True)
             return None
     except Exception as exc:
+        unavailable('cuda_runtime_unavailable')
         if not quiet:
             print(f'Spherical CUDA fallback {view.name}: runtime unavailable ({exc}); using CPU.', flush=True)
         return None
@@ -134,6 +143,33 @@ def _try_spherical_cuda_stage(source, view, shape, bboxes, *, quiet=False,
     if upload_bytes is not None:
         options['upload_bytes'] = int(upload_bytes)
     purpose = purpose or f'Spherical source projection {view.name}'
+
+    if acquire_lease is not None:
+        from .spherical_projection_cpu import SphericalCpuProjectionUnavailable
+        from .spherical_projection_cuda import SphericalCudaProjectionUnavailable
+
+        lease = acquire_lease(torch)
+        if lease is None:
+            return None
+        projector = None
+        try:
+            if getattr(lease, 'overlap', False):
+                options['max_device_bytes'] = int(lease.budget_bytes)
+            projector = SphericalCudaProjector(source, view, shape, bboxes, int(lease.device_index), **options)
+            return _SphericalCudaStage(projector, lease)
+        except SphericalCudaProjectionUnsafeFailure as exc:
+            exc.stage_lease = lease
+            raise
+        except (SphericalCudaProjectionUnavailable, SphericalCpuProjectionUnavailable, MemoryError) as exc:
+            _close_spherical_cuda_resources(projector, lease)
+            unavailable('spherical_projector_unavailable')
+            if retry_state is not None:
+                retry_state['unavailable_code'] = type(exc).__name__
+            return None
+        except BaseException:
+            _close_spherical_cuda_resources(projector, lease)
+            raise
+
     lease = _try_acquire_main_process_overlap_gpu_stage(torch, purpose)
     if lease is not None:
         # Shared with inference: the projector must fit the reserved slice.

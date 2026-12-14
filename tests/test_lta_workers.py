@@ -74,6 +74,14 @@ def build_predictor(config):
     )
     if config.get("startup_failure_index") == int(IMPORTED_WORKER_INDEX):
         raise RuntimeError("controlled replica startup failure")
+    if config.get("planning_gate"):
+        gate = Path(config["planning_gate"])
+        gate.with_suffix(".started").touch()
+        deadline = time.monotonic() + 10
+        while not gate.exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("parent graph planning did not overlap startup")
+            time.sleep(0.01)
     return state
 
 
@@ -318,6 +326,39 @@ class LtaWorkerContractTests(unittest.TestCase):
             self.assertEqual(caught.exception.event.worker_index, 1)
             self.assertEqual(len(processes), 2)
             self.assertTrue(all(not process.is_alive() for process in processes))
+
+    def test_parent_graph_preparation_overlaps_child_bootstrap_and_precedes_dispatch(self):
+        with _fake_adapter() as (module, root, log):
+            gate = root / "planning.complete"
+            init = _init(module, log)
+            init = replace(init, adapter_config={**init.adapter_config, "planning_gate": str(gate)})
+            def prepare():
+                deadline = time.monotonic() + 10
+                while not gate.with_suffix(".started").exists():
+                    if time.monotonic() >= deadline:
+                        self.fail("worker did not start while parent was planning")
+                    time.sleep(0.01)
+                gate.touch()
+            with LtaWorkerPool((0,), init, startup_timeout=10, prepare_during_startup=prepare) as pool:
+                self.assertTrue(gate.exists())
+                self.assertEqual(len(pool.ready_events), 1)
+                self.assertEqual([row["event"] for row in _read_log(log)], ["factory"])
+
+    def test_parent_graph_failure_settles_every_spawned_worker(self):
+        import multiprocessing
+        context = multiprocessing.get_context("spawn")
+        original = context.Process
+        spawned = []
+        def create(*args, **kwargs):
+            child = original(*args, **kwargs)
+            spawned.append(child)
+            return child
+        with _fake_adapter() as (module, _root, log), mock.patch.object(context, "Process", side_effect=create), \
+                self.assertRaisesRegex(ValueError, "invalid graph"):
+            LtaWorkerPool((0, 1), _init(module, log), startup_timeout=10,
+                          prepare_during_startup=mock.Mock(side_effect=ValueError("invalid graph")))
+        self.assertEqual(len(spawned), 2)
+        self.assertTrue(all(not child.is_alive() for child in spawned))
 
     def test_forced_replica_shutdown_returns_physical_device_once(self) -> None:
         with _fake_adapter() as (module_name, root, log_path), mock.patch.dict(os.environ, {}, clear=False):

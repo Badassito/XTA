@@ -190,7 +190,7 @@ def _union_reuse_count_plan(shape_tyx, memory_mib):
                 bytes_per_voxel=1, new_source_volume_bytes=0, count_workers=workers)
 
 
-def _reconciliation_refs(refs, shape, *, needs_confidence):
+def _reconciliation_refs(refs, shape, *, needs_confidence, packed_components=()):
     """Resolve layer identity and metadata without opening component payloads."""
     from .confidence_evidence import lookup_confidence_evidence
     from .outputs import _nrrd_layer_zero_skip_window
@@ -229,6 +229,18 @@ def _reconciliation_refs(refs, shape, *, needs_confidence):
             metadata['confidence_coordinate_space'] = getattr(confidence, 'coordinate_space', 'source')
             metadata['confidence_storage_shape_tyx'] = list(getattr(confidence, 'storage_shape', confidence.shape))
         result.append((identity, ref, metadata, confidence))
+    for component in packed_components:
+        from .sweep_packed_handoff import PublishedUnionComponent
+        if not isinstance(component, PublishedUnionComponent) or tuple(component.shape) != shape:
+            raise ValueError('Invalid packed sweep component metadata')
+        identity = f'{component.model_name}/{component.key}'
+        if identity in seen:
+            raise ValueError(f'Conflicting reconciliation layer identity: {identity}')
+        seen[identity] = None
+        metadata = dict(component.metadata, layer_key=component.key,
+                        empty_segment=_nrrd_layer_zero_skip_window(component, shape) == (0, 0))
+        evidence_role(metadata)
+        result.append((identity, component, metadata, None))
     return sorted(result, key=lambda item: item[0])
 
 
@@ -344,7 +356,7 @@ def _reuse_assembled_union(assembled_union, records, *, shape, settings, policy,
 
 def reconcile_tta_layers(refs, *, views, source_shape_tyx, processing_shape_tyx,
                          settings, output_dir, workspace, policy=None, assembled_union=None,
-                         packed_union=None, publish_report=True):
+                         packed_union=None, publish_report=True, packed_components=()):
     """Produce one source-grid result; component backings remain unmodified."""
     from .confidence_evidence import ConfidenceEvidenceRef
     from .confidence_storage import BLOCK_LAYOUT, BLOCK_SCHEMA
@@ -353,7 +365,12 @@ def reconcile_tta_layers(refs, *, views, source_shape_tyx, processing_shape_tyx,
     settings.assert_unchanged()
     shape = tuple(map(int, source_shape_tyx))
     needs_confidence = policy['mode'] == 'confidence'
-    records = _reconciliation_refs(refs, shape, needs_confidence=needs_confidence)
+    if packed_components:
+        from .sweep_packed_handoff import stock_additive_union
+        if assembled_union is None or not stock_additive_union(settings, policy):
+            raise ValueError('Packed sweep metadata requires a prepared stock additive union')
+    records = _reconciliation_refs(refs, shape, needs_confidence=needs_confidence,
+                                   packed_components=packed_components)
     if policy['mode'] == 'union' and policy['decide'] is None and assembled_union is not None:
         return _reuse_assembled_union(assembled_union, records, shape=shape, settings=settings,
                                      policy=policy, output_dir=output_dir, publish_report=publish_report,

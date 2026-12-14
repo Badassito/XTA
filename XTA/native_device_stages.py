@@ -258,17 +258,22 @@ class NativeDeviceStageCoordinator:
         self._request_spherical_retirement_turn((device,), purpose)
         return self._claim_stage_device(device, purpose, self.current_epoch())
 
-    def try_acquire_stage(self, torch_mod, purpose):
+    def try_acquire_stage(self, torch_mod, purpose, *, request_retirement=True, admission=None):
+        """Claim a native exclusive lease, optionally without a retirement request."""
         self._required_owner()
         count = self._device_count(torch_mod)
         if count <= 0:
+            if admission is not None:
+                admission.update(reason='cuda_device_unavailable', retryable=False)
             return None
-        self._request_spherical_retirement_turn(range(count), purpose)
+        if request_retirement:
+            self._request_spherical_retirement_turn(range(count), purpose)
         epoch = self.current_epoch()
-        workers = self.snapshot()['worker_devices']
+        state = self.snapshot()
+        workers = state['worker_devices']
         candidates = [v for v in workers if 0 <= v < count] if workers else list(range(count))
         available = self._call('candidates', self._purpose(purpose), *candidates)
-        if len(available) == 1:
+        if len(available) == 1 and request_retirement and admission is None:
             return self._claim_stage_device(available[0], purpose, epoch, torch_mod)
         estimates = []
         for device in available:
@@ -281,7 +286,17 @@ class NativeDeviceStageCoordinator:
             lease = self._claim_stage_device(device, purpose, epoch)
             if lease is not None:
                 return lease
-        if available and not estimates and self._is_source_projection_retirement(purpose):
+        if admission is not None:
+            if available and not estimates:
+                admission.update(reason='cuda_memory_probe_failed', retryable=False)
+            elif not candidates:
+                admission.update(reason='cuda_device_unavailable', retryable=False)
+            elif not available and all(state['resident_owners'].get(device, {}).get('quarantined')
+                                       for device in candidates):
+                admission.update(reason='exclusive_unavailable', retryable=False)
+            else:
+                admission.update(reason='exclusive_busy', retryable=True)
+        if request_retirement and available and not estimates and self._is_source_projection_retirement(purpose):
             self.cancel_spherical_retirement_request(purpose, failed=True)
         return None
 
@@ -337,12 +352,31 @@ class NativeDeviceStageCoordinator:
             self._trace('gpu_residency_released', device=f'cuda:{device}')
         return released
 
-    def try_acquire_overlap_stage(self, torch_mod, purpose, budget_bytes):
+    def try_acquire_overlap_stage(self, torch_mod, purpose, budget_bytes, *, admission=None):
+        """Report whether the native overlap claim failed on credit or contention."""
         purpose_id = self._purpose(purpose)
         budget = int(budget_bytes)
         epoch = self.current_epoch()
         candidates = self._call('overlap_candidates', purpose_id, budget)
         if not candidates:
+            if admission is not None:
+                state = self.snapshot()
+                count = self._device_count(torch_mod)
+                selected = {device for device in state['worker_devices'] if 0 <= device < count}
+                # A live resident can retire during the caller's wait. A
+                # quarantined allocation needs explicit recovery by its owner.
+                live_residents = {device for device, info in state['resident_owners'].items()
+                                  if not info['quarantined']}
+                transient_owners = (set(state['stage_leases']) | set(state['overlap_leases'])
+                                    | set(state['provisional_stage_devices']) | set(state['auxiliary_inflight'])
+                                    | live_residents)
+                if not selected:
+                    admission.update(reason='cuda_device_unavailable', retryable=False)
+                elif (selected & transient_owners or state['inference_asset_retirement_pending']
+                      or not (state['pending_inference_backlog'] or state['inference_inflight'])):
+                    admission.update(reason='overlap_busy', retryable=True)
+                else:
+                    admission.update(reason='overlap_unavailable', retryable=False)
             return None
         count = self._device_count(torch_mod)
         margin = int(max(0., float(os.environ.get('YOLO_TTA_GPU_PROJECTION_OVERLAP_MARGIN_GIB', '1'))) * 1024**3)
@@ -364,6 +398,16 @@ class NativeDeviceStageCoordinator:
                 except BaseException:
                     self._call('release_overlap', device, purpose_id, lease_id)
                     raise
+        if admission is not None:
+            free = max((free for free, _ in estimates), default=None)
+            if not any(0 <= device < count for device in candidates):
+                admission.update(reason='cuda_device_unavailable', retryable=False)
+            elif free is None:
+                admission.update(reason='cuda_memory_probe_failed', retryable=False)
+            elif free - margin < budget:
+                admission.update(reason='overlap_device_credit', retryable=False, free_device_bytes=free)
+            else:
+                admission.update(reason='overlap_busy', retryable=True)
         return None
 
     def release_overlap_stage(self, device_index, purpose, *, token):

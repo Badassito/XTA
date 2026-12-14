@@ -29,15 +29,22 @@ small handoff back to the machine holding FQ data.
 
 ## Load the toolbar
 
-In Slicer's Python console, execute the maintained script, adjusting its path:
+In Slicer's Python console, load the maintained installer, adjusting its path:
 
 ```python
-exec(open(r"C:\path\to\XTA\tools\slicer\xta_slicerrc.py", encoding="utf-8").read())
+import sys
+sys.path.insert(0, r"C:\path\to\XTA\tools\slicer")
+from xta_toolbar_startup import install
+install()
 ```
 
 This replaces the My Tools toolbar. It does not run Importer or change voxel
-arrays on load. The script is self-contained in Slicer. Keep a copy of an
-existing startup script before choosing to replace it permanently.
+arrays on load. Review archives also require the support modules in the XTA
+package, so keep the checkout together. Do not copy only `xta_slicerrc.py` or
+load it with `exec(open(...).read())`, which loses the script's source path.
+To load automatically, put the installer commands above in your existing
+`.slicerrc.py`, preserving its other startup commands. For a workstation
+without the checkout, use the [portable Slicer ZIP](native_window_review.md#open-and-edit).
 
 ### Multi-cutoff review
 

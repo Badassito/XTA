@@ -103,7 +103,7 @@ def test_compact_relabel_kernel_failure_does_not_replay_python(tmp_path) -> None
         raise ValueError('injected relabel failure')
 
     with mock.patch.object(topology, 'gpu_slice_labeling_enabled', return_value=False), \
-            mock.patch.object(topology, '_numba_compact_relabel_kernel', side_effect=fail_after_write) as kernel:
+            mock.patch.object(topology, '_native_compact_relabel_kernel', side_effect=fail_after_write) as kernel:
         with pytest.raises(RuntimeError, match='Compiled topology compact relabel failed'):
             topology.label_foreground_volume_streaming(
                 mask, tmp_path / 'failure', reserve_bytes=0, workers=1,

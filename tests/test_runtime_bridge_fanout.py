@@ -1,5 +1,6 @@
 """The composed TensorRT runtime forwards and publishes each real lane exactly once."""
 from collections import Counter
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,8 +19,9 @@ from XTA import backprojection, batched_resident_trt, geometry, inference, retin
           (5, 4, 0, True), (6, 5, 1, True), (7, 6, 0, False)]),
     ],
 )
+@pytest.mark.parametrize("fail_sibling", [False, True])
 def test_combined_forward_retina_and_fanout_keep_destination_ownership(
-    monkeypatch, family, count, total, offset, batch, minimum, execution, padding,
+    monkeypatch, family, count, total, offset, batch, minimum, execution, padding, fail_sibling,
 ):
     torch = pytest.importorskip("torch")
     view = geometry.ViewInfo("combined", total, 4, 4, "clamp", family=family)
@@ -52,6 +54,8 @@ def test_combined_forward_retina_and_fanout_keep_destination_ownership(
         def consume_result(self, index, cutoff, payload, *, padding_spec=None):
             marker, = payload.union_gpu.nonzero(as_tuple=False).tolist()
             self.siblings.append((index, cutoff, marker, None if padding_spec is None else owner(padding_spec)))
+            if fail_sibling:
+                raise RuntimeError("sibling read failed")
 
         def disable(self, reason):
             pytest.fail(reason)
@@ -95,13 +99,27 @@ def test_combined_forward_retina_and_fanout_keep_destination_ownership(
             )
             self.submitted = []
             self.reads = []
+            self.current = SimpleNamespace(wait_event=lambda _event: None)
+            self.reader = None
             self.slots = tuple(SimpleNamespace(
                 slot_index=i, infer_done=i, read_pending=False,
                 read_done=SimpleNamespace(record=lambda _stream, i=i: self.reads.append(i)),
             ) for i in range(2))
             self.torch = SimpleNamespace(cuda=SimpleNamespace(
-                current_stream=lambda _device: SimpleNamespace(wait_event=lambda _event: None),
+                current_stream=self.current_stream, stream=self.stream,
             ))
+
+        def current_stream(self, _device):
+            self.reader = self.current
+            return self.reader
+
+        @contextmanager
+        def stream(self, stream):
+            previous, self.current = self.current, stream
+            try:
+                yield
+            finally:
+                self.current = previous
 
         def submit(self, slot, prepare, rows):
             self.submitted.append(rows)
@@ -127,14 +145,18 @@ def test_combined_forward_retina_and_fanout_keep_destination_ownership(
         result[point(marker)] = 1
         return result
 
-    def decode_batch(head, proto, _image_hw, _crop, threshold, **_):
+    def decode_batch(head, proto, _image_hw, _crop, threshold, *, own_inputs, **_):
+        assert not own_inputs
         markers = head[:, 0, 0].to(torch.int64).tolist()
         assert markers == proto[:, 0, 0, 0].to(torch.int64).tolist()
         assert threshold == .2
         batch_decodes.append(markers)
         return torch.stack([mask(marker) for marker in markers]), None, torch.ones(len(markers), dtype=torch.int32), object()
 
-    def decode_one(head, proto, _im, threshold, **_):
+    def decode_one(head, proto, _im, threshold, *, own_inputs, **_):
+        assert not own_inputs
+        if threshold > .2:
+            assert executor.current is executor.reader
         marker = int(head[0, 0])
         assert int(proto[0, 0, 0]) == marker
         assert threshold in (.2, .5, .8)
@@ -155,7 +177,22 @@ def test_combined_forward_retina_and_fanout_keep_destination_ownership(
 
     cfg = inference.PredictConfig(4, .2, "cuda:0", None, batch=batch)
     predictor = SimpleNamespace(model=Backend(), preprocess=lambda images: images)
-    yielded = list(inference._direct_predict_stream(predictor, source, cfg, "combined test"))
+    stream = inference._direct_predict_stream(predictor, source, cfg, "combined test")
+    if fail_sibling:
+        discarded = []
+        monkeypatch.setattr(batched_resident_trt, "_discard", lambda item: discarded.append(tuple(item.reads)))
+        next(stream)
+        executor.current = SimpleNamespace(wait_event=lambda _event: None)
+        with pytest.raises(RuntimeError, match="sibling read failed"):
+            next(stream)
+        assert discarded == [(0,)] and not executor.active
+        return
+    yielded = []
+    for result in stream:
+        # Fanout happens on resume, after yielding a floor plane. Resume on
+        # another stream and ensure the raw-reading sibling uses the slot fence.
+        yielded.append(result)
+        executor.current = SimpleNamespace(wait_event=lambda _event: None)
     assert executor.submitted == execution
     assert len(executor.reads) == len(execution)
     assert sink.work["forward_calls"] == sink.work["render_batches"] == len(execution)

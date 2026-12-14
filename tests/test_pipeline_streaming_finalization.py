@@ -81,16 +81,19 @@ class StreamingPhysicalViewFinalizationTests(unittest.TestCase):
         self.assertIn('threading.BoundedSemaphore(1)', source)
         self.assertIn('dense_handoff_credit_held=True', source)
         tree = ast.parse(textwrap.dedent(source))
-        terminal_publications = sum(
-            1 for node in ast.walk(tree)
+        terminal_publications = [
+            ast.unparse(node) for node in ast.walk(tree)
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
             and node.func.id == '_mark_view_variant_terminal'
-        )
-        # Three inference/consolidation sites, plus the sweep fan-out consumer
-        # that adopts a projected view without inference (v26.0.0).
-        self.assertEqual(terminal_publications, 4)
-        self.assertIn('_mark_view_variant_terminal(*key)', source)
+        ]
+        # Tiled and non-tiled parents share retirement. D1 without a shadow
+        # and projected sweep adoption each mark the variant directly.
+        self.assertCountEqual(terminal_publications, [
+            '_mark_view_variant_terminal(str(model_name), str(view_name))',
+            '_mark_view_variant_terminal(model_name_s, str(view.name))',
+            '_mark_view_variant_terminal(*key)',
+        ])
 
     def test_orthogonal_variants_collapse_before_global_tail(self) -> None:
         physical = _physical_view()

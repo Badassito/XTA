@@ -579,7 +579,7 @@ class NativeTaskFanoutWriter:
             meta['index_sha256'] = hashlib.sha256(raw).hexdigest()
             self._metrics['payload_bytes'] = self._used
             meta['metrics'] = dict(self._metrics)
-            write_json_atomic(self.path / 'metadata.json', meta)
+            write_json_atomic(self.path / 'metadata.json', meta, durable=False)
             _quota(self.root, self.key, self._used + len(raw) + (self.path/'metadata.json').stat().st_size)
             self._closed = True
             self._release_encoder()
@@ -599,7 +599,7 @@ class NativeTaskFanoutWriter:
             self._release_encoder()
             meta = self._metadata('fallback', reason)
             meta['payload_bytes'] = 0
-            write_json_atomic(self.path / 'metadata.json', meta)
+            write_json_atomic(self.path / 'metadata.json', meta, durable=False)
             _quota(self.root, self.key, (self.path/'metadata.json').stat().st_size)
             return self._receipt('fallback', (self.path / 'metadata.json').read_bytes())
 
@@ -719,9 +719,9 @@ def seal_view_family(model_name, view_name, native_shape, expected_cutoffs, *,
             reason='; '.join(reasons), stored_bytes=sum(meta['payload_bytes']+index.nbytes for meta,index,_ in ordered))
         metadata = dict(schema=SCHEMA, product=product, cutoffs=list(cuts), ranges=[r for _,_,r in ordered],
                         scalar_owned_cutoff=scalar_owned,**diagnostic)
-        write_json_atomic(destination/'metadata.json', metadata)
+        write_json_atomic(destination/'metadata.json', metadata, durable=False)
         if reasons:
-            # The fallback decision is durable before disposing of unused,
+            # Publish the fallback decision before disposing of unused,
             # verified complete products. Never touch writing/unobserved ranges.
             retired=[]
             for _meta,_index,receipt in ordered:
@@ -737,11 +737,11 @@ def seal_view_family(model_name, view_name, native_shape, expected_cutoffs, *,
             metadata['stored_bytes']=0
             diagnostic['discarded_bytes']=diagnostic['stored_bytes']
             diagnostic['stored_bytes']=0
-            write_json_atomic(destination/'metadata.json',metadata)
+            write_json_atomic(destination/'metadata.json',metadata, durable=False)
         return diagnostic
     except BaseException as exc:
         write_json_atomic(destination/'metadata.json', dict(schema=SCHEMA, product=product,
-            cutoffs=list(cuts), status='failed', reason=str(exc)))
+            cutoffs=list(cuts), status='failed', reason=str(exc)), durable=False)
         raise
 
 
@@ -1398,5 +1398,5 @@ def retire_view_payloads(model_name, view_name, expected_cutoffs, *, identity=No
     if updates:
         _quota_many(root, updates)
     meta['status']=terminal_state
-    write_json_atomic(_view_dir(root,model_name,view_name)/'metadata.json',meta)
+    write_json_atomic(_view_dir(root,model_name,view_name)/'metadata.json',meta, durable=False)
     return dict(status=terminal_state,freed_bytes=freed)

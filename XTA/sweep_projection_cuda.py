@@ -66,6 +66,7 @@ def rank_projection_gpu_wait(family):
       wait), unless ``XTA_YOLO_SWEEP_RANK_GPU_TILTED=1``.
     - ``radial``: its tight-bound CPU route costs ~15-30 s, so it waits at
       most ``XTA_YOLO_SWEEP_RANK_GPU_RADIAL_WAIT_SECONDS`` (default 15).
+    - ``spherical``: retry temporary contention for at most one second.
     - ``azimuthal`` (and anything else): its CPU route costs ~300 s per view,
       so it keeps the full ``XTA_YOLO_SWEEP_RANK_GPU_WAIT_SECONDS`` window.
 
@@ -82,6 +83,8 @@ def rank_projection_gpu_wait(family):
         radial = max(0.0, radial if math.isfinite(radial) else 15.0)
         if radial < wait:
             return radial, 'radial_wait_budget'
+    if family == 'spherical':
+        return min(wait, 1.0), 'spherical_wait_budget'
     return wait, None
 
 
@@ -117,7 +120,7 @@ def _floor_retirement_pending(purpose):
     return coordinator.floor_retirement_pending(purpose)
 
 
-def _acquire_rank_overlap_lease(purpose, required_bytes, state):
+def _acquire_rank_overlap_lease(purpose, required_bytes, state, *, torch_mod=None):
     """A shared lease beside inference funded for ``required_bytes``, or None."""
     from . import backprojection
     from .cuda_backend import gpu_projection_overlap_reserve_bytes
@@ -136,35 +139,78 @@ def _acquire_rank_overlap_lease(purpose, required_bytes, state):
     if _floor_retirement_pending(purpose):
         state.update(reason='floor_retirement_pending', retryable=True, overlap_budget_bytes=budget)
         return None
-    try:
-        import torch
-    except ImportError:
-        state.update(reason='torch_unavailable', retryable=False)
-        return None
-    lease = backprojection._MAIN_PROCESS_GPU_STAGE_COORDINATOR.try_acquire_overlap_stage(torch, purpose, budget)
-    if lease is None:
-        state.update(reason='overlap_busy', retryable=True, overlap_budget_bytes=budget)
-        return None
-    if _floor_retirement_pending(purpose):
-        # A floor request arrived between the check and the grant. Requests
-        # registered after the grant already avoid this device; earlier ones
-        # are seen here, so the floor keeps priority without a coordinator lock.
-        lease.release()
-        state.update(reason='floor_retirement_pending', retryable=True, overlap_budget_bytes=budget)
-        return None
-    if budget > reserve:
+    coordinator = backprojection._MAIN_PROCESS_GPU_STAGE_COORDINATOR
+    detailed = torch_mod is not None
+    if not detailed:
         try:
-            free, _ = torch.cuda.mem_get_info(torch.device(f'cuda:{int(lease.device_index)}'))
-        except Exception:
-            free = 0
-        if int(free) < budget + headroom:
-            lease.release()
-            state.update(reason='overlap_headroom', retryable=True, overlap_budget_bytes=budget,
-                         free_device_bytes=int(free), headroom_bytes=headroom)
+            import torch as torch_mod
+        except ImportError:
+            state.update(reason='torch_unavailable', retryable=False)
             return None
-    _telemetry('gpu.projection_overlap.acquired')
-    state.update(reason='admitted_overlap', overlap_budget_bytes=budget, required_device_bytes=required)
-    return lease
+    state.update(overlap_budget_bytes=budget)
+    diagnostics = {'admission': state} if detailed else {}
+    lease = coordinator.try_acquire_overlap_stage(torch_mod, purpose, budget, **diagnostics)
+    if lease is None:
+        if not detailed:
+            state.update(reason='overlap_busy', retryable=True)
+        return None
+
+    keep = False
+    try:
+        if _floor_retirement_pending(purpose):
+            # A floor request arrived between the check and the grant.
+            state.update(reason='floor_retirement_pending', retryable=True)
+            return None
+        if budget > reserve:
+            try:
+                free, _ = torch_mod.cuda.mem_get_info(torch_mod.device(f'cuda:{int(lease.device_index)}'))
+            except Exception:
+                if detailed:
+                    state.update(reason='cuda_memory_probe_failed', retryable=False)
+                    return None
+                free = 0
+            if int(free) < budget + headroom:
+                state.update(reason='overlap_headroom', retryable=not detailed,
+                             free_device_bytes=int(free), headroom_bytes=headroom)
+                return None
+        _telemetry('gpu.projection_overlap.acquired')
+        state.update(reason='admitted_overlap', required_device_bytes=required)
+        keep = True
+        return lease
+    finally:
+        if not keep:
+            lease.release()
+
+
+def _acquire_spherical_sibling_lease(torch_mod, purpose, required_bytes, state):
+    from . import backprojection
+    coordinator = backprojection._MAIN_PROCESS_GPU_STAGE_COORDINATOR
+    if not coordinator.is_bound:
+        state.update(reason='scheduler_unavailable', retryable=False)
+        return None
+    if _inference_active():
+        return _acquire_rank_overlap_lease(purpose, required_bytes, state, torch_mod=torch_mod)
+    if _floor_retirement_pending(purpose):
+        state.update(reason='floor_retirement_pending', retryable=True)
+        return None
+
+    # Native eligibility still arbitrates the claim. Skip registering a
+    # retirement request even if the inference backlog returns during admission.
+    lease = coordinator.try_acquire_stage(torch_mod, purpose, request_retirement=False, admission=state)
+    if lease is None:
+        return None
+    try:
+        if _floor_retirement_pending(purpose):
+            state.update(reason='floor_retirement_pending', retryable=True)
+        elif _inference_active():
+            state.update(reason='inference_resumed', retryable=True)
+        else:
+            return lease
+    except BaseException:
+        lease.release()
+        raise
+    lease.release()
+    return None
 
 
 def _admit_rank_stage(attempt, update, family=None):
@@ -176,12 +222,15 @@ def _admit_rank_stage(attempt, update, family=None):
     cannot stall views; a policy-shortened wait proves nothing about that.
     """
     wait, policy_reason = rank_projection_gpu_wait(family)
-    with _RANK_STAGE_STATE_LOCK:
-        if _RANK_STAGE_STATE['timeouts']:
-            wait = min(wait, 2.0)
+    # Spherical already has a tight cap. Its results must not change the
+    # longer shared backoff for the other families.
+    if family != 'spherical':
+        with _RANK_STAGE_STATE_LOCK:
+            if _RANK_STAGE_STATE['timeouts']:
+                wait = min(wait, 2.0)
     started = time.monotonic()
     deadline, delay, attempts = started + wait, 0.01, 0
-    while True:
+    while not attempts or time.monotonic() < deadline:
         attempts += 1
         state = {}
         stage = attempt(state)
@@ -191,11 +240,12 @@ def _admit_rank_stage(attempt, update, family=None):
         delay = min(0.2, 2 * delay)
     waited = time.monotonic() - started
     busy = stage is None and bool(state.get('retryable'))
-    with _RANK_STAGE_STATE_LOCK:
-        if stage is not None:
-            _RANK_STAGE_STATE['timeouts'] = 0
-        elif busy and policy_reason is None:
-            _RANK_STAGE_STATE['timeouts'] += 1
+    if family != 'spherical':
+        with _RANK_STAGE_STATE_LOCK:
+            if stage is not None:
+                _RANK_STAGE_STATE['timeouts'] = 0
+            elif busy and policy_reason is None:
+                _RANK_STAGE_STATE['timeouts'] += 1
     if stage is not None:
         # The admitted lease decides the reason; an earlier failed overlap
         # attempt must not leave its decline reason on an exclusive turn.
@@ -209,7 +259,7 @@ def _admit_rank_stage(attempt, update, family=None):
     update(stage_attempts=attempts, stage_wait_seconds=round(waited, 4),
            stage_wait_budget_seconds=round(wait, 4), stage_reason=state.get('reason'),
            **{k: v for k, v in state.items() if k in ('overlap_budget_bytes', 'required_device_bytes',
-                                                      'unavailable_code', 'stage_busy_reason')})
+               'overlap_cap_bytes', 'free_device_bytes', 'headroom_bytes', 'unavailable_code', 'stage_busy_reason')})
     _telemetry('sweep.rank_gpu.stage_wait_seconds', waited)
     return stage, state
 
@@ -447,10 +497,19 @@ def _shell_rank_projection_reader(source, view, shape, budget, boxes, output_bbo
             update(reason='empty_rank_source')
             yield None
             return
-    if _certificate_is_empty(output_bbox) and rank_projection_gpu_enabled():
+    rank_gpu = rank_projection_gpu_enabled()
+    if _certificate_is_empty(output_bbox) and rank_gpu:
         with _empty_certificate_reader(shape, tuple(int(v) for v in output_bbox), update, snapshot) as read:
             yield read
         return
+    if rank_gpu:
+        # Standalone confidence projection also uses this reader. Without a
+        # run owner there is no device to lease and no contention to retry.
+        from . import backprojection
+        if not backprojection._MAIN_PROCESS_GPU_STAGE_COORDINATOR.is_bound:
+            update(reason='scheduler_unavailable')
+            yield None
+            return
     from .workspace import _env_int
     upload = max(1, _env_int('YOLO_TTA_NATIVE_PULL_GPU_UPLOAD_MIB', 8)) * 1024**2
     upload = min(upload, 64 * 1024**2)
@@ -526,7 +585,31 @@ def _shell_rank_projection_reader(source, view, shape, budget, boxes, output_bbo
     host_peak = max(build_peak, geometry_bytes + upload + 2 * block_bytes + 2 * plane + control)
     update(host_peak_bytes=host_peak, plan_bytes=geometry_bytes,
            shell_block_bytes=block_bytes, source_snapshot_bytes=int(source.nbytes))
-    if family == 'radial' and rank_projection_gpu_enabled():
+    if family == 'spherical' and rank_gpu:
+        from .spherical_projection_cuda import SphericalCudaProjectionUnavailable, spherical_cuda_block_plan
+        crop_bytes = int(source.nbytes)
+        if boxes is not None:
+            crop_bytes = int(np.sum((boxes[:, 1] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 2])))
+        try:
+            # The projector can shrink its requested slab to fit the lease.
+            required = spherical_cuda_block_plan(shape, source_bytes=crop_bytes, geometry_bytes=geometry_bytes,
+                block_bytes=plane)['required_device_bytes']
+        except SphericalCudaProjectionUnavailable:
+            update(reason='spherical_block_unsupported')
+            yield None
+            return
+        update(required_device_bytes=required)
+
+        def attempt(state):
+            return projection._try_spherical_cuda_stage(source, view, shape, boxes, quiet=True,
+                scalar_max=True, block_bytes=block_bytes, upload_bytes=upload, purpose=purpose,
+                retry_state=state, acquire_lease=lambda torch_mod: _acquire_spherical_sibling_lease(
+                    torch_mod, purpose, required, state))
+        stage, admission = _admit_rank_stage(attempt, update, family='spherical')
+        decline = admission.get('stage_busy_reason') or admission.get('reason') or 'shell_stage_unavailable'
+        if stage is None:
+            _telemetry(f'sweep.rank_gpu.spherical.decline.{decline}')
+    elif family == 'radial' and rank_gpu:
         # Beside live inference only the shared overlap lease is used; an
         # exclusive idle-device turn is requested only when no inference is
         # queued or running, so a sibling never parks an inference GPU.

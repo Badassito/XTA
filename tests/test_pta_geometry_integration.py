@@ -584,10 +584,18 @@ class PtaGeometryIntegrationTests(unittest.TestCase):
                 full_h=2,
                 full_w=2,
             )
-            plan = mock.Mock(
+            plan = pta.build_render_plan(
                 view=view,
+                aff=pta.build_affine(view.src_w, view.src_h, 0.0, view.pad_mode, 0),
                 tag="transverse",
-                stats={"tag": "transverse", "view": "Transverse"},
+                out_dir=output_dir,
+                stem=source.stem,
+                tile_configs=(),
+                save_overlay=False,
+                imgsz=0,
+                label_enabled=True,
+                publish_images=False,
+                publish_labels=False,
             )
             prepared = pta.PreparedVolume(
                 src=source,

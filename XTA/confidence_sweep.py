@@ -1198,11 +1198,19 @@ def _archive_inputs(ownership, expected_grids, stage_root, cutoff):
             or len(grids) != len(expected_grids) or set(grids) != expected_grids.keys()):
         raise ValueError('Scalar cutoff archive grids differ from the requested xtareview grids')
     branch = stage_root / f'conf_{cutoff:03d}'
-    paths = {grid: branch / f'{grid}.xtareview' for grid in grids}
-    for path in paths.values():
+    seals = ownership.get('xtareview_seals')
+    if not isinstance(seals, dict) or seals.keys() != expected_grids.keys():
+        raise ValueError('Scalar cutoff has no receipt for its packed review contributions')
+    contributions = {}
+    for grid in grids:
+        path = branch / f'{grid}.contribution.json'
         if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(stage_root):
-            raise ValueError(f'Scalar cutoff has no sealed review archive at {path}')
-    return paths
+            raise ValueError(f'Scalar cutoff has no sealed review contribution at {path}')
+        seal = seals[grid]
+        if not isinstance(seal, str) or len(seal) != 64 or any(c not in '0123456789abcdef' for c in seal):
+            raise ValueError('Invalid packed review contribution digest')
+        contributions[grid] = path, seal, branch / '.layers' / grid
+    return contributions
 
 
 def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
@@ -1273,6 +1281,8 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
     nrrd_stage_root = None
     archive_stage_root = None
     archive_branches = {}
+    archive_writer = None
+    archive_incomplete = False
     review_attempted = False
     rows = []
     quota_work = None
@@ -1417,14 +1427,8 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
                     manifest['review_manifest_sha256'] = hashlib.sha256(review.read_bytes()).hexdigest()
 
         def publish_archives():
-            from .sweep_publication import publish_sweep_archives
-
             with _time_sweep_publication(manifest, 'review_archives'):
-                manifest['review_archives'] = publish_sweep_archives(
-                    root / SWEEP_XTAREVIEW_DIRECTORY, archive_branches, sweep_id=sweep_id,
-                    expected_grids=expected_grids['xtareview'],
-                    native_shape=manifest['inputs']['source_shape_t_y_x'],
-                )
+                manifest['review_archives'] = archive_writer.finish()
 
         def open_branch(index, *, slot=None):
             cent = cents[index]
@@ -1474,7 +1478,7 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
             return started
 
         def accept_branch(branch, returncode):
-            nonlocal reference, heatmap_contract
+            nonlocal reference, heatmap_contract, archive_writer, archive_incomplete
             cent, row, command = branch['cent'], branch['row'], branch['command']
             row['returncode'] = returncode
             if returncode != 0:
@@ -1504,9 +1508,22 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
                     raise ValueError('Confidence cutoff heatmap inputs use different grids or source decoding')
                 heatmap_contract = contract
             if archives_requested:
+                from .sweep_publication import SweepArchiveWriter
+
                 archive_branches[cent] = _archive_inputs(
                     receipt['confidence_sweep'], expected_grids['xtareview'], archive_stage_root, cent,
                 )
+                archive_incomplete |= not receipt['sam_requested_work_complete']
+                if archive_incomplete:
+                    if archive_writer is not None:
+                        archive_writer.abort()
+                elif archive_writer is None:
+                    archive_writer = SweepArchiveWriter(
+                        root / SWEEP_XTAREVIEW_DIRECTORY, sweep_id=sweep_id, cutoffs=cents,
+                        expected_grids=expected_grids['xtareview'], native_shape=receipt['inputs']['source_shape_t_y_x'],
+                    )
+                if not archive_incomplete:
+                    archive_writer.submit(cent, archive_branches[cent])
             with manifest_lock:
                 manifest['inputs'] = receipt['inputs']
                 if 'shared_run_geometry' in receipt:
@@ -1695,6 +1712,8 @@ def run_confidence_sweep(mode_arguments, *, cutoffs_hundredths, output_root,
     except BaseException as error:
         if committed:
             raise
+        if archive_writer is not None:
+            archive_writer.abort()
         if (work is not None and heatmap_contract is not None and rows and not heatmap_attempted
                 and not isinstance(error, (KeyboardInterrupt, _ChildTreeUnsettled))):
             try:

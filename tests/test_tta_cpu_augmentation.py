@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+from contextlib import nullcontext
 from pathlib import Path
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import cv2
@@ -321,7 +323,8 @@ def _exercise_cpu_runtime(tmp_path, monkeypatch, runner, *, shared=False):
     )
     image = np.zeros((24, 24), np.uint8)
     image[4:12, 5:10] = 255
-    source = BatchSource([image.copy() for _ in range(3)])
+    images = [np.roll(image, offset, axis=0) for offset in range(3)]
+    source = BatchSource(images)
     # Distinct pass parents are live together; pre-existing slice windows survive.
     targets = []
     for i in range(3):
@@ -355,7 +358,7 @@ def _exercise_cpu_runtime(tmp_path, monkeypatch, runner, *, shared=False):
         if not shared and i:
             target = np.memmap(tmp_path / f'pass{i}.dat', mode='r', dtype=np.uint8, shape=(3, 24, 24))
         window = target[4:7] if shared else target
-        np.testing.assert_array_equal(window, np.stack([image > 0] * 3))
+        np.testing.assert_array_equal(window, np.stack([frame > 0 for frame in images]))
         if shared:
             assert (target[:4] == 7).all() and (target[7:] == 7).all()
         target._mmap.close()
@@ -376,6 +379,9 @@ def test_cpu_runtime_renders_once_and_keeps_independent_pass_outputs(tmp_path, m
     from XTA import workers
 
     class Runner:
+        def output_session(self):
+            return nullcontext(self.infer_source_to_union)
+
         def infer_source_to_union(self, source, **kwargs):
             for _paths, images, _info in source:
                 for i, image in enumerate(images):
@@ -395,6 +401,9 @@ def test_cpu_runtime_sums_replay_and_copy_counters_across_batches(tmp_path, monk
     from XTA import workers
 
     class Runner:
+        def output_session(self):
+            return nullcontext(self.infer_source_to_union)
+
         def infer_source_to_union(self, source, **kwargs):
             for _paths, images, _info in source:
                 for i, image in enumerate(images):
@@ -433,9 +442,22 @@ def test_real_openvino_cpu_augmented_inference(tmp_path, monkeypatch):
     ov.save_model(model, path)
     runner = workers._OpenVinoCpuSegmenter(str(path), imgsz=24, batch=2, input_channels=1,
                 requested_precision='fp32', inference_threads=2, physical_cores=2, streams=1, infer_requests=2)
+    started = []
+    start = threading.Thread.start
+    def count_starts(thread):
+        if thread.name.startswith('openvino-output-consumer-'):
+            started.append(thread)
+        return start(thread)
+
+    monkeypatch.setattr(threading.Thread, 'start', count_starts)
     result = _exercise_cpu_runtime(tmp_path, monkeypatch, runner)
     assert result['prediction_count'] == 3
     assert result['openvino_precision'] == 'fp32'
+    assert len(started) == runner.request_count == 2
+    assert all(not worker.is_alive() for worker in started)
+    for record in (result, *result['augmentation_results']):
+        assert record['prediction_count'] == record['frames_with_predictions'] == 3
+        assert record['openvino_output_copy_count'] == 4
 
 
 

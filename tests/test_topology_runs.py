@@ -7,15 +7,14 @@ from XTA import topology_runs
 from XTA.topology import _adjacent_gid_pair_codes_numpy, _adjacent_xy_offsets_for_3d_connectivity
 
 
-@unittest.skipIf(topology_runs._topology_label_runs is None, 'Numba unavailable')
 class TopologyRunTests(unittest.TestCase):
-    def test_optional_compiler_failure_retains_pixel_fallback(self):
+    def test_native_run_scan_failure_retains_pixel_fallback(self):
         a = np.ones((32, 32), np.uint16)
         with mock.patch.object(topology_runs, '_TOPOLOGY_RUNS_DISABLED', False), \
-                mock.patch.object(topology_runs, '_topology_label_runs', side_effect=RuntimeError('compile failed')) as compile_call:
+                mock.patch.object(topology_runs, '_topology_label_runs', side_effect=RuntimeError('scan failed')) as scan:
             self.assertIsNone(topology_runs.run_adjacent_pair_codes(a, a, ((0, 0),)))
             self.assertIsNone(topology_runs.run_adjacent_pair_codes(a, a, ((0, 0),)))
-            compile_call.assert_called_once()
+            scan.assert_called_once()
 
     def test_exact_pairs_for_connectivity_strides_and_large_ids(self):
         rng = np.random.default_rng(915)

@@ -186,6 +186,85 @@ PyObject* or_packed_crop_into_plane(PyObject*, PyObject* args) {
     });
 }
 
+// First output coordinate whose center-aligned nearest index is at least i.
+// This inverts floor((2*j+1)*input/(2*output)) on the full grid, including
+// integer ties. The checked int32 axis limit keeps the products in int64.
+Index nearest_boundary(Index i, Index input, Index output) {
+    return static_cast<Index>((2LL * i * output + input - 1) / (2LL * input));
+}
+
+void set_packed_span(std::uint8_t* row, Index start, Index stop) {
+    if (start >= stop) return;
+    const Index first = start / 8, last = (stop - 1) / 8;
+    const unsigned left = 255u << (start % 8);
+    const unsigned right = 255u >> (7 - (stop - 1) % 8);
+    if (first == last) {
+        row[first] |= static_cast<std::uint8_t>(left & right);
+    } else {
+        row[first] |= static_cast<std::uint8_t>(left);
+        std::memset(row + first + 1, 255, static_cast<std::size_t>(last - first - 1));
+        row[last] |= static_cast<std::uint8_t>(right);
+    }
+}
+
+PyObject* or_packed_nearest_crop(PyObject*, PyObject* args) {
+    return protect([&]() -> PyObject* {
+        PyObject *destination_obj, *crop_obj;
+        Index top, left, width, in_h, in_w, out_w;
+        if (!PyArg_ParseTuple(args, "OOnnnnnn:or_packed_nearest_crop", &destination_obj, &crop_obj,
+                             &top, &left, &width, &in_h, &in_w, &out_w)) return nullptr;
+        Buffer destination(destination_obj, "packed destination", 2, true);
+        Buffer crop(crop_obj, "packed crop", 2);
+        destination.require<std::uint8_t>().require_contiguous();
+        crop.require<std::uint8_t>().require_contiguous();
+        const Index out_h = destination.shape(0);
+        if (std::min({in_h, in_w, out_h, out_w}) <= 0 ||
+            std::max({in_h, in_w, out_h, out_w}) > std::numeric_limits<std::int32_t>::max() ||
+            top < 0 || left < 0 || width <= 0 || crop.shape(0) <= 0 ||
+            top > in_h || crop.shape(0) > in_h - top || left > in_w || width > in_w - left ||
+            crop.shape(1) != packed_width(width) || destination.shape(1) != packed_width(out_w)) {
+            value_error("Invalid packed nearest crop geometry");
+        }
+        if (in_h >= out_h && in_w >= out_w && (in_h != out_h || in_w != out_w)) {
+            value_error("Area resize requires grouped restoration");
+        }
+        const auto dst = reinterpret_cast<std::uintptr_t>(destination.data());
+        const auto src = reinterpret_cast<std::uintptr_t>(crop.data());
+        if (dst <= src ? src - dst < static_cast<std::uintptr_t>(destination.nbytes())
+                       : dst - src < static_cast<std::uintptr_t>(crop.nbytes())) {
+            value_error("Packed nearest crop aliases its destination");
+        }
+        {
+            GilRelease release;
+            for (Index y = 0; y < crop.shape(0); ++y) {
+                const Index y0 = nearest_boundary(top + y, in_h, out_h);
+                const Index y1 = nearest_boundary(top + y + 1, in_h, out_h);
+                if (y0 == y1) continue;
+                const auto* row = reinterpret_cast<const std::uint8_t*>(crop.ptr(y, 0));
+                // Only foreground runs need output writes. Split at byte boundaries
+                // and ignore the source's unused high bits, even on older stores.
+                for (Index byte = 0; byte < crop.shape(1); ++byte) {
+                    unsigned bits = row[byte];
+                    if (!bits) continue;
+                    const Index x = 8 * byte;
+                    const Index count = std::min<Index>(8, width - x);
+                    for (Index i = 0; i < count;) {
+                        if (!(bits & (1u << i))) { ++i; continue; }
+                        const Index first = i;
+                        do { ++i; } while (i < count && (bits & (1u << i)));
+                        const Index x0 = nearest_boundary(left + x + first, in_w, out_w);
+                        const Index x1 = nearest_boundary(left + x + i, in_w, out_w);
+                        for (Index j = y0; j < y1; ++j) {
+                            set_packed_span(reinterpret_cast<std::uint8_t*>(destination.ptr(j, 0)), x0, x1);
+                        }
+                    }
+                }
+            }
+        }
+        Py_RETURN_NONE;
+    });
+}
+
 PyObject* containment_counts(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject *raw_obj, *effective_obj, *acceptance_obj;
@@ -576,6 +655,7 @@ PyMethodDef methods[] = {
     {"sparse_component_accumulate_bounds", sparse_component_accumulate_bounds, METH_VARARGS, nullptr},
     {"sparse_component_scatter_crop", sparse_component_scatter_crop, METH_VARARGS, nullptr},
     {"or_packed_crop_into_plane", or_packed_crop_into_plane, METH_VARARGS, nullptr},
+    {"or_packed_nearest_crop", or_packed_nearest_crop, METH_VARARGS, nullptr},
     {"containment_counts", containment_counts, METH_VARARGS, nullptr},
     {"native_span", native_span_call, METH_VARARGS, nullptr},
     {"physical_row_extents", physical_row_extents_call, METH_VARARGS, nullptr},

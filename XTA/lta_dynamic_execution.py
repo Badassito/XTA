@@ -29,7 +29,7 @@ from .lta_scheduler import LtaSessionWork, LtaViewKey
 from .lta_tile_tracking import LtaLineageId
 from .lta_tiles import TilePlan, _rasterize_source_polygon
 from .lta_windows import AnchorDomain, WindowPlan, owned_frame_range, plan_domain_windows
-from .lta_workers import LtaWorkerTask
+from .lta_workers import LtaWorkerTask, poll_leased_result
 
 
 @dataclass(frozen=True)
@@ -407,13 +407,11 @@ def drive_dynamic_workers(*, scheduler, pool, initial, view_plan, cache_ref, vie
             schedule.append(row)
             if trace is not None:
                 trace.event("dynamic_window_dispatch", **row)
-        remaining = min(worker_task_timeout - (time.monotonic() - started[slot]) for slot in active)
-        if remaining <= 0:
-            raise TimeoutError("dynamic LTA worker exceeded its task lease")
-        try:
-            result = pool.wait_result(timeout=min(remaining, 10.0))
-        except TimeoutError:
-            pool.check_liveness()
+        result = poll_leased_result(
+            pool, deadline=min(started.values()) + worker_task_timeout,
+            lease_description="dynamic LTA worker exceeded its task lease",
+        )
+        if result is None:
             continue
         slot = result.execution_device_id, result.worker_index
         if slot not in active:

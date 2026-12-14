@@ -111,7 +111,9 @@ class FanoutProgress:
                     totals["passes"] += 1
                     for field in ("rank_crop_reads", "empty_crop_reads", "rank_dense_reads",
                                   "rank_bbox_scan_pixels", "rank_statistics_pixels",
-                                  "nominal_output_voxels", "kernel_calls", "dense_d2h_bytes"):
+                                  "nominal_output_voxels", "kernel_calls", "dense_d2h_bytes",
+                                  "rank_commit_appends", "rank_commit_batched_appends",
+                                  "rank_commit_batched_records"):
                         if field in result:
                             totals[field] = totals.get(field, 0) + int(result[field])
                     device_lanes = result.get("lane_diagnostics", ())

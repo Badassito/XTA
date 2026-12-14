@@ -842,48 +842,6 @@ def _bbox_to_integer_roi(box_xyxy: np.ndarray, target_shape: Tuple[int, int]) ->
         return None
     return y1, y2, x1, x2
 
-def _resize_lowres_logits_roi(
-    low_logits: np.ndarray,
-    target_shape: Tuple[int, int],
-    roi: Tuple[int, int, int, int],
-) -> np.ndarray:
-    """Upsample only the requested high-resolution ROI using align-corners=False geometry.
-
- This avoids allocating an N x H x W tensor for hundreds of detections. It is equivalent in
- coordinate mapping to resizing the low-resolution retina logits to the prediction-video frame and
- then cropping the bbox ROI, while doing the expensive interpolation only inside the bbox."""
-    y1, y2, x1, x2 = (int(v) for v in roi)
-    target_h, target_w = int(target_shape[0]), int(target_shape[1])
-    low = np.asarray(low_logits, dtype=np.float32)
-    low_h, low_w = int(low.shape[0]), int(low.shape[1])
-    roi_h = int(y2 - y1)
-    roi_w = int(x2 - x1)
-
-    if roi_h <= 0 or roi_w <= 0 or low_h <= 0 or low_w <= 0:
-        return np.zeros((max(0, roi_h), max(0, roi_w)), dtype=np.float32)
-
-    if low_h == target_h and low_w == target_w:
-        return np.ascontiguousarray(low[y1:y2, x1:x2], dtype=np.float32)
-
-    # Destination pixel-center to source-coordinate mapping for bilinear resize with
-    # align_corners=False. Coordinates outside the low-resolution raster are edge-clamped,
-    # matching torch.nn.functional.interpolate and cv2.resize behavior.
-    xs = ((np.arange(x1, x2, dtype=np.float32) + 0.5) * (float(low_w) / float(target_w))) - 0.5
-    ys = ((np.arange(y1, y2, dtype=np.float32) + 0.5) * (float(low_h) / float(target_h))) - 0.5
-    xs = np.clip(xs, 0.0, float(low_w - 1))
-    ys = np.clip(ys, 0.0, float(low_h - 1))
-
-    x0 = np.floor(xs).astype(np.int32, copy=False)
-    y0 = np.floor(ys).astype(np.int32, copy=False)
-    x1_idx = np.minimum(x0 + 1, low_w - 1).astype(np.int32, copy=False)
-    y1_idx = np.minimum(y0 + 1, low_h - 1).astype(np.int32, copy=False)
-    wx = (xs - x0.astype(np.float32, copy=False)).astype(np.float32, copy=False)
-    wy = (ys - y0.astype(np.float32, copy=False)).astype(np.float32, copy=False)
-
-    top = (low[y0[:, None], x0[None, :]] * (1.0 - wx[None, :])) + (low[y0[:, None], x1_idx[None, :]] * wx[None, :])
-    bottom = (low[y1_idx[:, None], x0[None, :]] * (1.0 - wx[None, :])) + (low[y1_idx[:, None], x1_idx[None, :]] * wx[None, :])
-    return np.ascontiguousarray((top * (1.0 - wy[:, None])) + (bottom * wy[:, None]), dtype=np.float32)
-
 def _iter_cpu_retina_payload_rois(
     payload: CpuRetinaMaskPayload,
     target_shape: Tuple[int, int],
@@ -4215,9 +4173,12 @@ def _build_direct_device_compacted_payload(
                  np.int32(image_hw[0]), np.int32(image_hw[1]), np.uintp(0)), stream=stream,
             )
         union, scores = workspace.decode(stream=stream)
+        # All workspace kernels have been queued on its allocation stream.
+        # A borrowed slot only exports independent planes and the count.
+        refs = ((head, proto, indices, count, workspace, workspace._boxes, workspace._owners)
+                if own_inputs else ())
         return _direct_payload_from_planes(union, scores, count=-1, count_device=count,
-            min_conf_applied=min_conf_applied,
-            refs=(head, proto, indices, count, workspace, workspace._boxes, workspace._owners))
+            min_conf_applied=min_conf_applied, refs=refs)
     except Exception:
         return None
 
@@ -4285,13 +4246,14 @@ def _direct_native_fanout_siblings(sink, result_index, head, proto, image, *, pa
     return True
 
 
-def _build_batched_retina_payloads(head, proto, im, threshold, *, min_conf_applied):
+def _build_batched_retina_payloads(head, proto, im, threshold, *, min_conf_applied, own_inputs=True):
     from .retina_cuda import decode_retina_batch
 
     image_hw = tuple(map(int, im.shape[-2:]))
     crop = _scale_masks_crop_slices_np(tuple(proto.shape[-2:]), image_hw)
     union, scores, counts, ready = decode_retina_batch(
-        head, proto, image_hw, crop, threshold, track_confidence=gpu_flatten_conf_tracking_enabled())
+        head, proto, image_hw, crop, threshold, track_confidence=gpu_flatten_conf_tracking_enabled(),
+        own_inputs=own_inputs)
     return [
         _direct_payload_from_planes(
             union[index], None if scores is None else scores[index],
@@ -4300,6 +4262,18 @@ def _build_batched_retina_payloads(head, proto, im, threshold, *, min_conf_appli
         )
         for index in range(int(union.shape[0]))
     ]
+
+
+def _fixed_trt_batch_size(backend, engine):
+    from .backprojection import _trt_binding_layout_for_backend
+    from .semantic_trt import _static_shape
+
+    try:
+        _, name, _, indices = _trt_binding_layout_for_backend(backend, engine)
+        shape = _static_shape(engine, name, indices[name])
+        return shape[0] if len(shape) == 4 and min(shape) > 0 else None
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RuntimeError):
+        return None
 
 
 @runtime_telemetry_phase('inference.direct_stream_host')
@@ -4330,9 +4304,11 @@ def _direct_predict_stream(
                     torch_replay_for_predictor(predictor, cfg, 'gpu-segmentation-direct'))
     result_ordinal = 0
     from .backprojection import _trt_engine_from_autobackend
-    batched_retina = (int(getattr(cfg, 'batch', 1)) > 1
-                      and _env_flag('YOLO_TTA_BATCHED_RETINA', True)
-                      and _trt_engine_from_autobackend(backend) is not None)
+    from .batched_resident_trt import PrivateSlotOutputs
+    trt_engine = (_trt_engine_from_autobackend(backend) if int(getattr(cfg, 'batch', 1)) > 1
+                  and _env_flag('YOLO_TTA_BATCHED_RETINA', True) else None)
+    batched_retina = trt_engine is not None
+    fixed_batch = _fixed_trt_batch_size(backend, trt_engine) if batched_retina else None
     kernel_counts = {'exact_retina': 0, 'batched_retina': 0, 'synchronized': 0}
     failed_probes = 0
 
@@ -4356,6 +4332,7 @@ def _direct_predict_stream(
         _prediction_backend_batches(predictor, source, cfg, replay_cache)
     ) as batches:
         for batch_index, (im, resident_preds, rendered_rows) in enumerate(batches):
+            private_slot = resident_preds if isinstance(resident_preds, PrivateSlotOutputs) else None
             replay_key = (None if replay_cache is None else replay_cache.input_key(
                 im, source=source, batch_index=int(batch_index)))
             replayed = (None if replay_key is None else replay_cache.load_tensors(
@@ -4399,12 +4376,15 @@ def _direct_predict_stream(
                     float(conf_thres),
                     float(_direct_fastpath[0]) if _direct_fastpath is not None else float(conf_thres),
                 )
-                fanout_specs = None
-                if native_fanout is not None and int(getattr(cfg, 'batch', 1)) > 1:
-                    real_frames = getattr(source, 'nf', None)
+                frame_specs = None
+                real_frames = getattr(source, 'nf', None)
+                fixed_generic = batched_retina and resident_preds is None and bsz == fixed_batch
+                mapped_tail = (fixed_generic and real_frames is not None and result_ordinal + bsz > real_frames
+                               and callable(getattr(source, 'result_frame_spec', None)))
+                if (native_fanout is not None and int(getattr(cfg, 'batch', 1)) > 1) or mapped_tail:
                     if real_frames is None:
                         real_frames = native_fanout.expected_frames
-                    fanout_specs = [
+                    frame_specs = [
                         prediction_result_frame_spec(source, result_ordinal + i, num_frames=real_frames)
                         for i in range(bsz)
                     ]
@@ -4414,33 +4394,42 @@ def _direct_predict_stream(
                 # Resident batches have already shed their unused tail. A fixed
                 # generic engine can still return unowned rows; skip those rows
                 # through the same frame specs used for journal retirement.
-                if (batched_retina and bsz > 1
-                        and (fanout_specs is None or all(spec is not None for spec in fanout_specs))):
+                decode_rows = bsz
+                if frame_specs is not None and None in frame_specs:
+                    prefix = frame_specs.index(None)
+                    decode_rows = prefix if fixed_generic and all(
+                        spec is None for spec in frame_specs[prefix:]) else 0
+                if batched_retina and decode_rows > 1:
                     try:
+                        decode_head, decode_proto = (head, protos) if decode_rows == bsz else (
+                            head[:decode_rows], protos[:decode_rows])
                         compacted_payloads = _build_batched_retina_payloads(
-                            head, protos, im, _direct_effective_threshold,
-                            min_conf_applied=min_conf_applied,
+                            decode_head, decode_proto, im, _direct_effective_threshold,
+                            min_conf_applied=min_conf_applied, own_inputs=private_slot is None,
                         )
                     except Exception as exc:
                         runtime_telemetry().fallback('trt.batched_retina', exc)
                         batched_retina = False
                     else:
-                        kernel_counts['batched_retina'] += bsz
+                        kernel_counts['batched_retina'] += decode_rows
+                        compacted_payloads.extend(
+                            GpuFlattenedRetinaPayload(union_gpu=None, conf_gpu=None, instance_count=0)
+                            for _ in range(decode_rows, bsz))
                 if compacted_payloads is None:
                     compacted_payloads = [
                         GpuFlattenedRetinaPayload(union_gpu=None, conf_gpu=None, instance_count=0)
-                        if fanout_specs is not None and fanout_specs[i] is None else
+                        if frame_specs is not None and frame_specs[i] is None else
                         _build_direct_device_compacted_payload(
                             head[i], protos[i], im, _direct_effective_threshold,
-                            min_conf_applied=min_conf_applied,
+                            min_conf_applied=min_conf_applied, own_inputs=private_slot is None,
                         )
                         for i in range(bsz)
                     ]
                 if all(payload is not None for payload in compacted_payloads):
                     if native_fanout is not None:
                         native_fanout.record_detector_work(
-                            mask_decodes=bsz if fanout_specs is None else sum(
-                                spec is not None for spec in fanout_specs),
+                            mask_decodes=bsz if frame_specs is None else sum(
+                                spec is not None for spec in frame_specs),
                         )
                     if not _DIRECT_DEVICE_COMPACTION_ANNOUNCED:
                         _DIRECT_DEVICE_COMPACTION_ANNOUNCED = True
@@ -4455,8 +4444,8 @@ def _direct_predict_stream(
                         fanout_index = ordinal
                         padding_spec = None
                         capture_fanout = native_fanout is not None
-                        if capture_fanout and fanout_specs is not None:
-                            spec = fanout_specs[frame_index]
+                        if capture_fanout and frame_specs is not None:
+                            spec = frame_specs[frame_index]
                             if spec is None:
                                 capture_fanout = False  # Synthetic non-seam slot has no observation.
                             elif spec.is_azimuthal_padding:
@@ -4466,14 +4455,20 @@ def _direct_predict_stream(
                         if capture_fanout and padding_spec is None:
                             payload.sweep_fanout_capture = (native_fanout, fanout_index)
                         if (getattr(payload, 'compaction_kernel', '') != 'retina_exact_batch'
-                                and (fanout_specs is None or fanout_specs[frame_index] is not None)):
+                                and (frame_specs is None or frame_specs[frame_index] is not None)):
                             kernel_counts['exact_retina'] += 1
                         yield _DirectPredictResult(payload)  # type: ignore[arg-type]
                         if capture_fanout and padding_spec is not None:
                             native_fanout.record_padding_floor(padding_spec)
-                        if capture_fanout and not _direct_native_fanout_siblings(
+                        if not capture_fanout:
+                            continue
+                        # A generator can resume on a different CUDA stream.
+                        # Submit late raw reads on the stream in the slot fence.
+                        with private_slot.reader_context() if private_slot is not None else contextlib.nullcontext():
+                            siblings_ok = _direct_native_fanout_siblings(
                                 native_fanout, fanout_index, head[frame_index], protos[frame_index], im,
-                                **({} if padding_spec is None else {'padding_spec': padding_spec})):
+                                **({} if padding_spec is None else {'padding_spec': padding_spec}))
+                        if not siblings_ok:
                             native_fanout = None
                             if replay_key is not None and replayed is None:
                                 replay_cache.store_instance(replay_key, (head, protos),
@@ -4498,6 +4493,10 @@ def _direct_predict_stream(
                             input_shape_hw=tuple(int(v) for v in im.shape[-2:]),
                             proto_support='candidate_boxes')
             kernel_counts['synchronized'] += bsz
+            if private_slot is not None:
+                # This exceptional decoder reads prototypes across per-frame
+                # yields. Keep its inputs independent of the private bindings.
+                head, protos = head.clone(), protos.clone()
             scores = head[:, 4:4 + nc, :]
             if nc == 1:
                 conf_all = scores[:, 0, :]

@@ -35,10 +35,25 @@ uses the live outputs to produce each cutoff's native mask and any requested obs
 The scalar writer already owns the lowest-cutoff pixels, so its entry in the
 shared journal carries frame counts only. Higher cutoffs retain their exact
 mask crops and any requested score crops and can share a stored crop when the decoder proves the
-accepted predictions are identical. For a
-long grid, the tiled direct CUDA decoder can group candidates by score and
-accumulate prototype maxima from higher to lower thresholds. Small grids and
-the TensorRT ring use their native cutoff decoding on the shared forward.
+accepted predictions are identical.
+
+With more than four higher cutoffs, eligible one-class CUDA Retina frames can
+decode a single plane recording the highest qualifying level at each positive
+pixel. The scalar floor and padding observations keep their own routes. The
+code compares the original scores to float32 gates before rounding. With
+observed scores, a foreground code is the number of gates passed plus the
+rounded score byte minus the rounded lowest sibling gate. Both quantities
+increase monotonically, so the code identifies the winning pair. Background
+is zero. A rank alone fits in a byte. With scores the highest possible code
+selects one or two bytes. A nearest warp preserves that integer exactly.
+The existing journal still receives individual mask and score crops.
+
+More than 64 accepted sibling anchors trigger the previous binned decoder.
+Small grids, unsupported layouts, the batch-one post graph and unqualified
+seams retain their prior decoding paths. SAM, signed-distance interpolation
+and final mask processing remain independent at each cutoff. See
+`rank_u8_frames`, `rank_u16_frames`, `rank_crop_d2h_bytes` and
+`rank_dense_declines` in the producer work record.
 
 With NRRD decomposition and interpolation/extrapolation off, the normal scalar
 route handles the lowest cutoff. Compatible higher-cutoff masks from the same
@@ -49,10 +64,31 @@ geometry traversal. Radial sibling traversals evaluate only the output voxels
 their shell patch and native boxes can reach; the result is identical to the
 full traversal. Projected sibling stores use row-packed bits on scratch.
 
+For a separate storage experiment set `XTA_YOLO_SWEEP_PACKED_HANDOFF=1`
+(default off). Eligible full-frame sweeps can combine native-grid binary
+components into one private packed union per higher cutoff after the
+component exporter acknowledges each input. This still writes the initial
+projected files, then retires eligible ones early. The child obtains a
+private, mutable final result. Eligibility requires a single detector,
+one variant per physical view, plain additive union or the verified stock
+union policy, and no pending interpolation, extrapolation, confidence
+evidence or explicit projected-space cap. Unsupported contributions retain
+their normal paths. The public review layers and their meanings are unchanged.
+
+An occupied plane in the accumulator uses full-width packed rows. Thin
+components across many planes can cost more space and I/O than their crops.
+Compare `sweep.packed_handoff.producer`, including its combined peak, with
+`sweep.packed_handoff.early_retired_bytes` and the ordinary run. The
+projected CVOL ledger alone excludes the separate accumulator.
+
 Publication runs beside inference, so it must keep pace with the GPUs.
 Sibling rank projection uses the GPU when a device can lend a shared slice
 beside inference (radial, tilted, azimuthal and spherical views), and the
-CPU otherwise. Both routes produce identical outputs. Several publishers each
+CPU otherwise. Spherical CPU and GPU calculations can differ at numerical
+boundaries. A Spherical sibling retries transient device contention for at
+most one second, shortened by the configured general wait. Hard resource
+limits and unsupported inputs decline immediately. A pending floor request
+keeps priority. Several publishers each
 own one view at a time. The native scheduler reserves a publication ticket
 and parent byte credit before admitting inference. The publisher seals ranges
 and projects on its own thread. The scheduler can receive results and dispatch
@@ -64,7 +100,7 @@ publisher and other consumers retire their actual backing references.
 | `XTA_YOLO_SWEEP_PUBLISHERS` | visible CPUs / 8, 2 to 16 | concurrent view publications |
 | `XTA_YOLO_SWEEP_PROJECTION_LANES` | CPUs / (2 x publishers), 1 to 8 | CPU projection or encoding lanes per publication |
 | `XTA_YOLO_SWEEP_PUBLISH_BACKLOG` | 16 x publishers, at least 64 | ceiling on native-funded parents awaiting publication or backing retirement |
-| `XTA_YOLO_SWEEP_RANK_GPU` | 1 | 0 restores the historical CUDA admission for sibling projection (no shared lease beside inference, no wait policy) |
+| `XTA_YOLO_SWEEP_RANK_GPU` | 1 | 0 selects the older family-specific CUDA admission. Spherical can still try the ordinary projection lease once. |
 | `XTA_YOLO_SWEEP_RANK_GPU_OVERLAP_GIB` | the ordinary slice | largest GPU slice a sibling projection may lease beside inference |
 | `XTA_YOLO_SWEEP_RANK_GPU_HEADROOM_GIB` | 8 | extra free device memory required for an opted-in slice above the ordinary one |
 | `XTA_YOLO_SWEEP_RANK_GPU_WAIT_SECONDS` | 60 | how long a busy GPU is retried for azimuthal views before the CPU route; after one full-length timeout later views wait at most 2 s until a slot is admitted again |
@@ -169,8 +205,8 @@ OpenVINO CPU inference can share batched detector outputs across cutoffs. CUDA
 frame specifications distinguish actual observations, wrapped/mirrored Azimuthal
 seam observations and synthetic filler; only the filler is discarded. Static
 batch-one engines retain their existing path. See [TensorRT batches](tensorrt_batches.md).
-Hybrid CPU/GPU selection, external augmentation,
-additional detector cleanup gates, image capture and unsupported backends can
+The native scheduler rejects combined CPU and GPU detector requests.
+External augmentation, additional detector cleanup gates, image capture and unsupported backends can
 select the scalar route. The run records the reason. A singleton range has no
 sibling work to share.
 

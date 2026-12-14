@@ -10,6 +10,7 @@ import threading
 import time
 import multiprocessing as mp
 from collections import OrderedDict
+from contextlib import ExitStack
 from concurrent.futures import (
     Future,
     ThreadPoolExecutor,
@@ -64,6 +65,7 @@ from .geometry import (
 )
 from .media import _center_aligned_nearest_source_indices, resize_binary_plane_to_output_xy
 from .interpolation import (
+    CTILE_INDEX_DTYPE,
     CVOL_FORMAT,
     INTERNAL_PACKED_CVOL_FORMAT,
     IncrementalRawBBoxMaskStoreWriter,
@@ -79,8 +81,8 @@ from .cuda_d1 import (
 )
 from .topology import (
     SparseSliceLabelStore,
-    _numba_keep_lut_apply_kernel,
-    _numba_sparse_keep_lut_apply_kernel,
+    _native_keep_lut_apply_kernel,
+    _native_sparse_keep_lut_apply_kernel,
     binary_slice_bbox_coverage,
     binary_volume_slice_metadata,
     discard_binary_volume_slice_metadata,
@@ -120,19 +122,88 @@ def _or_packed_crop_into_plane(destination, crop, y0, x0, width):
     return _native_cpu.or_packed_crop_into_plane(destination, crop, y0, x0, width)
 
 
+def _merge_packed_restore_group(group, packed, occupied, shape, workers):
+    """Merge one additive physical group, or decline before writing its first bit."""
+    depth, height, width = shape
+    for ref in group:
+        t, h, w = map(int, ref.shape)
+        if (min(t, h, w) < 1 or max(h, w, height, width) > np.iinfo(np.int32).max
+                or ref.layer_role != 'additive_component' or ref.recomposition_op != 'union'
+                or ref.live_array is not None):
+            return 'unsupported', 0
+        # Keep every member of an area group together. Rounding after the
+        # within-group OR can preserve pixels that round away separately.
+        if h >= height and w >= width and (h, w) != (height, width):
+            return 'area', 0
+
+    with ExitStack() as owners:
+        sources = []
+        visits = 0
+        for ref in group:
+            store = RawBBoxMaskStore.open(ref.path, mmap_payload=True)
+            owners.callback(store.close)
+            if (type(store) is not RawBBoxMaskStore or tuple(store.shape) != tuple(ref.shape)
+                    or not store._packbits_payload or store.meta.get('dtype') != 'bool'
+                    or store.meta.get('logical_dtype_in_pipeline') != 'uint8_0_or_1'):
+                return 'unsupported', 0
+            t, h, w = store.shape
+            # A contracted source slice can intersect two output bins. On
+            # growing axes each cell occurs at most ceil(output/input) times.
+            # Include repeated contributions, even when their boxes overlap.
+            repeat_z = 2 if t > depth else (depth + t - 1) // t
+            repeats = repeat_z * ((height + h - 1) // h) * ((width + w - 1) // w)
+            visits += repeats * sum(map(int, store.index['payload_nbytes']))
+            sources.append(store)
+        if visits >= depth * height * width:
+            return 'broad', visits
+
+        def merge(z):
+            # One writer per output plane, even across overlapping temporal
+            # bins. Each borrow ends before this group's mappings are closed.
+            indices_by_depth = {depth: (z,)}
+            for source in sources:
+                t, h, w = source.shape
+                indices = indices_by_depth.get(t)
+                if indices is None:
+                    indices = _restore_source_indices_for_output_z(t, depth, z)
+                    indices_by_depth[t] = indices
+                for source_z in indices:
+                    encoded = source.read_encoded_slice_crop(source_z)
+                    if encoded is None:
+                        continue
+                    y0, x0, _, x1, crop = encoded
+                    if (h, w) == (height, width):
+                        _or_packed_crop_into_plane(packed[z], crop, y0, x0, x1 - x0)
+                    else:
+                        _native_cpu.or_packed_nearest_crop(packed[z], crop, y0, x0, x1 - x0, h, w, width)
+                    occupied[z] = True
+
+        parallel_for_indices_chunked(depth, merge, max_workers=workers, desc='Packed nearest restore',
+                                     target_chunks_per_worker=2, show_progress=False)
+    return 'packed', visits
+
+
 def try_assemble_preprojected_packed_union(
     refs: Sequence[NrrdLayerRef], destination: np.ndarray, *, workers: int,
+    restore_groups: Sequence[Sequence[NrrdLayerRef]] = (),
 ) -> Optional[PackedFinalUnion]:
     """Merge source-grid projected packed stores without decoding each mask.
 
     The caller owns a fresh zeroed native destination. A missing memory or
     geometry requirement returns None before any part of it has been filled.
-    Only one source store is open at a time, including for very wide sweeps.
+    Native sources open one at a time. A reduced group shares the same
+    accumulator while its members' indexes and mapped payloads are borrowed.
     """
     shape = tuple(destination.shape)
     if not refs or any(ref.storage_format != INTERNAL_PACKED_CVOL_FORMAT or tuple(ref.shape) != shape
                        for ref in refs):
         return None
+    destination_paths = _array_backing_paths_for_sparse_union(destination)
+    if destination_paths:
+        from .artifact_archive import physical_path
+        if any(physical_path(ref.path / 'chunks.bin').resolve() in destination_paths
+               for group in (refs, *restore_groups) for ref in group):
+            return None
     depth, height, width = shape
     packed_shape = (depth, height, (width + 7) // 8)
     worker_count = choose_slice_parallel_workers(workers, depth)
@@ -145,6 +216,13 @@ def try_assemble_preprojected_packed_union(
         required += worker_count * height * width
     if not should_use_in_memory_workspace(required):
         return None
+    # Check each group separately before allocating the shared accumulator,
+    # so one large index cannot disqualify smaller groups or charge it twice.
+    restore_admitted = [
+        direct_expand and should_use_in_memory_workspace(
+            required + sum(int(ref.shape[0]) for ref in group) * CTILE_INDEX_DTYPE.itemsize)
+        for group in restore_groups
+    ]
     try:
         packed = np.zeros(packed_shape, dtype=np.uint8)
     except MemoryError:
@@ -174,6 +252,19 @@ def try_assemble_preprojected_packed_union(
         finally:
             store.close()
 
+    pending = []
+    if restore_groups:
+        routes = dict(packed=0, area=0, broad=0, unsupported=0, workspace=0, packed_visit_bound=0)
+        for group, admitted in zip(restore_groups, restore_admitted):
+            route, visits = (_merge_packed_restore_group(group, packed, occupied, shape, worker_count)
+                             if admitted else ('workspace', 0))
+            routes[route] += 1
+            if route == 'packed':
+                routes['packed_visit_bound'] += visits
+            else:
+                pending.append(group)
+        runtime_telemetry().gauge('tta.preprojected_union.restore_groups', routes)
+
     indices = np.flatnonzero(occupied)
     counts = np.zeros(len(indices), dtype=np.int64)
 
@@ -190,7 +281,13 @@ def try_assemble_preprojected_packed_union(
         len(indices), expand_slice, max_workers=worker_count, desc='Expanding packed projected union',
         target_chunks_per_worker=2, show_progress=False,
     )
-    return PackedFinalUnion(destination, int(counts.sum()))
+    if pending:
+        # Release the packed accumulator before the original grouped fallback
+        # allocates dense scratch. Only its final recount covers both routes.
+        del packed
+        return _finish_restored_union(pending, destination, workers)
+    count_source = 'mixed_packed_union_count' if restore_groups else 'packed_union_expansion'
+    return PackedFinalUnion(destination, int(counts.sum()), count_source)
 
 
 def try_assemble_preprojected_union_groups(
@@ -216,9 +313,12 @@ def try_assemble_preprojected_union_groups(
             restored.append(group)
     if not native:
         return None
-    result = try_assemble_preprojected_packed_union(native, destination, workers=workers)
-    if result is None or not restored:
-        return result
+    return try_assemble_preprojected_packed_union(
+        native, destination, workers=workers, restore_groups=restored)
+
+
+def _finish_restored_union(restored, destination, workers):
+    shape = destination.shape
     for group in restored:
         _union_projected_layer_refs_grouped_into_volume(
             group, destination, workers=workers, desc='Reduced projected view union',
@@ -2122,7 +2222,7 @@ def apply_keep_largest_objects_inplace(
     try:
         if isinstance(labels_mm, SparseSliceLabelStore):
             print(f'keep_objects: applying keep-largest-{keep_n} from sparse labels with a native CPU kernel')
-            _numba_sparse_keep_lut_apply_kernel(
+            _native_sparse_keep_lut_apply_kernel(
                 labels_mm.flat,
                 labels_mm.offsets,
                 keep_flat,
@@ -2133,7 +2233,7 @@ def apply_keep_largest_objects_inplace(
             )
         else:
             print(f'keep_objects: applying keep-largest-{keep_n} with a native CPU kernel')
-            _numba_keep_lut_apply_kernel(
+            _native_keep_lut_apply_kernel(
                 np.asarray(labels_mm),
                 keep_flat,
                 lut_offsets,

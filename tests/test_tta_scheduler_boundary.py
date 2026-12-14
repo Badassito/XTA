@@ -134,6 +134,7 @@ def test_tile_lane_refills_while_matching_fullframe_publication_is_held(tmp_path
         run.scheduler.release_tile_result_for_key('model', view.name, first['job_id'], reason='closed')
         with pytest.raises(RuntimeError, match='stale or premature tile retirement'):
             run.scheduler.release_tile_result_for_key('model', view.name, first['job_id'], reason='duplicate')
+        run.drain_until(lambda: run.native.snapshot()['dispatched'] == 3)
         second = run.take(0, kind=backend)
         assert second['task_id'] == 2
         finish_actor(actor, second, cpu=cpu)
@@ -155,7 +156,7 @@ def test_tile_seams_and_policy_siblings_share_one_oversize_ticket(tmp_path):
     sibling = _tile(tmp_path, 1, sibling_view, tile_id='same-tile', batch=4)
     original['augmentation_pass_tasks'] = [sibling]
     second = _tile(tmp_path, 2, view)
-    inputs = _inputs(tmp_path, tiling_active=True, gpu_worker_tile_result_limit=16,
+    inputs = _inputs(tmp_path, tiling_active=True, gpu_worker_tile_result_limit=24,
                      gpu_worker_tile_result_memory_safe_limit=65)
     with DetectorRun(tmp_path, inputs=inputs) as run:
         actor = run.worker(0)
@@ -169,13 +170,18 @@ def test_tile_seams_and_policy_siblings_share_one_oversize_ticket(tmp_path):
         assert run.native.snapshot()['tile_result_bytes'] == 60
         ids = azimuthal_batch_padding_tile_result_ids('same-tile', view, 3, 4)
         assert len(ids) == 2
-        for concrete_view, result_id in ((view, ids[0]), (sibling_view, ids[0]), (view, ids[1])):
+        for concrete_view, result_id, remaining in ((view, ids[0], 36), (sibling_view, ids[0], 24)):
             run.scheduler.release_tile_result_for_key('model', concrete_view.name, result_id, reason='closed')
+            run.drain_until(lambda: run.native.snapshot()['tile_result_bytes'] == remaining)
             status = run.native.snapshot()
-            assert status['dispatched'] == 1 and status['tile_result_bytes'] == 60
-        run.scheduler.release_tile_result_for_key('model', sibling_view.name, ids[1], reason='closed')
+            assert status['dispatched'] == 1 and status['tile_result_tickets'] == 1
+        run.scheduler.release_tile_result_for_key('model', view.name, ids[1], reason='closed')
         second_work = run.take(0)
         assert second_work['task_id'] == 2
+        # The sibling's reader still owns both its seam slots and compact work.
+        assert run.native.snapshot()['tile_result_bytes'] == 8 + 12
+        assert run.native.snapshot()['tile_result_tickets'] == 2
+        run.scheduler.release_tile_result_for_key('model', sibling_view.name, ids[1], reason='closed')
         finish_actor(actor, second_work)
         run.drain_until(lambda: len(run.results) == 2)
         run.scheduler.release_tile_result_for_key('model', view.name, second['job_id'], reason='closed')

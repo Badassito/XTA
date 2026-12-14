@@ -13,10 +13,9 @@ PROFILE_NAME = tool.PROFILE_NAME
 
 
 def test_windows_wrapper_passes_paths_with_spaces_as_single_arguments(tmp_path, monkeypatch):
-    user = tmp_path / "account name"
     script = tmp_path / "copied checkout/tools/build_linux_native_cache.py"
     evidence = tmp_path / "task evidence"
-    monkeypatch.setattr(Path, "home", lambda: user)
+    monkeypatch.setattr(tool, "ROOT", script.parents[1])
     monkeypatch.setattr(tool, "__file__", str(script))
     calls = []
 
@@ -31,8 +30,23 @@ def test_windows_wrapper_passes_paths_with_spaces_as_single_arguments(tmp_path, 
         *prefix, "/opt/other env/bin/python", "-X", "utf8", "-B", "/mnt/c/translated path 2",
         "--linux-stage", "--toolchain", "/mnt/c/translated path 1", "--evidence-dir", "/mnt/c/translated path 3",
     ]
-    expected = [user / "Documents/ChatGPT/Scratch" / tool.TOOLCHAIN, script, evidence]
+    expected = [tmp_path / "Scratch" / tool.TOOLCHAIN, script, evidence]
     assert calls == [[*prefix, "wslpath", "-a", "-u", path.resolve().as_posix()] for path in expected]
+
+
+def test_linked_worktree_uses_main_checkout_scratch(tmp_path, monkeypatch):
+    checkout = tmp_path / "worktrees" / "linked copy"
+    checkout.mkdir(parents=True)
+    (checkout / ".git").write_text("gitdir: unused")
+    monkeypatch.setattr(tool, "ROOT", checkout)
+    common = tmp_path / "main workspace" / "repo" / ".git"
+
+    def git_common_dir(command, *, encoding):
+        assert command == ["git", "-C", str(checkout), "rev-parse", "--path-format=absolute", "--git-common-dir"]
+        return f"{common}\n"
+
+    monkeypatch.setattr(tool.subprocess, "check_output", git_common_dir)
+    assert tool.workspace_scratch() == tmp_path / "main workspace" / "Scratch"
 
 
 def test_tool_refuses_evidence_inside_source_but_accepts_sibling(tmp_path, monkeypatch):

@@ -5,14 +5,12 @@ Each `CPU_*.py` and `GPU_*.py` file is self-contained. CPU files export
 `build_gpu_augmentation(device=..., batch_size=...)`. Both support PTA and
 TTA. `baseline` supplies the standard augmentation magnitudes.
 
-Select policies with grouped `--augmentation` values. CPU inference requires
-the CPU policy, GPU inference requires the GPU policy, and hybrid inference
-requires both:
+Select the policy for the active backend with `--augmentation`. The native
+TTA scheduler accepts a CPU detector or CUDA detectors in a single run.
 
 ```text
 --augmentation cpu:XTA/examples/external_augmentations/CPU_baseline.py
 --augmentation gpu:XTA/examples/external_augmentations/GPU_baseline.py
---augmentation cpu:XTA/examples/external_augmentations/CPU_baseline.py gpu:XTA/examples/external_augmentations/GPU_baseline.py
 ```
 
 For example:

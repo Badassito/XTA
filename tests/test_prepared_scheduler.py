@@ -315,6 +315,32 @@ class PreparedSchedulerTests(unittest.TestCase):
         self.owner.retire_parent(2, host)
         self.assertEqual(self.owner.wait_preparation(2), (4, third))
 
+    def test_partial_tile_credit_requires_current_published_science_receipt(self):
+        actor = self.actor()
+        self.owner.configure_tile_results(64, 2, 64)
+        generation = self.owner.declare_tile_result(1, 64)
+        self.assertEqual(self.owner.wait_preparation(2), (1, generation))
+        other = self.owner.declare_tile_result(2, 40)
+        with self.assertRaisesRegex(RuntimeError, 'retirement'):
+            self.owner.set_parent_remaining_bytes(1, generation, 24)
+        self.owner.submit_prepared(1, 1, b'tile', CPU)
+        lease, _ = recv_dispatch(actor)
+        send_receipt(actor, lease, 'installed')
+        send_receipt(actor, lease, 'final', payload=b'sealed')
+        self.assertEqual(self.owner.wait_publication(2), (1, generation))
+        with self.assertRaisesRegex(RuntimeError, 'retirement'):
+            self.owner.set_parent_remaining_bytes(1, generation, 24)
+        self.assertEqual(self.owner.wait_event(2), ('final', lease, b'sealed'))
+        for stale, size in ((generation + 1, 24), (generation, 65), (generation, 0)):
+            with self.assertRaisesRegex(RuntimeError, 'retirement'):
+                self.owner.set_parent_remaining_bytes(1, stale, size)
+        self.assertIsNone(self.owner.wait_preparation(0))
+        self.owner.set_parent_remaining_bytes(1, generation, 24)
+        self.assertEqual(self.owner.wait_preparation(2), (2, other))
+        self.assertEqual(self.owner.snapshot()['tile_result_bytes'], 64)
+        self.owner.retire_parent(1, generation)
+        self.assertEqual(self.owner.snapshot()['tile_result_bytes'], 40)
+
     def test_immutable_parent_refills_after_final_without_python_preparation(self):
         actor = self.actor(1, GPU, window=1, device=0)
         self.owner.configure_capacity(100, 3, 60, 1)

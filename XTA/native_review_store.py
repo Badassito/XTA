@@ -161,6 +161,14 @@ class NativeReviewStore:
                 if self.grid_role != _direct_grid_role(self.grid_id, self.shape, self.native_shape_tyx, self.axial_crop):
                     raise ValueError("Review archive grid role and geometry disagree")
             self.source_record = metadata.get("source_record")
+            self.overview_digests = metadata.get("overview_sha256", {})
+            if "overview_sha256" in metadata and (
+                    self.grid_role != "native" or not isinstance(self.overview_digests, dict)
+                    or set(self.overview_digests) != {str(c) for c in self.cutoffs}
+                    or any(not isinstance(value, str) or len(value) != 64
+                           or any(ch not in "0123456789abcdef" for ch in value)
+                           for value in self.overview_digests.values())):
+                raise ValueError("Invalid native navigation overview commitments")
             self.sweep_id = metadata["sweep_id"]
             self.review_manifest_sha256 = metadata["manifest_sha256"]
             self.layers = metadata["layers"]

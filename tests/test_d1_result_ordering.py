@@ -56,6 +56,7 @@ class _HandlerHarness:
             args=SimpleNamespace(batch=1, imgsz=5, reconciliation_retain_confidence=confidence),
             pending_azimuthal_padding_by_parent={}, pending_d1_confidence_by_parent={},
             d1_layer_ref_by_parent={}, nrrd_layer_refs=[],
+            publication_grants=None,
             nrrd_layer_sink=lambda: self.sink,
             d1_view_shadow_path_by_parent={}, fullframe_remaining={self.key: 3},
             d1_confidence_executor=self.executor, d1_confidence_futures=[],

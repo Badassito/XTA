@@ -52,8 +52,8 @@ def _receipt_name(cent):
 
 
 def _write_view_receipts(path, receipts):
-    """Commit one view's settled cutoff receipts with a single atomic rename."""
-    with _atomic_file_writer(path) as stream, ZipFile(stream, "w", compression=ZIP_STORED) as bundle:
+    """Publish one view's job-local cutoff receipts with a single atomic rename."""
+    with _atomic_file_writer(path, durable=False) as stream, ZipFile(stream, "w", compression=ZIP_STORED) as bundle:
         for cent, receipt in receipts.items():
             bundle.writestr(_receipt_name(cent), json.dumps(receipt, separators=(",", ":"), allow_nan=False))
 
@@ -392,6 +392,11 @@ class ViewMajorPublication:
         self._inflight_views = set()
         self._capacity_probe = {}
         self._adopted_files = {}
+        self._packed_handoff = None
+        self._packed_base = None
+        self._packed_members = {}
+        self._packed_components = {}
+        self._packed_combined_peak = 0
         self.geometry_fallbacks = Counter()
         self._closed = False
         self.storage_path = self.family_root / "fanout_storage.json"
@@ -463,6 +468,29 @@ class ViewMajorPublication:
             self.progress.view_projected(key, cutoffs=(self.current,), geometry_passes=1)
             self.progress.view_published(key, self.current, layers=1)
 
+    def configure_packed_handoff(self, eligible):
+        """Bind the private handoff only after the final view and policy checks."""
+        root = self.work / "packed_handoff"
+        if not eligible or self._storage_cap is not None or self.retain_confidence:
+            if root.exists():
+                raise ValueError("This cutoff cannot adopt the prepared packed handoff")
+            return
+        from .sweep_packed_handoff import PackedSweepHandoff, load_packed_handoff
+        if self.current == self.cutoffs[0]:
+            self._packed_handoff = PackedSweepHandoff(root, self.shape, self.sweep_id,
+                                                      self.model_name, self.cutoffs[1:])
+        else:
+            self._packed_base, self._packed_members = load_packed_handoff(
+                root, self.current, sweep_id=self.sweep_id, model=self.model_name, shape=self.shape)
+
+    @property
+    def packed_union_ref(self):
+        return self._packed_base
+
+    @property
+    def packed_components(self):
+        return tuple(self._packed_components.values())
+
     def finish_floor(self):
         """After all floor views retire, account for the ordinary empty-view no-file decisions."""
         if self.progress is not None and self.current == self.cutoffs[0]:
@@ -471,6 +499,18 @@ class ViewMajorPublication:
                 self.progress.view_projected(key, cutoffs=(self.current,), geometry_passes=0)
                 self.progress.view_published(key, self.current, layers=0)
         with self._lock:
+            if self._packed_handoff is not None:
+                self._packed_handoff.seal()
+                from .runtime import runtime_telemetry
+                runtime_telemetry().gauge("sweep.packed_handoff.producer", dict(
+                    cutoffs=sorted(cent for cent, value in self._packed_handoff.unions.items() if value.members),
+                    storage_bytes=self._packed_handoff.storage_bytes,
+                    backing_bytes=self._packed_handoff.backing_bytes,
+                    member_count=sum(len(value.members) for value in self._packed_handoff.unions.values()),
+                    peak_packed_and_registered_cvol_bytes=self._packed_combined_peak,
+                    declined_appends=dict(self._packed_handoff.declines)))
+            if set(self._packed_members) != set(self._packed_components):
+                raise ValueError("Packed handoff membership differs from the adopted projected views")
             self._flush_storage()
 
     def _branch_dir(self, cutoff):
@@ -583,15 +623,10 @@ class ViewMajorPublication:
     def _receipt_path(self, view_key):
         return self.work / "published" / "by_view" / f"{view_key}.zip"
 
-    def _legacy_receipt_path(self, cent, view_key):
-        return self.work / "published" / f"conf_{cent:03d}" / f"{view_key}.json"
-
     def has_published_view(self, view):
         if self.current == self.cutoffs[0]:
             return False
-        view_key = self._key(view)
-        return (self._receipt_path(view_key).is_file()
-                or self._legacy_receipt_path(self.current, view_key).is_file())
+        return self._receipt_path(self._key(view)).is_file()
 
     def _read_receipt(self, view):
         view_key = self._key(view)
@@ -603,8 +638,6 @@ class ViewMajorPublication:
                        for row in bundle.infolist()):
                     raise ValueError("Projected view receipts must be stored uncompressed")
                 return json.loads(bundle.read(_receipt_name(self.current)))
-        except FileNotFoundError:
-            return json.loads(self._legacy_receipt_path(self.current, view_key).read_text(encoding="utf-8"))
         except BadZipFile as error:
             raise ValueError("Invalid projected view receipt bundle") from error
 
@@ -642,10 +675,13 @@ class ViewMajorPublication:
                             read_mask_crops=None, read_native_crops=None,
                             retain_empty_orthogonal=False,
                             native_journal_identity=_NO_NATIVE_JOURNAL):
-        """Return sibling refs after durable publication, or None for pre-write fallback.
+        """Return sibling publications, or None for pre-write fallback.
 
-        Safe to call concurrently for different views. Pass
-        ``native_journal_identity`` (the identity, possibly None, that the
+        Safe to call concurrently for different views. A packed handoff member
+        returns a metadata descriptor because its
+        transient publication store has already retired.
+
+        Pass ``native_journal_identity`` (the identity, possibly None, that the
         caller's ``read_native_crops`` readers were opened with) only when those
         crops are exactly this view's sealed native journal: evidence worker
         processes then reopen the journal themselves instead of calling
@@ -662,10 +698,7 @@ class ViewMajorPublication:
             if any(c<0 for c in counts.values()):
                 raise ValueError("Invalid native detector count")
             view_key = self._key(view)
-            published_root = self.work / "published"
-            if (key in self._inflight_views or self._receipt_path(view_key).exists()
-                    or any((folder / f"{view_key}.json").exists()
-                           for folder in published_root.glob("conf_*"))):
+            if key in self._inflight_views or self._receipt_path(view_key).exists():
                 raise RuntimeError(f"Cutoff outputs already exist for {view.name}")
             self._inflight_views.add(key)
             self._floor_views.add(key)
@@ -722,6 +755,9 @@ class ViewMajorPublication:
 
         with self._lock:
             admitted = self._update_storage(admit)
+            if admitted and self._packed_handoff is not None:
+                self._packed_combined_peak = max(self._packed_combined_peak,
+                    self._storage["live_bytes"] + self._packed_handoff.storage_bytes)
         if not admitted:
             # Small stores can have more metadata than payload. Check the
             # encoded total before committing any branch rows or evidence.
@@ -829,17 +865,56 @@ class ViewMajorPublication:
         for task in evidence.values():
             task.result()  # requested evidence must be durable before receipts
         receipts = {}
+        packed = {}
+        remaining = (max(0, allowance - int(metrics["output_payload_bytes"]))
+                     if self._packed_handoff is not None else 0)
         for cent in siblings:
             records = published[cent]
             receipt = self._receipt_identity(cent,view,geometry_digest)
-            receipt.update(prediction_count=counts[cent], ref=ref_records[cent],
+            record = ref_records[cent]
+            if self._packed_handoff is not None and record is not None:
+                from .sweep_packed_handoff import eligible_source_layer
+                if eligible_source_layer(refs[cent], self.shape) and record["files"]["chunks.bin"][2]:
+                    token = _digest(dict(identity=receipt, metadata=record["metadata"],
+                                         count=counts[cent], layer=records[0]))
+                    if _store_identity(refs[cent].path) != record["files"]:
+                        raise ValueError("Projected source changed after the output reader settled")
+                    growth = self._packed_handoff.append(cent, self._key(view), token, refs[cent], remaining)
+                    if growth is not None:
+                        if _store_identity(refs[cent].path) != record["files"]:
+                            raise ValueError("Projected source changed during packed handoff")
+                        remaining -= growth
+                        with self._lock:
+                            self._packed_combined_peak = max(self._packed_combined_peak,
+                                self._storage["live_bytes"] + self._packed_handoff.storage_bytes)
+                        packed[cent] = record
+                        record = dict(metadata=record["metadata"], packed_membership=token)
+            receipt.update(prediction_count=counts[cent], ref=record,
                            layer=records[0] if records else None,
                            geometry_passes=metrics["geometry_passes"])
             receipts[cent] = receipt
         _write_view_receipts(self._receipt_path(self._key(view)), receipts)
+        retired = 0
+        for cent, record in packed.items():
+            removed = _retire_store(refs[cent].path, record["files"], scope, cent)
+            if not removed:
+                raise ValueError("Packed handoff source lost its retirement identity")
+            retired += removed
+        if retired:
+            def retire(storage):
+                storage["live_bytes"] -= retired
+                storage["retired_bytes"] += retired
+            with self._lock:
+                self._update_storage(retire)
+            from .runtime import runtime_telemetry
+            runtime_telemetry().add("sweep.packed_handoff.early_retired_bytes", retired)
         if self.progress is not None:
             for cent in siblings:
                 self.progress.view_published(key, cent, layers=len(published[cent]))
+        if packed:
+            from .sweep_packed_handoff import PublishedUnionComponent
+            return {cent: PublishedUnionComponent(packed[cent]["metadata"], self.shape)
+                    if cent in packed else ref for cent, ref in refs.items()}
         return refs
 
     def adopt_view(self, view):
@@ -851,7 +926,22 @@ class ViewMajorPublication:
             expected = self._receipt_identity(self.current,view,_digest(asdict(view)))
             if any(receipt.get(k)!=v for k,v in expected.items()):
                 raise ValueError("Published view identity differs from this scalar child")
-            ref = _load_ref(receipt["ref"],self.work)
+            record = receipt["ref"]
+            key = self._key(view)
+            packed = isinstance(record, dict) and "packed_membership" in record
+            if packed:
+                from .sweep_packed_handoff import PublishedUnionComponent
+                metadata = record["metadata"]
+                token = _digest(dict(identity=expected, metadata=metadata,
+                                     count=receipt["prediction_count"], layer=receipt["layer"]))
+                if (self._packed_base is None or key in self._packed_components
+                        or token != record["packed_membership"] or token != self._packed_members.get(key)):
+                    raise ValueError("Projected view lacks its sealed packed handoff membership")
+                ref = PublishedUnionComponent(metadata, self.shape)
+            else:
+                if key in self._packed_members:
+                    raise ValueError("Packed handoff member still uses its independent projected reference")
+                ref = _load_ref(record,self.work)
             if ref is not None and (ref.model_name!=self.model_name or ref.view_name!=view.name
                                     or ref.mask_kind!="yolo" or ref.stage!="pre_interpolation"):
                 raise ValueError("Projected layer semantics differ from this view")
@@ -859,6 +949,9 @@ class ViewMajorPublication:
             if count < 0:
                 raise ValueError("Invalid published detector count")
             self.scalar_sink.adopt_published_layer(ref,receipt["layer"])
+            if packed:
+                self._packed_components[key] = ref
+                return None,count
             if ref is not None:
                 self._adopted_files[ref.path] = receipt["ref"]["files"]
             return ref,count
@@ -888,6 +981,8 @@ class ViewMajorPublication:
                 # Every sibling sink drained above; no layer job is still queued.
                 if self._nrrd_processes is not None:
                     self._nrrd_processes.close()
+                if self._packed_handoff is not None:
+                    self._packed_handoff.close()
                 if self.progress is not None and self.current == self.cutoffs[0]:
                     self.scalar_sink.set_layer_publication_observer(None)
                 # Resource teardown joins the scalar sink, union workers and all

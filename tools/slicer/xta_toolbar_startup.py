@@ -77,7 +77,13 @@ def _register_file_reader(namespace):
             # Slicer 5.12 registers the module's FileReader in its C++ IO
             # manager when the module sets up.
             staging = tempfile.TemporaryDirectory(prefix="xta-slicer-io-")
-            path = Path(staging.name) / (_MODULE_NAME + ".py")
+            # Resource discovery expects lib/Slicer-X.Y/qt-scripted-modules.
+            # A module directly under /tmp/xta-slicer-io-* triggers Slicer's
+            # GetModuleHomeDirectory warning on Linux, even if it loads.
+            version_dir = f"Slicer-{slicer.app.majorVersion}.{slicer.app.minorVersion}"
+            module_dir = Path(staging.name) / "lib" / version_dir / "qt-scripted-modules"
+            module_dir.mkdir(parents=True)
+            path = module_dir / (_MODULE_NAME + ".py")
             path.write_text(
                 "from slicer.ScriptedLoadableModule import ScriptedLoadableModule\n"
                 "from xta_toolbar_startup import XTANativeReviewIOFileReader\n"

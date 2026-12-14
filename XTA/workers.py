@@ -11,8 +11,11 @@ import re
 import sys
 import threading
 import time
+import weakref
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import (
     Callable,
@@ -576,6 +579,37 @@ def _binary_slice_metadata_from_array(mask_volume: np.ndarray) -> Dict[str, np.n
         'slice_row_count': np.asarray([volume.shape[1]], dtype=np.int64),
     }
 
+
+@dataclass(frozen=True, slots=True)
+class _OpenVinoSubmission:
+    # AsyncInferQueue can retain the last userdata for each request after wait_all.
+    # A native request slot must not keep a finished pass's arrays or replay alive.
+    callback: weakref.ReferenceType
+    index: int
+    frame_specs: tuple[Optional[BatchResultFrameSpec], ...]
+    batch_size: int
+    replay_key: object
+
+
+def _dispatch_openvino_output(request, submission: _OpenVinoSubmission) -> None:
+    callback = submission.callback()
+    if callback is not None:
+        callback(request, submission)
+
+
+def _consume_openvino_outputs(outputs: queue.Queue) -> None:
+    while True:
+        consume_batch = outputs.get()
+        try:
+            if consume_batch is None:
+                return
+            consume_batch()
+        finally:
+            # Release detached tensors and the pass owner before announcing completion.
+            del consume_batch
+            outputs.task_done()
+
+
 class _OpenVinoCpuSegmenter:
     """One socket-local OpenVINO compiled model with a shallow async request pool."""
 
@@ -809,7 +843,7 @@ class _OpenVinoCpuSegmenter:
         else:
             request_count = int(infer_requests)
         self.request_count = max(1, int(request_count))
-        self.infer_queue = ov.AsyncInferQueue(self.compiled_model, int(self.request_count))
+        self._configure_infer_queue(ov.AsyncInferQueue(self.compiled_model, int(self.request_count)))
         self.forward_replay = self._create_forward_replay()
 
     def _create_forward_replay(self):
@@ -991,10 +1025,49 @@ class _OpenVinoCpuSegmenter:
                     )
                     previous_cutoff = int(cent) if has_foreground else None
 
-    def infer_source_to_union(
+    def _configure_infer_queue(self, infer_queue):
+        self._output_session_lock = threading.Lock()
+        self.infer_queue = infer_queue
+        self.infer_queue.set_callback(_dispatch_openvino_output)
+
+    @contextmanager
+    def output_session(self):
+        """Give one task exclusive use of the request queue and its output consumers."""
+        with self._output_session_lock:
+            outputs = queue.Queue(maxsize=max(2, self.request_count))
+            owner = threading.current_thread()
+
+            def infer(source, **kwargs):
+                if threading.current_thread() is not owner:
+                    raise RuntimeError('OpenVINO output session requires its active task thread')
+                return self._infer_source_to_union(source, outputs=outputs, **kwargs)
+
+            consumers = []
+            try:
+                for index in range(self.request_count):
+                    worker = threading.Thread(
+                        target=_consume_openvino_outputs, args=(outputs,),
+                        name=f'openvino-output-consumer-{index}', daemon=True,
+                    )
+                    worker.start()
+                    consumers.append(worker)
+                yield infer
+            finally:
+                owner = None
+                for _ in consumers:
+                    outputs.put(None)
+                for worker in consumers:
+                    worker.join()
+
+    def infer_source_to_union(self, source, **kwargs) -> Dict[str, object]:
+        with self.output_session() as infer:
+            return infer(source, **kwargs)
+
+    def _infer_source_to_union(
         self,
         source: object,
         *,
+        outputs: queue.Queue,
         num_frames: int,
         out_size: int,
         conf_threshold: float,
@@ -1022,11 +1095,11 @@ class _OpenVinoCpuSegmenter:
         ):
             self._disable_native_fanout(native_fanout, ValueError('CPU inference cutoff exceeds a native sibling cutoff'))
             native_fanout = None
-        output_queue: 'queue.Queue[object]' = queue.Queue(
-            maxsize=max(2, int(self.request_count)),
-        )
-        sentinel = object()
-        consumer_errors: List[Tuple[int, BaseException]] = []
+        callback_gate = threading.Lock()
+        accepting_callbacks = True
+        completed_callbacks = 0
+        submitted_forwards = 0
+        first_consumer_error: Optional[Tuple[int, BaseException]] = None
         consumer_error_lock = threading.Lock()
         stats_lock = threading.Lock()
         slice_locks: Dict[Tuple[int, int], threading.Lock] = {}
@@ -1044,25 +1117,33 @@ class _OpenVinoCpuSegmenter:
         submitted_batches = 0
         azimuthal_padding_processed = 0
 
-        def _callback(request: object, userdata: object) -> None:
-            submission_index = int(userdata[0])  # type: ignore[index]
+        def _record_consumer_error(submission_index: int, exc: BaseException) -> None:
+            nonlocal first_consumer_error
+            with consumer_error_lock:
+                if first_consumer_error is None or submission_index < first_consumer_error[0]:
+                    first_consumer_error = (submission_index, exc)
+
+        def _callback(request, submission: _OpenVinoSubmission) -> None:
+            nonlocal completed_callbacks
+            if not accepting_callbacks:
+                return
             try:
-                copied = [
+                copied = tuple(
                     np.array(request.get_output_tensor(index).data, copy=True)
                     for index in range(len(self.output_ports))
-                ]
-                with stats_lock:
-                    stats['openvino_output_copy_count'] += len(copied)
-                    stats['openvino_output_copy_bytes'] += sum(value.nbytes for value in copied)
-                output_queue.put(('result', userdata, copied))
+                )
+                with callback_gate:
+                    if accepting_callbacks:
+                        outputs.put(partial(_consume, submission, copied))
+                        stats['openvino_output_copy_count'] += len(copied)
+                        stats['openvino_output_copy_bytes'] += sum(value.nbytes for value in copied)
+                        completed_callbacks += 1
             except BaseException as exc:
-                output_queue.put(('error', submission_index, exc))
+                with callback_gate:
+                    if accepting_callbacks:
+                        _record_consumer_error(submission.index, exc)
 
-        self.infer_queue.set_callback(_callback)
-
-        def _record_consumer_error(submission_index: int, exc: BaseException) -> None:
-            with consumer_error_lock:
-                consumer_errors.append((int(submission_index), exc))
+        route = weakref.ref(_callback)
 
         def _target_slice_lock(
             target: np.ndarray, frame_index: int,
@@ -1075,164 +1156,134 @@ class _OpenVinoCpuSegmenter:
                     slice_locks[key] = target_lock
                 return target_lock
 
-        def _consume() -> None:
-            while True:
-                item = output_queue.get()
-                if item is sentinel:
-                    return
-                kind, userdata, payload = item  # type: ignore[misc]
-                if kind == 'error':
-                    _record_consumer_error(int(userdata), payload)
-                    continue
-                submission_index, frame_specs, submitted_batch, replay_key = userdata
-                try:
-                    # The callback's copies are owned and the queue/consumer counts bound
-                    # their lifetime. Persist before any threshold-dependent adapter.
-                    if forward_replay is not None and replay_key is not None:
-                        forward_replay.store(replay_key, tuple(payload))
-                    probabilities = payloads = None
-                    if getattr(self, 'task', 'segment') == 'semantic':
-                        probabilities = semantic_foreground_probability_numpy(
-                            payload, batch_size=int(submitted_batch), output_size=int(out_size),
+        def _consume(submission: _OpenVinoSubmission, payload) -> None:
+            frame_specs = submission.frame_specs
+            submitted_batch = submission.batch_size
+            replay_key = submission.replay_key
+            try:
+                # The callback's copies are owned and the queue/consumer counts bound
+                # their lifetime. Persist before any threshold-dependent adapter.
+                if forward_replay is not None and replay_key is not None:
+                    forward_replay.store(replay_key, tuple(payload))
+                probabilities = payloads = None
+                if getattr(self, 'task', 'segment') == 'semantic':
+                    probabilities = semantic_foreground_probability_numpy(
+                        payload, batch_size=int(submitted_batch), output_size=int(out_size),
+                    )
+                else:
+                    payloads = _openvino_cpu_payloads_from_outputs(
+                        payload,
+                        batch_size=int(submitted_batch),
+                        # A low-confidence instance must not survive by touching a
+                        # high-confidence component in a hybrid view.
+                        conf_threshold=max(float(conf_threshold), float(min_conf)),
+                        out_size=int(out_size),
+                        expected_class_count=self.expected_class_count,
+                    )
+                batch_prediction_count = 0
+                batch_frames_with_predictions = 0
+                for local_index, spec_obj in enumerate(frame_specs):
+                    if spec_obj is None:
+                        continue
+                    spec = spec_obj
+                    if not isinstance(spec, BatchResultFrameSpec):
+                        raise TypeError(f'OpenVINO frame spec has invalid type {type(spec)!r}')
+                    target_union, target_conf, frame_index, target_affine, count_stats = (
+                        _prediction_accumulation_target(
+                            spec,
+                            view_union_mm=view_union_mm,
+                            view_confmap_mm=view_confmap_mm,
+                            azimuthal_padding_union_mm=azimuthal_padding_union_mm,
+                            azimuthal_padding_confmap_mm=azimuthal_padding_confmap_mm,
+                            M_out_to_native=M_out_to_native,
+                            native_w=int(native_w),
                         )
-                    else:
-                        payloads = _openvino_cpu_payloads_from_outputs(
-                            payload,
-                            batch_size=int(submitted_batch),
-                            # A low-confidence instance must not survive by touching a
-                            # high-confidence component in a hybrid view.
-                            conf_threshold=max(float(conf_threshold), float(min_conf)),
-                            out_size=int(out_size),
-                            expected_class_count=self.expected_class_count,
-                        )
-                    batch_prediction_count = 0
-                    batch_frames_with_predictions = 0
-                    for local_index, spec_obj in enumerate(frame_specs):
-                        if spec_obj is None:
-                            continue
-                        spec = spec_obj
-                        if not isinstance(spec, BatchResultFrameSpec):
-                            raise TypeError(f'OpenVINO frame spec has invalid type {type(spec)!r}')
-                        target_union, target_conf, frame_index, target_affine, count_stats = (
-                            _prediction_accumulation_target(
-                                spec,
-                                view_union_mm=view_union_mm,
-                                view_confmap_mm=view_confmap_mm,
-                                azimuthal_padding_union_mm=azimuthal_padding_union_mm,
-                                azimuthal_padding_confmap_mm=azimuthal_padding_confmap_mm,
-                                M_out_to_native=M_out_to_native,
-                                native_w=int(native_w),
+                    )
+                    # Ordinary OpenVINO tasks map each result to a distinct Cartesian
+                    # slice. Keep the generic accumulation contract race-free as well:
+                    # seam-padding results may target a slice already touched by an
+                    # ordinary result, so reconstruction and cleanup share one lock.
+                    target_lock = _target_slice_lock(target_union, int(frame_index))
+                    restore = getattr(source, 'restore_prediction_planes', None)
+                    with target_lock:
+                        if native_fanout is not None and (
+                            getattr(self, 'task', 'segment') == 'semantic'
+                            or int(payloads[int(local_index)].confs.size) > 0
+                        ):
+                            self._record_native_fanout_work(native_fanout, mask_decodes=1)
+                        if getattr(self, 'task', 'segment') == 'semantic':
+                            instance_count, frame_count = accumulate_semantic_probability_frame(
+                                probabilities[int(local_index)],
+                                frame_index=int(frame_index),
+                                conf_threshold=float(conf_threshold),
+                                view_union_mm=target_union,
+                                view_confmap_mm=target_conf,
+                                M_out_to_native=np.asarray(target_affine, dtype=np.float32),
+                                native_h=int(native_h), native_w=int(native_w),
+                                restore_planes=(
+                                    (lambda planes, active_spec=spec: restore(active_spec, planes))
+                                    if callable(restore) else None
+                                ),
                             )
-                        )
-                        # Ordinary OpenVINO tasks map each result to a distinct Cartesian
-                        # slice. Keep the generic accumulation contract race-free as well:
-                        # seam-padding results may target a slice already touched by an
-                        # ordinary result, so reconstruction and cleanup share one lock.
-                        target_lock = _target_slice_lock(target_union, int(frame_index))
-                        restore = getattr(source, 'restore_prediction_planes', None)
-                        with target_lock:
-                            if native_fanout is not None and (
-                                getattr(self, 'task', 'segment') == 'semantic'
-                                or int(payloads[int(local_index)].confs.size) > 0
-                            ):
-                                self._record_native_fanout_work(native_fanout, mask_decodes=1)
-                            if getattr(self, 'task', 'segment') == 'semantic':
-                                instance_count, frame_count = accumulate_semantic_probability_frame(
-                                    probabilities[int(local_index)],
-                                    frame_index=int(frame_index),
-                                    conf_threshold=float(conf_threshold),
-                                    view_union_mm=target_union,
-                                    view_confmap_mm=target_conf,
-                                    M_out_to_native=np.asarray(target_affine, dtype=np.float32),
-                                    native_h=int(native_h), native_w=int(native_w),
-                                    restore_planes=(
-                                        (lambda planes, active_spec=spec: restore(active_spec, planes))
-                                        if callable(restore) else None
-                                    ),
-                                )
-                            else:
-                                instance_count, frame_count = _process_cpu_retina_prediction_frame(
-                                    frame_index,
-                                    payloads[int(local_index)],
-                                    int(out_size),
-                                    target_union,
-                                    target_conf,
-                                    np.asarray(target_affine, dtype=np.float32),
-                                    int(native_h),
-                                    int(native_w),
-                                    slice_lock=None,
-                                    **({'restore_planes': lambda planes, active_spec=spec: restore(active_spec, planes)}
-                                       if callable(restore) else {}),
-                                )
-                            has_foreground = _cleanup_prediction_slice_inplace(
+                        else:
+                            instance_count, frame_count = _process_cpu_retina_prediction_frame(
+                                frame_index,
+                                payloads[int(local_index)],
+                                int(out_size),
                                 target_union,
                                 target_conf,
-                                int(frame_index),
-                                min_conf=float(min_conf),
-                                min_radius=float(min_radius),
+                                np.asarray(target_affine, dtype=np.float32),
+                                int(native_h),
+                                int(native_w),
+                                slice_lock=None,
+                                **({'restore_planes': lambda planes, active_spec=spec: restore(active_spec, planes)}
+                                   if callable(restore) else {}),
                             )
-                            if native_fanout is not None:
-                                try:
-                                    native_fanout.put(
-                                        int(native_fanout.floor_cent), int(spec.task_index),
-                                        target_union[int(frame_index)],
-                                        None if target_conf is None else target_conf[int(frame_index)],
-                                        prediction_count=int(instance_count) if count_stats else 0,
-                                        frames_with_predictions=int(
-                                            bool(count_stats) and bool(frame_count) and bool(has_foreground)),
-                                        proto_treated=False,
-                                    )
-                                except Exception as exc:
-                                    self._disable_native_fanout(native_fanout, exc)
-                        if bool(count_stats):
-                            batch_prediction_count += int(instance_count)
-                        if bool(count_stats) and bool(frame_count) and bool(has_foreground):
-                            batch_frames_with_predictions += 1
-                    with stats_lock:
-                        stats['prediction_count'] = (
-                            int(stats['prediction_count']) + int(batch_prediction_count)
+                        has_foreground = _cleanup_prediction_slice_inplace(
+                            target_union,
+                            target_conf,
+                            int(frame_index),
+                            min_conf=float(min_conf),
+                            min_radius=float(min_radius),
                         )
-                        stats['frames_with_predictions'] = (
-                            int(stats['frames_with_predictions'])
-                            + int(batch_frames_with_predictions)
+                        if native_fanout is not None:
+                            try:
+                                native_fanout.put(
+                                    int(native_fanout.floor_cent), int(spec.task_index),
+                                    target_union[int(frame_index)],
+                                    None if target_conf is None else target_conf[int(frame_index)],
+                                    prediction_count=int(instance_count) if count_stats else 0,
+                                    frames_with_predictions=int(
+                                        bool(count_stats) and bool(frame_count) and bool(has_foreground)),
+                                    proto_treated=False,
+                                )
+                            except Exception as exc:
+                                self._disable_native_fanout(native_fanout, exc)
+                    if bool(count_stats):
+                        batch_prediction_count += int(instance_count)
+                    if bool(count_stats) and bool(frame_count) and bool(has_foreground):
+                        batch_frames_with_predictions += 1
+                with stats_lock:
+                    stats['prediction_count'] = (
+                        int(stats['prediction_count']) + int(batch_prediction_count)
+                    )
+                    stats['frames_with_predictions'] = (
+                        int(stats['frames_with_predictions'])
+                        + int(batch_frames_with_predictions)
+                    )
+                if native_fanout is not None:
+                    try:
+                        self._emit_native_fanout_batch(
+                            frame_specs, native_fanout,
+                            source=source, out_size=out_size, M_out_to_native=M_out_to_native,
+                            native_h=native_h, native_w=native_w,
+                            has_scores=view_confmap_mm is not None,
+                            floor_payloads=payloads, probabilities=probabilities,
                         )
-                    if native_fanout is not None:
-                        try:
-                            self._emit_native_fanout_batch(
-                                frame_specs, native_fanout,
-                                source=source, out_size=out_size, M_out_to_native=M_out_to_native,
-                                native_h=native_h, native_w=native_w,
-                                has_scores=view_confmap_mm is not None,
-                                floor_payloads=payloads, probabilities=probabilities,
-                            )
-                        except Exception as exc:
-                            self._disable_native_fanout(native_fanout, exc)
-                except BaseException as exc:
-                    _record_consumer_error(int(submission_index), exc)
-
-        # OpenVINO already bounds concurrent inference with request_count. Mirror the
-        # useful part of that capacity on the output side so completed requests can
-        # reconstruct masks in parallel without letting copied tensors grow unbounded.
-        consumer_count = max(1, int(self.request_count))
-        consumers = [
-            threading.Thread(
-                target=_consume,
-                name=f'openvino-output-consumer-{index}',
-                daemon=True,
-            )
-            for index in range(int(consumer_count))
-        ]
-        started_consumers: List[threading.Thread] = []
-        try:
-            for consumer in consumers:
-                consumer.start()
-                started_consumers.append(consumer)
-        except BaseException:
-            for _consumer in started_consumers:
-                output_queue.put(sentinel)
-            for consumer in started_consumers:
-                consumer.join()
-            raise
+                    except Exception as exc:
+                        self._disable_native_fanout(native_fanout, exc)
+            except BaseException as exc:
+                _record_consumer_error(submission.index, exc)
 
         producer_error: Optional[BaseException] = None
         wait_error: Optional[BaseException] = None
@@ -1270,18 +1321,19 @@ class _OpenVinoCpuSegmenter:
                         replayed = forward_replay.load(replay_key)
                         if replayed is not None and len(replayed) != len(self.output_ports):
                             replayed = None
-                userdata = (
-                    int(submitted_batches),
+                userdata = _OpenVinoSubmission(
+                    route, int(submitted_batches),
                     tuple(frame_specs),
                     int(input_value.shape[0]),
                     replay_key if replayed is None else None,
                 )
                 if replayed is None:
                     self.infer_queue.start_async({self.input_name: input_value}, userdata=userdata)
+                    submitted_forwards += 1
                     if native_fanout is not None:
                         self._record_native_fanout_work(native_fanout, forward_calls=1)
                 else:
-                    output_queue.put(('result', userdata, replayed))
+                    outputs.put(partial(_consume, userdata, replayed))
                 if forward_replay is not None:
                     with stats_lock:
                         stats['openvino_forward_replay_hits' if replayed is not None
@@ -1297,22 +1349,24 @@ class _OpenVinoCpuSegmenter:
         except BaseException as exc:
             wait_error = exc
         finally:
-            for _consumer in consumers:
-                output_queue.put(sentinel)
-            for consumer in consumers:
-                consumer.join()
+            # A failed native wait may leave a callback arriving after this fence.
+            # Seal routing before draining, including a callback already in put().
+            with callback_gate:
+                accepting_callbacks = False
+            outputs.join()
         if producer_error is not None:
             raise producer_error
         if wait_error is not None:
             raise wait_error
-        if consumer_errors:
-            _submission_index, consumer_error = min(
-                consumer_errors,
-                key=lambda indexed_error: int(indexed_error[0]),
-            )
+        if first_consumer_error is not None:
+            _, consumer_error = first_consumer_error
             raise RuntimeError(
                 f'OpenVINO CPU inference/postprocess failed: {consumer_error}'
             ) from consumer_error
+        if completed_callbacks != submitted_forwards:
+            raise RuntimeError(
+                f'OpenVINO completed {completed_callbacks}/{submitted_forwards} forward callbacks'
+            )
         if int(submitted_real) != int(num_frames):
             raise RuntimeError(
                 f'OpenVINO CPU source produced {submitted_real}/{int(num_frames)} real frames'

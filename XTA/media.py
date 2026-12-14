@@ -1736,6 +1736,10 @@ def _memory_backed_encoded_chunk_size(chunk: object) -> int:
     chunk.seek(position, os.SEEK_SET)
     return int(size)
 
+def ffv1_encoder_thread_limit() -> int:
+    return max(1, _env_int('YOLO_TTA_FFV1_THREADS', 30))
+
+
 def ffmpeg_rawvideo_writer(
     out_path: Path,
     width: int,
@@ -1745,6 +1749,8 @@ def ffmpeg_rawvideo_writer(
     codec: str = "ffv1",
     pix_fmt_out: Optional[str] = "gray",
     codec_args: Optional[Sequence[str]] = None,
+    *,
+    encoder_threads: Optional[int] = None,
 ) -> subprocess.Popen:
     """Return a Popen with stdin open for writing raw frames."""
     _require_bin("ffmpeg")
@@ -1770,7 +1776,9 @@ def ffmpeg_rawvideo_writer(
     if str(codec) == 'ffv1':
         # Match the 30 FFV1 slices with 30 encoder threads by default; the environment
         # override remains authoritative.
-        ffv1_threads = max(1, _env_int('YOLO_TTA_FFV1_THREADS', 30))
+        ffv1_threads = ffv1_encoder_thread_limit()
+        if encoder_threads is not None:
+            ffv1_threads = min(ffv1_threads, max(1, int(encoder_threads)))
         cmd.extend(["-c:v", "ffv1", "-level", "3", "-slices", "30", "-threads", str(int(ffv1_threads))])
     else:
         cmd.extend(["-c:v", str(codec)])
@@ -1803,6 +1811,8 @@ def ffmpeg_ffv1_gray_writer(
     width: int,
     height: int,
     fps: float,
+    *,
+    encoder_threads: Optional[int] = None,
 ) -> subprocess.Popen:
     """FFV1 MKV writer for single-channel temporary, prediction, and binary videos."""
     return ffmpeg_rawvideo_writer(
@@ -1813,6 +1823,7 @@ def ffmpeg_ffv1_gray_writer(
         pix_fmt_in='gray',
         codec='ffv1',
         pix_fmt_out='gray',
+        encoder_threads=encoder_threads,
     )
 
 def ffmpeg_ffv1_rgb_writer(

@@ -97,6 +97,7 @@ def direct_fixture(monkeypatch, *, sink=None, frames=1, unsupported=False):
 
 
 def test_direct_fanout_captures_floor_once_and_streams_siblings_without_raw_journal(monkeypatch):
+    cuda_was_initialized = pytest.importorskip('torch').cuda.is_initialized()
     torch, source, predictor, backend, sink, cache, decoded = direct_fixture(monkeypatch)
     cfg = inference.PredictConfig(4, .2, 'cuda:0', 'fp32')
     floor = list(inference._direct_predict_stream(predictor, source, cfg, 'fanout'))
@@ -107,7 +108,7 @@ def test_direct_fanout_captures_floor_once_and_streams_siblings_without_raw_jour
     assert decoded == [.2, .5, .9]  # .95 and 1.0 are provably empty.
     assert [sink.results[0, cutoff].instance_count for cutoff in sink.cutoffs] == [2, 1, 0, 0]
     assert source._native_trt_data_consumed
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 def test_direct_empty_floor_is_tagged_and_all_sibling_empty_counts_are_captured(monkeypatch):
@@ -195,6 +196,7 @@ def ring_fixture(*, graph=False, sink=None):
 @pytest.mark.parametrize('graph', [False, True])
 def test_ring_fanout_matches_independent_scalar_post_and_preserves_floor(graph):
     torch = pytest.importorskip('torch')
+    cuda_was_initialized = torch.cuda.is_initialized()
     executor, slot, union, counts, sink, events, launches = ring_fixture(graph=graph)
     executor.enqueue_postprocess(slot, descriptor=SimpleNamespace(unit_index=0, destination_index=0),
         device_union=union, frame_counts_dev=counts, native_fanout=sink)
@@ -211,7 +213,7 @@ def test_ring_fanout_matches_independent_scalar_post_and_preserves_floor(graph):
         assert torch.equal(mask.flatten()[:3], expected.to(torch.uint8))
         assert count == int(expected.sum()) and not treated
         assert not score[~mask.bool()].any()
-    assert not torch.cuda.is_initialized()
+    assert torch.cuda.is_initialized() == cuda_was_initialized
 
 
 def test_ring_writer_failure_restores_floor_gate_and_does_not_publish_post_done():

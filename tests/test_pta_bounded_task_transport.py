@@ -68,7 +68,8 @@ def test_render_submission_sends_each_actual_task_and_preserves_callbacks(prep):
         assert p.submit_phase(handle,meta=(2,'A'))==3
         for index,call in enumerate(p._pool.apply_async.call_args_list):
             assert call.args[0] is workers._render_task_entry
-            assert call.args[1]==((handle.payload_name,handle.payload_nbytes,tasks[index]),)
+            # multiprocessing transports the arguments through ForkingPickler.
+            assert pickle.loads(pickle.dumps(call.args[1]))==((handle.payload_name,handle.payload_nbytes,tasks[index]),)
             call.kwargs['callback']((index,{}, {},{}))
             assert p.results.get_nowait()==((2,'A'),(index,{}, {},{}),None)
         error=RuntimeError('task failed')
@@ -92,18 +93,16 @@ def test_process_entry_consumes_supplied_task_without_task_list():
 def test_classification_transport_sends_bounded_task_objects_and_releases_metadata(prep):
     p=pool()
     transmitted=[]
-    def dispatch(entry,jobs,*,chunksize):
-        assert entry is workers._classification_task_entry and chunksize==1
-        replies=[]
+    def dispatch(entry,jobs,*,callback,error_callback):
+        assert entry is workers._classification_task_entry
         for name,nbytes,task in jobs:
             transmitted.append(task)
             assert isinstance(task,classifier.GpuClassificationTask)
             assert len(task.frames)<=64
             measured=classifier.classification_stats()
             measured['gpu_jobs']=len(task.frames)
-            replies.append(({('Transverse',i,'full',0):True for _,i,_ in task.frames},[],measured))
-        return iter(replies)
-    p._pool.imap_unordered=dispatch
+            callback(({('Transverse',i,'full',0):True for _,i,_ in task.frames},[],measured))
+    p._pool.apply_async=dispatch
     with mock.patch.object(p,'install_phase',wraps=p.install_phase) as install:
         truth,remaining,stats=p.classify_foregrounds(prep,gen=1,jobs=[(0,i) for i in range(129)])
     assert len(transmitted)==3 and len(truth)==129

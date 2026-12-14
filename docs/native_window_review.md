@@ -77,6 +77,16 @@ from xta_toolbar_startup import install
 install()
 ```
 
+If Slicer reports that the toolbar support modules are missing, run the
+checkout installer commands above with your actual checkout path. Loading
+`xta_slicerrc.py` with `exec(open(...).read())` loses the source path used to
+find the XTA package; copying that script alone into `.slicerrc.py` also omits
+the support modules. For automatic startup, put the installer commands in
+your `.slicerrc.py`, preserving any other startup commands. Keep the checkout
+or complete portable ZIP at the configured path. When switching between
+different checkouts or ZIPs, save your work and restart Slicer first so Python
+does not reuse modules from the previous source.
+
 1. In a fresh scene, click **Importer** and pick the `.xtareview` file.
    Slicer may already show an empty **Segmentation** from Segment Editor.
    If the scene contains ordinary segmentation data, **Importer** merges those

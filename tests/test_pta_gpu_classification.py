@@ -130,15 +130,12 @@ def test_pool_dedicated_results_settle_errors_before_payload_release():
     response = ({}, [], classifier.classification_stats())
     events = [RuntimeError('worker failed'), response]
 
-    class Results:
-        def __next__(self):
-            value = events[len(consumed)]
-            consumed.append(value)
-            if isinstance(value, BaseException): raise value
-            return value
-
     pool = mock.Mock()
-    pool.imap_unordered.return_value = Results()
+    def dispatch(*args, callback, error_callback):
+        value = events[len(consumed)]
+        consumed.append(value)
+        (error_callback if isinstance(value, BaseException) else callback)(value)
+    pool.apply_async.side_effect = dispatch
     p._pool = pool
     block = SimpleNamespace(release=lambda: consumed.append('released'))
     p.install_phase = mock.Mock(return_value=SimpleNamespace(
@@ -148,7 +145,7 @@ def test_pool_dedicated_results_settle_errors_before_payload_release():
         p.classify_foregrounds(prep, gen=2, jobs=[(0, i) for i in range(65)])
     assert consumed == [events[0], response, 'released']
     assert p.results.get_nowait() == 'unrelated rendering callback'
-    assert pool.imap_unordered.call_args.kwargs == {'chunksize': 1}
+    assert pool.apply_async.call_count == 2
 
 
 def test_non_gpu_pool_declines_without_installing_payload():
@@ -163,12 +160,11 @@ def test_parent_cancellation_or_aggregation_failure_joins_before_payload_release
     p = object.__new__(pta_workers.PersistentRenderPool)
     p.gpu_device_ids = (0,)
     events = []
-    class Results:
-        def __next__(self):
-            if failure == 'interrupt':
-                raise KeyboardInterrupt()
-            return {}, [], {}  # Malformed counters fail parent aggregation.
-    p._pool = SimpleNamespace(imap_unordered=lambda *a, **k: Results())
+    def dispatch(*args, callback, error_callback):
+        if failure == 'interrupt':
+            raise KeyboardInterrupt()
+        callback(({}, [], {}))  # Malformed counters fail parent aggregation.
+    p._pool = SimpleNamespace(apply_async=dispatch)
     p.close = lambda **kwargs: events.append(('terminate_join', kwargs))
     p.install_phase = lambda **kwargs: SimpleNamespace(
         payload_name='p', payload_nbytes=1,
@@ -184,9 +180,10 @@ def test_pool_progress_counts_completed_or_declined_frames_and_parent_stays_cuda
     p.gpu_device_ids = (0,)
     first, second = classifier.classification_stats(), classifier.classification_stats()
     first['gpu_jobs'], second['cpu_jobs'] = 64, 1
-    p._pool = SimpleNamespace(imap_unordered=lambda *a, **kw: iter([
+    replies = iter([
         ({('view', i, 'full', 0): True for i in range(64)}, [], first),
-        ({}, [(0, 64)], second)]))
+        ({}, [(0, 64)], second)])
+    p._pool = SimpleNamespace(apply_async=lambda *a, callback, **kw: callback(next(replies)))
     block = SimpleNamespace(release=mock.Mock())
     p.install_phase = mock.Mock(return_value=SimpleNamespace(
         payload_name='p', payload_nbytes=1, payload_block=block))

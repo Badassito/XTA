@@ -637,10 +637,6 @@ def _set_main_process_gpu_pending_inference(active: bool) -> None:
     _MAIN_PROCESS_GPU_STAGE_COORDINATOR.set_pending_inference_backlog(bool(active))
 
 
-def _set_main_process_gpu_spherical_retirement_pressure(active: bool) -> None:
-    _MAIN_PROCESS_GPU_STAGE_COORDINATOR.set_spherical_retirement_pressure(bool(active))
-
-
 def _try_acquire_main_process_overlap_gpu_stage(
     torch_mod: object,
     purpose: str,
@@ -682,19 +678,6 @@ def _main_process_gpu_output_stage_wait_state(torch_mod, purpose):
 
 def _wait_main_process_gpu_stage_change(epoch, timeout=None):
     return _MAIN_PROCESS_GPU_STAGE_COORDINATOR.wait_for_stage_change(epoch, timeout)
-
-def _main_process_gpu_stage_can_dispatch_inference(device_index: int) -> bool:
-    return _MAIN_PROCESS_GPU_STAGE_COORDINATOR.can_dispatch_inference(int(device_index))
-
-
-def _main_process_gpu_stage_can_dispatch_auxiliary(device_index: int) -> bool:
-    return _MAIN_PROCESS_GPU_STAGE_COORDINATOR.can_dispatch_auxiliary(int(device_index))
-
-def _main_process_gpu_stage_begin_inference(device_index: int) -> bool:
-    return _MAIN_PROCESS_GPU_STAGE_COORDINATOR.begin_inference(int(device_index))
-
-def _main_process_gpu_stage_finish_inference(device_index: int) -> None:
-    _MAIN_PROCESS_GPU_STAGE_COORDINATOR.finish_inference(int(device_index))
 
 def _try_acquire_main_process_gpu_stage(
     torch_mod: object,

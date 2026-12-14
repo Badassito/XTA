@@ -1,6 +1,9 @@
 """Selected layer formats share the established raster and sweep handoff."""
 from dataclasses import replace
+from contextlib import closing
+import io
 from pathlib import Path
+import threading
 
 import numpy as np
 import pytest
@@ -40,6 +43,24 @@ def _publish(sink, layers):
     finally:
         sink.shutdown()
     return sink.write_manifest()
+
+
+def _family_archive(sink, stage, destination):
+    from XTA.confidence_sweep import _archive_inputs
+    from XTA.sweep_publication import SweepArchiveWriter
+
+    grids = {f'low_quality/{spec.token}': spec.output_shape_t_y_x for spec in sink.low_quality_specs}
+    ownership = dict(xtareview_grids=list(sink.staged_review_grids()), xtareview_seals=sink.staged_review_seals())
+    inputs = _archive_inputs(ownership, grids, stage, sink.cutoff_cent)
+    assert not list(stage.rglob('*.xtareview'))
+    writer = SweepArchiveWriter(destination, sweep_id='family', cutoffs=[sink.cutoff_cent],
+                                expected_grids=grids, native_shape=sink.output_shape)
+    try:
+        writer.submit(sink.cutoff_cent, inputs)
+        [record] = writer.finish()
+    finally:
+        writer.abort()
+    return destination.parent / record['path']
 
 
 @pytest.mark.parametrize('formats', [('xtareview',), ('nrrd', 'xtareview')])
@@ -97,7 +118,7 @@ def test_sweep_adopts_preview_archive_layer_without_native_files(tmp_path, monke
     assert consumer.staged_review_grids() == ('low_quality/0p5',)
     assert consumer.published_paths() == {}
     assert not root.exists()
-    with NativeReviewStore(stage / 'conf_080' / 'low_quality' / '0p5.xtareview') as store:
+    with NativeReviewStore(_family_archive(consumer, stage, tmp_path / 'family-review')) as store:
         assert store.cutoffs == (80,)
         assert sorted(layer['role'] for layer in store.layers.values()) == ['direct', 'global']
 
@@ -167,7 +188,7 @@ def test_eager_sweep_can_deliver_archive_only(tmp_path, monkeypatch, preview):
         )
         sink.write_manifest()
         assert not list(family.rglob('*.nrrd'))
-        path = archive_stage / 'conf_070' / 'low_quality' / '0p5.xtareview'
+        path = _family_archive(sink, archive_stage, tmp_path / 'family-review')
         with NativeReviewStore(path) as archive:
             assert len(archive.layers) == 2
             region = tuple((0, n) for n in archive.shape)
@@ -177,3 +198,109 @@ def test_eager_sweep_can_deliver_archive_only(tmp_path, monkeypatch, preview):
     finally:
         sink.shutdown()
         consumer.close()
+
+
+@pytest.mark.parametrize('damage', ['seal', 'payload'])
+def test_late_contribution_failure_retires_writer_and_preserves_prior_publication(tmp_path, monkeypatch, damage):
+    from XTA import review_layer_sources
+    from XTA.confidence_sweep import _archive_inputs
+    from XTA.review_archive import ReviewLayer, _metadata, write_review_archive
+    from XTA.sweep_publication import SweepArchiveWriter
+    from tests.test_review_archive import GEOMETRY
+
+    shape = (2, 3, 13)
+    mask = np.zeros(shape, np.uint8)
+    mask[1, 1, [3, 4, 7]] = 1
+    public = write_review_archive(
+        tmp_path / 'previous.xtareview', review_id='scalar', grid_id='native', shape_tyx=shape,
+        native_shape_tyx=shape, geometry=GEOMETRY, cutoffs_cent=(50,),
+        layers=[ReviewLayer(dict(logical_id='global', role='global', cutoff_cent=50), lambda a, b: mask[a:b])],
+    )
+    before = public.read_bytes()
+    stage = tmp_path / 'sources'
+    grids, inputs = {'native': shape}, {}
+    for cutoff in (50, 80):
+        branch = stage / f'conf_{cutoff:03d}'
+        source = branch / '.layers' / 'native' / 'global.cvol'
+        review_layer_sources.stage_review_volume(source, mask)
+        metadata = _metadata('scalar', 'native', shape, shape, GEOMETRY, (cutoff,), None, (2, 3, 8),
+                             {'confidence_threshold_exact': cutoff / 100}, None)
+        row = dict(filename='global', source='global', stage='final_output_after_all_postprocessing',
+                   model_name='model', layer_key='global', suffix='global', segment_color_rgb=[1, 0, 0])
+        descriptor = branch / 'native.contribution.json'
+        seal = review_layer_sources.write_review_contribution(descriptor, entries=[row], paths=[source],
+                                                             metadata=metadata)
+        inputs[cutoff] = _archive_inputs(dict(xtareview_grids=['native'], xtareview_seals={'native': seal}),
+                                         grids, stage, cutoff)
+    assert not list(stage.rglob('*.xtareview'))
+    if damage == 'payload':
+        # Same length, count, bounding box and valid encoding. A metadata/stat
+        # check alone would accept this moved voxel.
+        payload = source / 'chunks.bin'
+        assert payload.read_bytes() == b'\x13'
+        payload.write_bytes(b'\x15')
+    else:
+        descriptor.write_bytes(descriptor.read_bytes() + b' ')
+    started, resume = threading.Event(), threading.Event()
+    read = review_layer_sources.read_review_contribution
+
+    def gated_read(path, *args):
+        if path.parent.name == 'conf_050':
+            started.set()
+            assert resume.wait(10)
+        return read(path, *args)
+
+    monkeypatch.setattr(review_layer_sources, 'read_review_contribution', gated_read)
+    destination = tmp_path / 'family'
+    writer = SweepArchiveWriter(destination, sweep_id='family', cutoffs=(50, 80), expected_grids=grids,
+                                native_shape=shape)
+    try:
+        writer.submit(50, inputs[50])
+        assert started.wait(10)
+        writer.submit(80, inputs[80])
+        assert not destination.exists()
+        resume.set()
+        with pytest.raises(ValueError, match='digest changed|differs from the scalar receipt'):
+            writer.finish()
+    finally:
+        resume.set()
+        writer.abort()
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.review-archives.atomic-result-*'))
+    assert public.read_bytes() == before
+
+
+def test_streamed_crop_snapshot_uses_record_offsets_and_survives_last_owner(tmp_path):
+    from XTA.interpolation import RawBBoxMaskStore
+    from XTA.review_layer_sources import stage_review_volume
+
+    shape = (4, 3, 13)
+    mask = np.zeros(shape, np.uint8)
+    mask[0, 1, [1, 3, 6]] = 1
+    mask[3, 0:2, [4, 12]] = 1
+    path = tmp_path / 'crops'
+    stage_review_volume(path, mask)
+
+    class Reads(io.BytesIO):
+        def read(self, size=-1):
+            assert size > 0
+            requests.append((self.tell(), size))
+            return super().read(size)
+
+    requests = []
+    with closing(RawBBoxMaskStore.open(path, mmap_payload=True)) as store:
+        payload = (path / 'chunks.bin').read_bytes()
+        with Reads(payload) as stream:
+            # Empty positions do not touch the cursor. Nonempty positions can
+            # be requested out of order through the same open descriptor.
+            later = store.read_encoded_slice_crop(3, payload_stream=stream)[-1]
+            assert store.read_encoded_slice_crop(1, payload_stream=stream) is None
+            first = store.read_encoded_slice_crop(0, payload_stream=stream)[-1]
+            assert requests == [(int(store.index[z]['offset']), int(store.index[z]['payload_size'])) for z in (3, 0)]
+            stream.seek(0)
+            stream.write(bytes(len(payload)))
+        with Reads(payload[:-1]) as truncated, pytest.raises(OSError, match='short read'):
+            store.read_encoded_slice_crop(3, payload_stream=truncated)
+    assert not first.flags.writeable and not later.flags.writeable
+    np.testing.assert_array_equal(np.unpackbits(first, axis=1, count=6, bitorder='little'), mask[0, 1:2, 1:7])
+    np.testing.assert_array_equal(np.unpackbits(later, axis=1, count=9, bitorder='little'), mask[3, :2, 4:13])

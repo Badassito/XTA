@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import math
+import mmap
 from pathlib import Path
 from .config import GIB
 from .runtime import HYBRID_DEFERRED_RESULT_MODE, _register_memfd_owner, memfd_workspace_enabled, workspace_anon_cap_bytes, scratch_dir_is_memory_backed
@@ -283,9 +284,9 @@ def retained_payload_plan(shapes, available, worker_count, publication_pending, 
                           host_reserve_floor=0):
     """Reserve future topology/union and all admitted host publication bitsets.
 
-    Each selected layer is charged its *worst-case* packed payload for its whole
-    lifetime, including layers not started yet. Independent workers cannot each
-    promise themselves the same currently-free RAM. Disk fallbacks need no grant.
+    Each independent backing owns whole pages up to its worst-case packed
+    payload until the producer seals it. Writers still receive the exact byte
+    limit. Independent workers cannot promise themselves the same free RAM.
     """
     shapes = [tuple(map(int, s)) for s in shapes]
     if any(len(s) != 3 or min(s) <= 0 for s in shapes):
@@ -311,7 +312,7 @@ def retained_payload_plan(shapes, available, worker_count, publication_pending, 
     remaining = budget
     grants = []
     for t, h, w in shapes:
-        need = t * h * ((w + 7) // 8)
+        need = RetainedPublicationGrants._page_bytes(t * h * ((w + 7) // 8))
         grant = need if need <= remaining else 0
         grants.append(grant)
         remaining -= grant
@@ -368,9 +369,96 @@ def terminal_parent_output_specs(tasks, *, temp_dir, source_shape, retire_dense,
     return list(by_key.values())
 
 
+class RetainedPublicationGrants:
+    """Coordinator-owned, single-use layer grants. Only successful producers can seal."""
+
+    def __init__(self, entries, reserve, descriptor_limit):
+        self.entries = {entry['key']: entry for entry in entries}
+        if len(self.entries) != len(entries):
+            raise ValueError('Publication grants require unique model/view identities')
+        self.reserve = reserve
+        self.descriptor_limit = descriptor_limit
+        self.issued = 0
+        self.available = 0
+        self.active = {}
+        self.waiting = set()
+
+    @staticmethod
+    def _page_bytes(size):
+        return ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE
+
+    def issue(self, entry):
+        """Bind one new descriptor to this layer, including all its worker chunks."""
+        key, path, shape = entry['key'], entry['path'], entry['shape']
+        limit = entry['payload_bytes']
+        fd = os.memfd_create('xta-packed-publication', flags=getattr(os, 'MFD_CLOEXEC', 0))
+        try:
+            registration = _register_memfd_owner(str(Path(path) / 'chunks.bin'), fd,
+                                                  'planned packed source contribution')
+        except BaseException:
+            os.close(fd)
+            raise
+        backing = f'/proc/{os.getpid()}/fd/{fd}'
+        self.active[key] = (limit, registration)
+        self.issued += 1
+        if entry['tasks'] is not None:
+            for task in entry['tasks']:
+                task.update(d1_memory_payload_path=backing, d1_memory_payload_limit=limit,
+                            d1_memory_payload_reserve=self.reserve)
+        return dict(key=key, path=path, shape=shape, payload_backing=backing,
+                    payload_limit=limit, reserve_bytes=self.reserve)
+
+    def claim(self, key):
+        """Use the pool's spare and returned pages for a complete bound, or take disk immediately."""
+        if key not in self.waiting:
+            return None
+        self.waiting.remove(key)
+        entry = self.entries[key]
+        cost = self._page_bytes(entry['payload_bytes'])
+        if cost > self.available or self.issued >= self.descriptor_limit:
+            return None
+        try:
+            descriptor = self.issue(entry)
+        except OSError:
+            return None
+        self.available -= cost
+        from .runtime import runtime_telemetry
+        runtime_telemetry().add('publication.reassigned_grant_bytes', cost)
+        return descriptor
+
+    def needs_worker_preparation(self, key):
+        return key in self.waiting and self.entries[key]['tasks'] is not None
+
+    def seal(self, key, *, path=None):
+        """Return only impossible growth. Readers keep the original FD and its pages."""
+        from .runtime import _pinned_memfd_owners
+        grant = self.active.get(key)
+        if grant is None:
+            return 0
+        limit, registration = grant
+        store = Path(self.entries[key]['path'])
+        if path is not None and Path(path).absolute() != store:
+            raise RuntimeError(f'Publication for {key} returned an unexpected store')
+        payload = str(store / 'chunks.bin')
+        with _pinned_memfd_owners([payload]) as pins:
+            if payload not in pins or pins[payload].entry is not registration:
+                del self.active[key]
+                return 0
+            size = os.fstat(pins[payload].fd).st_size
+        if size > limit:
+            raise RuntimeError(f'Sealed publication {key} exceeds its retained payload grant')
+        returned = self._page_bytes(limit) - self._page_bytes(size)
+        del self.active[key]
+        self.available += returned
+        from .runtime import runtime_telemetry
+        runtime_telemetry().add('publication.sealed_payload_bytes', size)
+        runtime_telemetry().add('publication.returned_grant_bytes', returned)
+        return returned
+
+
 def plan_native_publication_memory(tasks, *, worker_count, publication_pending, unpack_bytes,
                                    output_reserve_bytes=0, native_dense_reserve_bytes=0, worker_buffer_reserve_bytes=0,
-                                   projected_parent_outputs=(), host_reserve_floor=0):
+                                   projected_parent_outputs=(), host_reserve_floor=0, reserve_remainder=True):
     """Create parent-owned empty memfds; immutable task grants bound their growth."""
     if (not memfd_workspace_enabled() or scratch_dir_is_memory_backed()
             or not _env_flag('YOLO_TTA_PUBLICATION_RAM', True)
@@ -395,7 +483,8 @@ def plan_native_publication_memory(tasks, *, worker_count, publication_pending, 
     # All retained layers share one future-payload budget. A native parent
     # cannot independently promise itself RAM already granted to Radial D1.
     entries = [dict(path=str(Path(group[0]['d1_store_dir']).absolute()),
-                    tasks=group, key=None) for group in groups]
+                    tasks=group, key=(str(group[0]['model_name']), str(group[0]['view'].name)),
+                    shape=tuple(map(int, shape))) for group, shape in zip(groups, shapes)]
     parent_paths = {entry['path'] for entry in entries}
     parent_keys = set()
     for spec in parent_specs:
@@ -436,41 +525,50 @@ def plan_native_publication_memory(tasks, *, worker_count, publication_pending, 
         descriptor_budget = 0
     admitted = 0
     plan['parent_outputs'] = []
+    for entry in entries:
+        depth, height, width = entry['shape']
+        entry['payload_bytes'] = depth * height * ((width + 7) // 8)
+    ledger = RetainedPublicationGrants(entries, int(plan['reserve_bytes']), descriptor_budget)
+    plan['ledger'] = ledger
     for index, (entry, grant) in enumerate(zip(entries, plan['grants'])):
         if not grant or admitted >= descriptor_budget:
             plan['grants'][index] = 0
             continue
-        fd = None
         try:
-            fd = os.memfd_create('xta-packed-publication', flags=getattr(os, 'MFD_CLOEXEC', 0))
-            path = Path(entry['path']) / 'chunks.bin'
-            _register_memfd_owner(str(path), fd, 'planned packed source contribution')
-            backing = f'/proc/{os.getpid()}/fd/{fd}'
-            fd = None  # runtime registry now owns it through all downstream consumers
-            if entry['tasks'] is not None:
-                for task in entry['tasks']:
-                    task['d1_memory_payload_path'] = backing
-                    task['d1_memory_payload_limit'] = int(grant)
-                    task['d1_memory_payload_reserve'] = int(plan['reserve_bytes'])
-            else:
-                plan['parent_outputs'].append(dict(key=entry['key'], path=entry['path'],
-                    shape=entry['shape'], payload_backing=backing, payload_limit=int(grant),
-                    reserve_bytes=int(plan['reserve_bytes'])))
+            descriptor = ledger.issue(entry)
+            if entry['tasks'] is None:
+                plan['parent_outputs'].append(descriptor)
             admitted += 1
         except OSError as exc:
             plan['grants'][index] = 0
-            if fd is not None:
-                os.close(fd)
             print(f'Publication RAM backing unavailable; keeping disk payload: {exc}', flush=True)
-    plan['reserved_bytes'] = sum(plan['grants'])
+    charged = sum(plan['grants'])
+    if admitted < descriptor_budget and charged:
+        # A later claim can combine released pages with the pool's unassigned
+        # whole pages. Do not promise that remainder when tile journals need
+        # priority, or when there is no possible recipient for it.
+        capacity = plan['budget_bytes'] if reserve_remainder else charged
+        spare = (capacity // mmap.PAGESIZE) * mmap.PAGESIZE - charged
+        for entry, grant in zip(entries, plan['grants']):
+            if grant:
+                continue
+            cost = ledger._page_bytes(entry['payload_bytes'])
+            if cost <= capacity:
+                ledger.waiting.add(entry['key'])
+                # A failed descriptor creation can leave more spare RAM than
+                # any remaining layer could use. Fund at most one such layer.
+                ledger.available = max(ledger.available, min(spare, cost))
+    plan['reuse_reserve_bytes'] = ledger.available
+    plan['reserved_bytes'] = charged + ledger.available
     plan['parent_admitted_count'] = len(plan['parent_outputs'])
     plan['radial_admitted_count'] = admitted - plan['parent_admitted_count']
-    plan['parent_reserved_bytes'] = sum(spec['payload_limit'] for spec in plan['parent_outputs'])
-    plan['radial_reserved_bytes'] = plan['reserved_bytes'] - plan['parent_reserved_bytes']
+    plan['parent_reserved_bytes'] = sum(plan['grants'][:len(parent_specs)])
+    plan['radial_reserved_bytes'] = charged - plan['parent_reserved_bytes']
     from .runtime import runtime_telemetry
     runtime_telemetry().gauge('publication.retained_memory_plan', dict(
         available_bytes=int(headroom), reserve_bytes=int(plan['reserve_bytes']),
         budget_bytes=int(plan['budget_bytes']), reserved_bytes=int(plan['reserved_bytes']),
+        reuse_reserve_bytes=plan['reuse_reserve_bytes'],
         parent_count=len(parent_specs), parent_admitted_count=int(plan['parent_admitted_count']),
         parent_reserved_bytes=int(plan['parent_reserved_bytes']), radial_count=len(groups),
         radial_admitted_count=int(plan['radial_admitted_count']),
@@ -480,7 +578,8 @@ def plan_native_publication_memory(tasks, *, worker_count, publication_pending, 
           f'future_work_reserve={plan["reserve_bytes"] / GIB:.1f} GiB, '
           f'native_dense_window={int(native_dense_reserve_bytes) / GIB:.1f} GiB, '
           f'retained_budget={plan["budget_bytes"] / GIB:.1f} GiB, '
-          f'worst_case_reserved={plan["reserved_bytes"] / GIB:.1f} GiB; '
+          f'worst_case_reserved={plan["reserved_bytes"] / GIB:.1f} GiB '
+          f'(including {plan["reuse_reserve_bytes"] / GIB:.1f} GiB for reuse); '
           f'{admitted}/{len(entries)} layers admitted (fd_budget={descriptor_budget}); '
           f'parent={plan["parent_admitted_count"]}/{len(parent_specs)} '
           f'({plan["parent_reserved_bytes"] / GIB:.1f} GiB), '

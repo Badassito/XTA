@@ -25,7 +25,8 @@ def _positive_env_int(name, default):
 _DETECTOR_WORK_KEYS = ('rendered_frames', 'render_batches', 'forward_calls', 'mask_decodes')
 _NATIVE_WORK_KEYS = (*_DETECTOR_WORK_KEYS, 'identical_native_crops_reused', 'anchors_once',
                      'scalar_anchor_entries', 'active_bins', 'native_crop_bytes', 'scalar_owned_floor_frames',
-                     'floor_count_d2h_bytes', 'native_packet_aliases', 'bulk_empty_frames', 'empty_range_writes')
+                     'floor_count_d2h_bytes', 'native_packet_aliases', 'bulk_empty_frames', 'empty_range_writes',
+                     'rank_u8_frames', 'rank_u16_frames', 'rank_crop_d2h_bytes', 'rank_dense_declines')
 
 
 def _tile_journal_memory(task, target_count, *, cpu_output_limit):

@@ -9,6 +9,10 @@ Historical evidence uses the
 [release identity map](../Scratch/Data/XTA/History/release/version_migrations.json) and
 [interpretation rules](../Scratch/Data/XTA/History/release/README.md#historical-release-identities).
 
+The [admission and publication guide](docs/execution_efficiency.md) describes
+phase admission, bounded task transport, worker retirement and packed review
+publication.
+
 ## Entry points and shared contracts
 
 The versioned SLURM launcher, the installed `xta` command, and
@@ -130,7 +134,7 @@ and shell gaps remain excluded. Coverage reconstruction is not blind dilation or
 an attempt to recover a feature absent from the prediction mask.
 
 Dispatch excludes immediate D1 point scatter for Tilted Cartesian, dense
-Azimuthal, and Tilted Azimuthal, including hybrid inference. Those routes settle
+Azimuthal, and Tilted Azimuthal. Those routes settle
 a bounded shared view union before canonical source projection. Eligible
 Cartesian D1 native coverage and the separate Radial native owner publish
 through their own routes. Legacy D1 admission rejects stale non-Cartesian tasks
@@ -1117,15 +1121,19 @@ these override the command line for that root's volumes and are validated before
 any root is probed. Volume records report the effective values.
 
 `--pipeline_depth 2` applies to the flattened volume list, including one volume
-in each of several directories. It overlaps adjacent-volume planning/loading
-with rendering and reuses persistent workers. Inside a single volume, only CPR
-centerline extraction overlaps another stage: the other views' GPU
-classification. Existing 70%-of-available-memory and separate-CPU-budget
-checks can reduce effective depth to one. Available memory is the tighter of
-MemAvailable and this process's cgroup headroom, with clean inactive file cache
-counted as reclaimable. Pipelined volumes still classify on the CUDA owners,
-queued behind the rendering volume's tasks. Background filtering and label writes
-use each volume's annotation state, not a run-wide label flag.
+in each of several directories. It caps adjacent-volume planning/rendering
+overlap while raw lookahead has its own phase admission. A ledger based on 70%
+of initial available/cgroup headroom charges raw decode, preparation, unique
+prepared backings and worker buffers. Unknown or oversized phases run alone;
+later small volumes can overlap again. Idle worker ranks acknowledge mapping
+retirement before the parent returns that credit. Separate CPU budgets cover
+the permitted overlap. The established preprocessing-device policy remains
+separate from this dynamic admission decision. Available memory uses the tighter
+of MemAvailable and cgroup headroom, with clean inactive file cache reclaimable.
+Pipelined classification uses the CUDA owners' bounded task stream. Background
+filtering and label writes use each volume's annotation state, not a run-wide
+label flag. CPR centerline extraction can overlap other-view classification,
+and settled binary-video groups can encode concurrently within their budget.
 
 PTA uses the same coverage planner as TTA's native angle-zero geometry. Spherical
 and eligible Radial/Azimuthal schedules can therefore produce fewer frames than
@@ -1182,8 +1190,9 @@ reference path; a launched CUDA failure propagates. The manifest records which
 backend actually rendered categorical items.
 
 `pta_batch_pipeline` and `pta_gpu_publication` overlap bounded GPU policy
-batches with encoding and host publication. Output tensors are snapshotted
-before a policy can reuse buffers. `pta_publication` writes and verifies
+batches with encoding and host publication. Mutable policy outputs are
+snapshotted before reuse; private unlabeled identity masks retain scalar-zero
+backing until a funded dense consumer needs it. `pta_publication` writes and verifies
 image and label files; the nvJPEG batch uses staged files and atomic renames,
 while ordinary image, text-label, and semantic PNG writers write their final
 paths directly. `nvjpeg` and `nvtiff` select explicit GPU image encoders;

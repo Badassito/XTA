@@ -22,6 +22,7 @@ from .geometry import TileJob, ViewInfo
 from .native_detector_handles import detector_handle_submission, planned_detector_source_pins
 from .native_scheduler import _MAX_PAYLOAD
 from .runtime import runtime_telemetry, runtime_trace_event
+from .tta_prepare_planning import _spherical_detector_preparation_order
 
 @dataclass(frozen=True)
 class TtaSchedulerInputs:
@@ -120,7 +121,7 @@ class TtaSchedulerState:
     gpu_worker_tile_task_id_by_key: Dict[Tuple[str, str, str], int] = field(
         default_factory=dict
     )
-    gpu_worker_tile_pending_result_ids_by_task: Dict[int, set[Tuple[str, str, str]]] = field(
+    gpu_worker_tile_pending_result_ids_by_task: Dict[int, Dict[Tuple[str, str, str], int]] = field(
         default_factory=dict
     )
     gpu_inference_drained_at: Optional[float] = None
@@ -138,16 +139,8 @@ class TtaSchedulerState:
     fullframe_task_ids_by_parent: Dict[Tuple[str, str], List[int]] = field(
         default_factory=dict
     )
-    hybrid_cpu_reserved_parents: List[Tuple[str, str]] = field(default_factory=list)
-    hybrid_cpu_reserved_parent_set: set[Tuple[str, str]] = field(default_factory=set)
-    hybrid_cpu_reservation_rank_by_parent: Dict[Tuple[str, str], int] = field(
-        default_factory=dict
-    )
     gpu_worker_cpu_assist_inflight_task_ids: set[int] = field(default_factory=set)
     gpu_worker_cpu_assist_completed_task_ids: set[int] = field(default_factory=set)
-    hybrid_stealback_announced_parents: set[Tuple[str, str]] = field(
-        default_factory=set
-    )
     hybrid_cpu_idle_reason_last: str = ""
     gpu_frames_completed_total: int = 0
     cpu_frames_completed_total: int = 0
@@ -238,6 +231,7 @@ class TtaScheduler:
         self.state = state
         self.inputs = inputs
         self.cpu_input_prefetch = None
+        self.publication_grants = None
         self._callbacks = None
         self._streams = {}
         self._parents = {}
@@ -376,7 +370,8 @@ class TtaScheduler:
 
     def _immutable_descriptors(self, parent, capture_sources):
         """Work with ready sources and no pending producer can enter the plan at declaration."""
-        if parent.dense_bytes:
+        if parent.dense_bytes or (self.publication_grants is not None
+                and self.publication_grants.needs_worker_preparation(parent.key)):
             return None
         from .yolo_cpu_input import cpu_input_eligible
         packets = []
@@ -397,9 +392,9 @@ class TtaScheduler:
 
     def _tile_result_keys(self, task, written_paths):
         """Validate the crop and enumerate the exact raw-result retirement receipts."""
-        from .geometry import azimuthal_batch_padding_tile_result_ids
+        from .geometry import azimuthal_batch_padding_frame_specs, azimuthal_batch_padding_tile_id
 
-        keys = set()
+        keys = {}
         root = self.inputs.gpu_worker_result_dir.resolve()
         for member in (task, *task.get('augmentation_pass_tasks', ())):
             view, job = member.get('view'), member.get('job')
@@ -427,13 +422,20 @@ class TtaScheduler:
                 if not path.is_relative_to(root) or path == root or path in written_paths:
                     raise ValueError(f'Tile {job.tile_id} has a shared or out-of-scratch result path {path}')
                 written_paths.add(path)
-            for result_id in azimuthal_batch_padding_tile_result_ids(
-                    job.tile_id, view, member['slice_count'],
+            plane_bytes = shape[1] * shape[2] * (1 + int(bool(member.get('result_conf_path'))))
+            result_bytes = {job.tile_id: shape[0] * plane_bytes}
+            for frame in azimuthal_batch_padding_frame_specs(view, member['slice_count'],
                     int(member.get('prediction_batch', self.inputs.gpu_batch))):
+                result_id = azimuthal_batch_padding_tile_id(job.tile_id,
+                    mirror_azimuthal_u=frame.mirror_azimuthal_u)
+                # The shared seam file and compact work buffers both close before
+                # consume_tile_files returns the group's cleanup receipts.
+                result_bytes[result_id] = result_bytes.get(result_id, 0) + 2 * plane_bytes
+            for result_id, size in result_bytes.items():
                 key = str(member['model_name']), str(view.name), result_id
                 if key in keys:
                     raise ValueError(f'Duplicate tile result identity {key}')
-                keys.add(key)
+                keys[key] = size
         return keys
 
     def declare_inventory(self, *, ticket_limit):
@@ -461,9 +463,9 @@ class TtaScheduler:
                 raise ValueError(f'No selected actor can execute detector task {task_id}')
             if kind == 'tile':
                 keys = self._tile_result_keys(task, tile_paths)
-                if keys.intersection(tile_result_owners):
+                if keys.keys() & tile_result_owners.keys():
                     raise ValueError(f'Duplicate native tile-result identity in task {task_id}')
-                tiles[task_id] = keys, self.tile_result_task_bytes(task)
+                tiles[task_id] = keys, sum(keys.values())
                 tile_result_owners.update((key, task_id) for key in keys)
             else:
                 groups[self.gpu_worker_fullframe_parent_key(task)].append(task_id)
@@ -472,7 +474,7 @@ class TtaScheduler:
                                 cpu_enabled=bool(self.state.cpu_task_queues),
                                 tile_configs=bool(tiles),
                                 d1_owner_groups=self.inputs.d1_owner_groups_requested)
-        cpu_reserve = self.cpu_input_prefetch.max_bytes if self.cpu_input_prefetch is not None else 0
+        cpu_reserve = self.cpu_input_prefetch.reserved_bytes if self.cpu_input_prefetch is not None else 0
         if self.cpu_input_prefetch is not None:
             largest = max((self.direct_union_task_bytes(self.state.gpu_worker_tasks_by_id[ids[0]])
                            for ids in groups.values()
@@ -529,10 +531,21 @@ class TtaScheduler:
             self.state.gpu_worker_tile_pending_result_ids_by_task[task_id] = keys
         self.state.gpu_worker_tile_task_id_by_key.update(tile_result_owners)
         self._started = True
+        preparation_order = tuple(self._parents)
+        if not self.inputs.tiling_active and not tiles and self.state.gpu_task_queues and not self.state.cpu_task_queues:
+            preparation_order = _spherical_detector_preparation_order({
+                parent_id: self.state.gpu_worker_tasks_by_id[parent.task_ids[0]]
+                for parent_id, parent in self._parents.items()
+            }, startup_window=self.inputs.direct_union_inference_view_limit)
+            if preparation_order != tuple(self._parents):
+                runtime_trace_event('scheduler_spherical_pacing_planned', parents=len(preparation_order))
         with planned_detector_source_pins() as capture_sources:
             packets_by_parent = {parent_id: self._immutable_descriptors(parent, capture_sources)
                                  for parent_id, parent in self._parents.items()}
-            for parent_id, parent in self._parents.items():
+            # Native may fund each declaration immediately. Preserve its ordinary
+            # priority and use its insertion-order tie-breaker for the paced plan.
+            for parent_id in preparation_order:
+                parent = self._parents[parent_id]
                 packets = packets_by_parent.pop(parent_id)
                 if parent.tile_task_id is not None:
                     generation = self.native.declare_tile_result(parent_id, parent.result_bytes,
@@ -551,8 +564,8 @@ class TtaScheduler:
     def try_resize_dense_capacity(self, dense_bytes):
         """Transfer only budget the native owner can actually surrender."""
         input_bytes = self._cpu_input_partition
-        if self.cpu_input_prefetch is not None and self.cpu_input_prefetch.reserved_bytes == 0:
-            input_bytes = 0
+        if self.cpu_input_prefetch is not None:
+            input_bytes = min(input_bytes, self.cpu_input_prefetch.reserved_bytes)
         capacity = dense_bytes - input_bytes
         if capacity < 0:
             return False
@@ -632,6 +645,8 @@ class TtaScheduler:
         for parent_id in sorted(self._preparing):
             parent = self._parents[parent_id]
             first = self.state.gpu_worker_tasks_by_id[parent.task_ids[0]]
+            if self.publication_grants is not None and first.get('result_mode') == 'd1_owner':
+                self.publication_grants.claim(parent.key)
             if parent.dense_bytes:
                 if not self.inputs.request_baseline_workspaces(first):
                     continue
@@ -688,7 +703,12 @@ class TtaScheduler:
                 continue
             if parent.tile_task_id is not None:
                 task_id = parent.tile_task_id
-                if self.state.gpu_worker_tile_pending_result_ids_by_task[task_id]:
+                pending = self.state.gpu_worker_tile_pending_result_ids_by_task[task_id]
+                if pending:
+                    remaining = sum(pending.values())
+                    if remaining < parent.result_bytes:
+                        self.native.set_parent_remaining_bytes(parent_id, parent.generation, remaining)
+                        parent.result_bytes = remaining
                     continue
                 self.native.retire_parent(parent_id, parent.generation)
                 del self.state.gpu_worker_tile_pending_result_ids_by_task[task_id]
@@ -930,7 +950,7 @@ class TtaScheduler:
         parent_id = self._tile_parent_by_task.get(task_id)
         if parent_id is None or not self._parents[parent_id].tile_final_received:
             raise RuntimeError(f'Unknown, stale or premature tile retirement {key}: {reason}')
-        self.state.gpu_worker_tile_pending_result_ids_by_task[task_id].remove(key)
+        del self.state.gpu_worker_tile_pending_result_ids_by_task[task_id][key]
         del self.state.gpu_worker_tile_task_id_by_key[key]
         self._retire_consumed()
         self.wake_scheduler()
@@ -984,7 +1004,7 @@ class TtaScheduler:
         return azimuthal_batch_padding_count(
             view_obj,
             int(task.get('slice_count', view_obj.num_slices)),
-            max(1, int(task.get('prediction_batch', self.inputs.batch))),
+            max(1, int(task.get('prediction_batch', self.inputs.gpu_batch))),
             slice_offset=int(task.get('slice_start', 0)),
         )
 

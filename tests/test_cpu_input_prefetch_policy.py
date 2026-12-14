@@ -50,7 +50,7 @@ def test_invalid_overrides_are_reported(name, value, monkeypatch):
 
 def test_actual_pipeline_constructor_passes_limits_and_keeps_shared_executor(tmp_path, monkeypatch):
     captured = {}
-    owner = SimpleNamespace()
+    owner = SimpleNamespace(max_bytes=123456)
 
     def construct(*args, **kwargs):
         captured.update(args=args, kwargs=kwargs)
@@ -80,6 +80,7 @@ def test_actual_pipeline_constructor_passes_limits_and_keeps_shared_executor(tmp
         exec(compile(ast.Module(body=[block], type_ignores=[]), '<pipeline CPU input>', 'exec'), namespace)
         assert captured['args'][1:3] == (source, render_executor)
         assert captured['kwargs']['max_bytes'] == 4 * GIB
+        assert namespace['cpu_input_budget'] == owner.max_bytes
         assert captured['kwargs']['max_builders'] == 3
         assert captured['kwargs']['max_packets'] == 8
         assert captured['kwargs']['on_capacity_change'] == run.scheduler.notify_gpu_stage_admission_change

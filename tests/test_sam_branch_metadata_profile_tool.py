@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -76,7 +77,8 @@ def test_benchmark_rejects_process_rss_one_byte_over_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(support, 'rss_monitor', over_cap)
     monkeypatch.setattr(support, 'cpu_heatsoak', lambda seconds, workers: {'test_stub': True})
     output = tmp_path/'out'
-    with pytest.raises(MemoryError, match='1 GiB process envelope'):
+    # The standalone CPU profiler hides GPUs and limits BLAS threads at startup.
+    with patch.dict(os.environ), pytest.raises(MemoryError, match='1 GiB process envelope'):
         tool.main(['--evidence', str(bundle.directory), '--output', str(output), '--benchmark',
             '--quiet-window-confirmed', '--repeats', '2'])
     assert not (output/'metadata_benchmark.json').exists()

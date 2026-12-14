@@ -26,8 +26,8 @@ device execution and complete source qualification belong in separate receipts.
 | Radial and tilted Radial | Bounded native shell pull | Eligible parent CUDA or separate native owner |
 | Spherical and rotated Spherical | Bounded destination-native QSC pull | CUDA requires its own eligible layout and device checks |
 
-Tilted Cartesian, full-mask Azimuthal and Tilted Azimuthal (including hybrid
-detector runs) do not use immediate D1 point scatter. Their masks pass through
+Tilted Cartesian, full-mask Azimuthal and Tilted Azimuthal do not use
+immediate D1 point scatter. Their masks pass through
 a bounded shared view union and the canonical projector. Cartesian D1 native
 coverage and the separate Radial native owner remain available. The D1 worker
 compiles only the Cartesian coverage kernel and rejects stale non-Cartesian
@@ -84,18 +84,21 @@ snapshot's `overlap_leases` show the split; overlap lease trace events carry
 
 ### Spherical pacing
 
-GPU dispatch otherwise prefers the parent with the most predicted inference
-time left, which leaves every small Spherical patch view to the end. Their
-post-processing (projection, confidence capture, NRRD) then arrives in one burst,
-holds the dense RAM window and stops new parents from opening, so one large view
-infers alone while the GPUs idle. Pacing opens a new Spherical parent whenever
-the fraction of Spherical parents opened falls behind the fraction of inference
-frames dispatched, and finishes an opened Spherical parent before others of its
-kind, so their post-processing spreads across the run. It ranks after admission,
-in-progress direct-union views and CPU-input readiness, and before the
-largest-remaining rule; it never admits work the scheduler would refuse.
-`yolo.spherical_pacing.parents_opened` counts paced openings, and
-`YOLO_TTA_SPHERICAL_PACING=0` restores the previous order exactly.
+An eligible GPU-only, single-model sweep can end with a long run of small
+Spherical parents. To spread publication across the run, the planner keeps
+the initial preparation window and interleaves groups of up to four of those
+parents according to the ordinary frames already planned. It preserves order
+within both lists. This changes the order in which parents are offered to the
+native scheduler. Admission, exclusivity, task identities and sampling stay
+with their existing owners. Tiled, CPU, policy and unsupported inventories
+keep their original order. The trace event
+`scheduler_spherical_pacing_planned` records a reordered plan. Compare actual
+worker and publication events to determine how much overlap it achieved.
+
+The CPU projector also intersects a row with conservative shell and face
+bounds before running its original binary64 pixel tests. Uncertain bounds
+retain the full range. This saves work inside a projection without changing
+the requested rotations, face inventory or grid.
 
 ## Compact upright Azimuthal sampling
 

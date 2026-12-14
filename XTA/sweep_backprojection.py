@@ -297,11 +297,6 @@ def _ref(view, model_name, shape, key, path, stats):
         segment_extent_source="raw_bbox_cvol_index")
 
 
-def _cutoff_extents(region, level_count):
-    """Measure each rank once, then form all cumulative tight boxes and counts."""
-    return _cpu.cutoff_extents(region, level_count)
-
-
 def _ordered_planes(project, z0, z1, lanes):
     """At most lanes live outputs, including the one held by the ordered consumer."""
     if lanes <= 1:
@@ -371,6 +366,87 @@ def _encode_rank_plane(z, output, read_crop, bounds, shape, level_count, selecte
     return reads, _cpu.pack_rank_levels(region, z, top, left, level_count, selected, payload_limit)
 
 
+_RANK_COMMIT_MAX_PLANES = 8
+_RANK_COMMIT_MIN_PACKED_BYTES = 4 * 1024
+_RANK_COMMIT_MAX_PAYLOAD_BYTES = 4 * 1024**2
+
+
+def _rank_commit_credit(reader_budget, cutoff_count, plane_payload_bytes):
+    """Fund one contiguous packed slot per cutoff, plus controls for each slot."""
+    # A batch needs at least two useful rows. Keep micro-crops and small
+    # workspaces on the borrowed-single-plane path without changing its credit.
+    if plane_payload_bytes < _RANK_COMMIT_MIN_PACKED_BYTES or reader_budget < 64 * 1024**2:
+        return 0, 0
+    # Charge the persistent table and a conservative allowance for the writer's
+    # synchronous table copy and slice-state comparison.
+    control_bytes = _RANK_COMMIT_MAX_PLANES * (2 * 8 * np.dtype(np.int64).itemsize + 1)
+    per_cutoff = reader_budget // (64 * cutoff_count)
+    payload_bytes = min(_RANK_COMMIT_MAX_PAYLOAD_BYTES, per_cutoff - control_bytes,
+                        _RANK_COMMIT_MAX_PLANES * plane_payload_bytes)
+    if payload_bytes < 2 * _RANK_COMMIT_MIN_PACKED_BYTES:
+        return 0, 0
+    return payload_bytes, cutoff_count * (payload_bytes + control_bytes)
+
+
+class _RankStoreCommitter:
+    """Synchronously commit adjacent projected crops for one private CVOL."""
+
+    def __init__(self, writer, disk, batch_bytes):
+        self.writer = writer
+        self.disk = disk
+        self.batch_bytes = batch_bytes
+        self.fields = None
+        self.payload = None
+        self.count = 0
+        self.size = 0
+        self.next_z = 0
+        self.appends = 0
+        self.batched_appends = 0
+        self.batched_records = 0
+
+    def add(self, z, fields, payload):
+        size = int(payload.size)
+        # A row claiming more than half the slot cannot batch with a comparable
+        # row. Avoid its extra copy, just as for tiny isolated crops.
+        buffered = _RANK_COMMIT_MIN_PACKED_BYTES <= size <= self.batch_bytes // 2
+        if self.count and (not buffered or z != self.fields[0, 0] + self.count
+                           or self.size + size > self.batch_bytes):
+            self.flush()
+        if not buffered:
+            self._write(z, fields, payload)
+            return
+        if self.fields is None:
+            self.fields = np.empty((_RANK_COMMIT_MAX_PLANES, 8), np.int64)
+            self.payload = np.empty(self.batch_bytes, np.uint8)
+        end = self.size + size
+        self.payload[self.size:end] = payload
+        self.fields[self.count] = fields[0]
+        self.fields[self.count, 6] = self.size
+        self.size = end
+        self.count += 1
+        if self.count == _RANK_COMMIT_MAX_PLANES:
+            self.flush()
+
+    def flush(self):
+        if self.count:
+            self._write(int(self.fields[0, 0]), self.fields[:self.count], self.payload[:self.size])
+            self.count = 0
+            self.size = 0
+
+    def _write(self, z, fields, payload):
+        # Reserve bytes against actual scratch headroom before the writer
+        # assigns an offset. A pending batch only owns admitted host memory.
+        self.disk.add(int(payload.size))
+        if self.next_z < z:
+            self.writer.consume_empty_range(self.next_z, z - self.next_z)
+        self.writer.consume_encoded_fields(z, fields, payload, packed=True)
+        self.next_z = z + len(fields)
+        self.appends += 1
+        if len(fields) > 1:
+            self.batched_appends += 1
+            self.batched_records += len(fields)
+
+
 def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, products,
                    published, model_name, key, memory_bytes, disk, result, diagnostics, workers):
     active = [(level, cent) for level, cent in zip(levels,cutoffs) if cent in present]
@@ -388,8 +464,11 @@ def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, pr
         raise MemoryError("Rank projection budget cannot fit one packed output lane")
     selected = np.fromiter((level for level, _ in active), dtype=np.int64, count=len(active))
     selected.setflags(write=False)
+    batch_bytes, batch_credit = _rank_commit_credit(reader_budget, len(active), payload_limit // len(active))
+    pack_credit += batch_credit
+    reader_budget -= batch_credit
     writers = {}
-    next_z = {cent:0 for _,cent in active}
+    committers = {}
     reads = {"rank_crop_reads":0, "empty_crop_reads":0, "rank_dense_reads":0,
              "rank_bbox_scan_pixels":0, "rank_statistics_pixels":0}
     try:
@@ -397,6 +476,7 @@ def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, pr
             writers[cent] = IncrementalRawBBoxMaskStoreWriter(shape=shape, format_name=_SIBLING_STORE_FORMAT,
                 store_dir=products / f"conf_{cent:03d}.cvol", desc=f"Sweep {model_name}/{view.name} at {cent:02d}",
                 extra_meta={"nrrd_layer_key":key, "projection_output_shape_tyx":list(shape)})
+            committers[cent] = _RankStoreCommitter(writers[cent], disk, batch_bytes)
         host_timing = None
         with sweep_rank_projection_reader(ranks, view, shape, work, level_count=level_count,
                 memory_bytes=reader_budget, known_native_boxes=boxes, source_max_rank=active[-1][0],
@@ -469,12 +549,7 @@ def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, pr
                 for i in range(len(fields)):
                     cent = active[i][1]
                     first, stop = int(offsets[i]), int(offsets[i+1])
-                    disk.add(stop - first)
-                    writer = writers[cent]
-                    if next_z[cent] < z:
-                        writer.consume_empty_range(next_z[cent], z-next_z[cent])
-                    writer.consume_encoded_fields(z, fields[i:i+1], payload[first:stop], packed=True)
-                    next_z[cent] = z+1
+                    committers[cent].add(z, fields[i:i+1], payload[first:stop])
                 return len(fields)
 
             with closing(_ordered_planes(encode,z0,z1,lanes)) as planes:
@@ -488,8 +563,8 @@ def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, pr
                     for name, value in delta.items():
                         reads[name] += value
                     record_count = commit(z, batch)
-                    # Drop the complete payload owner before the ordered producer
-                    # can refill, after all synchronous writer subviews retire.
+                    # Buffered records own only the copied rows and bytes.
+                    # Retire the full plane before the ordered producer refills.
                     del batch
                     if host_timing is not None:
                         host_timing["commit_planes"] += bool(record_count)
@@ -500,12 +575,24 @@ def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, pr
             lane_state = info() if info is not None and host_timing is None else {}
         if host_timing is not None and info is not None:
             lane_state = info()
+        # No trailing batch borrows the reader or a projected plane. Let the
+        # reader release its lane before finishing the bounded host writes.
+        flush_started = time.perf_counter() if host_timing is not None else 0.0
+        for committer in committers.values():
+            committer.flush()
+        if host_timing is not None:
+            host_timing["ordered_commit_seconds"] += time.perf_counter() - flush_started
         receipt = {**lane_state, **reads, "execution_lanes":lanes,
                    "rank_pack_credit_bytes":pack_credit,
                    "rank_pack_payload_bytes_per_lane":payload_limit,
                    "rank_pack_bytes_per_lane":lane_credit,
                    "rank_pack_reserved_lanes":lane_limit,
                    "rank_reader_budget_bytes":reader_budget,
+                   "rank_commit_buffer_credit_bytes":batch_credit,
+                   "rank_commit_buffer_bytes_per_cutoff":batch_bytes,
+                   "rank_commit_appends":sum(c.appends for c in committers.values()),
+                   "rank_commit_batched_appends":sum(c.batched_appends for c in committers.values()),
+                   "rank_commit_batched_records":sum(c.batched_records for c in committers.values()),
                    "nominal_output_voxels":math.prod(shape)}
         if host_timing is not None:
             host_timing["commit_capacity_poll_seconds"] = disk.capacity_poll_seconds - poll_seconds_before_commit
@@ -513,8 +600,9 @@ def _project_chain(ranks, boxes, cutoffs, levels, present, view, shape, work, pr
         diagnostics.append(receipt)
         for _, cent in active:
             writer = writers[cent]
-            if next_z[cent] < shape[0]:
-                writer.consume_empty_range(next_z[cent], shape[0]-next_z[cent])
+            next_z = committers[cent].next_z
+            if next_z < shape[0]:
+                writer.consume_empty_range(next_z, shape[0] - next_z)
             stats = writer.finalize()
             result[cent] = _ref(view,model_name,shape,key,published / f"conf_{cent:03d}.cvol",stats)
     except BaseException as error:

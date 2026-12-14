@@ -32,21 +32,25 @@ def item_keys(plan, selected=None):
     return tuple(key for key in keys if key in selected)
 
 
-def build_classification_tasks(plans, jobs, *, selected_items=None, semantic=False, max_queries=64):
-    tasks, pending, queries = [], [], 0
+def iter_classification_tasks(plans, jobs, *, selected_items=None, semantic=False, max_queries=64):
+    pending, queries = [], 0
     for plan_idx, frame_idx in jobs:
         plan = plans[int(plan_idx)]
         selected = (None if selected_items is None else
                     tuple(sorted(selected_items[(plan.tag, int(frame_idx))])))
         count = len(item_keys(plan, selected))
-        if pending and queries + count > max_queries:
-            tasks.append(GpuClassificationTask(tuple(pending), bool(semantic)))
+        if pending and (queries + count > max_queries or len(pending) >= max_queries):
+            yield GpuClassificationTask(tuple(pending), bool(semantic))
             pending, queries = [], 0
         pending.append((int(plan_idx), int(frame_idx), selected))
         queries += count
     if pending:
-        tasks.append(GpuClassificationTask(tuple(pending), bool(semantic)))
-    return tasks
+        yield GpuClassificationTask(tuple(pending), bool(semantic))
+
+
+def build_classification_tasks(plans, jobs, *, selected_items=None, semantic=False, max_queries=64):
+    return list(iter_classification_tasks(plans, jobs, selected_items=selected_items,
+                                          semantic=semantic, max_queries=max_queries))
 
 
 @runtime_telemetry_phase('pta.classify.cuda_task')

@@ -93,9 +93,15 @@ def test_progress_sums_device_and_host_phases_and_keeps_longest_gap(tmp_path):
             'backend': backend,
             'lane_diagnostics': [{'radial_device_timing': {'block_requests': 2,
                 'inter_block_wait_seconds': gap, 'max_inter_block_wait_seconds': gap}}],
+            'rank_commit_appends': 3,
+            'rank_commit_batched_appends': 2,
+            'rank_commit_batched_records': 7,
             'radial_host_timing': {'encode_planes': 5, 'encode_seconds': 0.25},
         },))
     measured = json.loads(progress.path.read_text())['sibling_projectors'][backend]
     assert measured['radial_device_timing'] == dict(passes=2, block_requests=4,
         inter_block_wait_seconds=8, max_inter_block_wait_seconds=5)
+    assert measured['rank_commit_appends'] == 6
+    assert measured['rank_commit_batched_appends'] == 4
+    assert measured['rank_commit_batched_records'] == 14
     assert measured['radial_host_timing'] == dict(passes=2, encode_planes=10, encode_seconds=0.5)

@@ -147,6 +147,7 @@ class NativeCartesianRenderer:
 class _Packet:
     task: dict
     remaining: set
+    build_workspace: int = 0
     future: object = None
     array: object = None
     failed: bool = False
@@ -183,7 +184,6 @@ class CpuInputPrefetch:
         self.max_builders, self.max_packets = int(max_builders), int(max_packets)
         if min(self.max_builders, self.max_packets) < 1:
             raise ValueError('CPU input builder and packet limits must be positive')
-        self.capacity_bytes = self.max_bytes
         self.reclaim_target = None
         self.allocate, self.backing, self.close_array = allocate, backing, close_array
         self.on_capacity_change = on_capacity_change
@@ -193,6 +193,17 @@ class CpuInputPrefetch:
         self.packets = [_Packet(dict(task), set(range(int(task['slice_start']),
             int(task['slice_start']) + int(task['slice_count']))))
             for task in tasks if cpu_input_eligible(task)]
+        from heapq import nlargest
+        for packet in self.packets:
+            packet.build_workspace = self._build_workspace(packet)
+        # Payload owners consume packet slots through their final mapping close.
+        # Only active builders need render scratch. A failed owner retaining a
+        # larger charge must settle before the regular byte gate admits more.
+        payloads = nlargest(self.max_packets, (self._size(packet) for packet in self.packets))
+        workspaces = nlargest(min(self.max_builders, self.max_packets),
+                              (packet.build_workspace for packet in self.packets))
+        self.max_bytes = min(self.max_bytes, sum(payloads) + sum(workspaces))
+        self.capacity_bytes = self.max_bytes
         self.index = defaultdict(list)
         for packet in self.packets:
             self.index[self._parent(packet.task)].append(packet)
@@ -202,6 +213,7 @@ class CpuInputPrefetch:
             self.starts[key] = [int(packet.task['slice_start']) for packet in packets]
         self.pending = deque(packet for row in zip_longest(*self.index.values())
                              for packet in row if packet is not None)
+        self.pending_build_bytes = sum(self._size(p) + p.build_workspace for p in self.pending)
         self.retiring = deque()
         # None wakes the controller; a fallback batch also carries accepted
         # input decisions. Both use its same existing pump and retirement deque.
@@ -218,14 +230,27 @@ class CpuInputPrefetch:
     def _size(packet):
         return int(packet.task['slice_count']) * int(packet.task['out_size']) ** 2
 
+    def _build_workspace(self, packet):
+        task = packet.task
+        view = task['view']
+        if view.family != 'orthogonal':
+            return (int(view.src_h) * int(view.src_w) * 24
+                    + min(128, int(view.src_h)) * int(view.src_w) * 128)
+        native_h, native_w = _orthogonal_shape(view, physical_view_name(view))
+        # Native plane, affine canvas, row time maps and optional coronal slab.
+        size = native_h * native_w + int(task['job'].aff.out_size) ** 2 + 44 * int(view.full_t)
+        count = min(_CORONAL_SLAB_SLICES, int(task['slice_count']))
+        if count > 1 and physical_view_name(view) == 'coronal':
+            size += int(self.volume.shape[0]) * int(self.volume.shape[1]) * count
+        return size
+
     @property
     def reserved_bytes(self):
-        # Keep the current grant funded while callbacks can refill it. Only the
-        # scheduler can yield unused capacity or replenish it from mask headroom.
+        # Submitted and retiring owners retain their actual charge. No task
+        # can create another packet once its original builder leaves pending.
         with self.lock:
-            return self.capacity_bytes if self.bytes or (not self.closed and any(
-                packet.remaining and not packet.revoked and not packet.failed
-                for packet in self.packets)) else 0
+            future = 0 if self.closed else self.pending_build_bytes
+            return min(self.capacity_bytes, self.bytes + future)
 
     def set_capacity(self, grant_bytes):
         with self.lock:
@@ -589,28 +614,14 @@ class CpuInputPrefetch:
                     if not self._control_messages.empty():
                         break
                     while self.pending and (self.pending[0].revoked or not self.pending[0].remaining):
-                        self.pending.popleft()
+                        discarded = self.pending.popleft()
+                        self.pending_build_bytes -= self._size(discarded) + discarded.build_workspace
                     if self.closed or not self.pending:
                         break
                     if not self._build_slot_available():
                         break
                     packet = self.pending[0]
-                    view = packet.task['view']
-                    size = self._size(packet)
-                    if view.family == 'orthogonal':
-                        native_h, native_w = _orthogonal_shape(view, physical_view_name(view))
-                        # Private native plane, affine canvas and peak time-map work.
-                        size += native_h * native_w + int(packet.task['job'].aff.out_size) ** 2
-                        # Two int64 and one float32 input per row, plus the
-                        # validated native copy (24 bytes per row at most).
-                        size += 44 * int(view.full_t)
-                    else:
-                        # Tilted shear/gather still uses bounded NumPy bands.
-                        size += int(view.src_h) * int(view.src_w) * 24
-                        size += min(128, int(view.src_h)) * int(view.src_w) * 128
-                    count = min(_CORONAL_SLAB_SLICES, int(packet.task['slice_count']))
-                    if count > 1 and view.family == 'orthogonal' and physical_view_name(view) == 'coronal':
-                        size += int(self.volume.shape[0]) * int(self.volume.shape[1]) * count
+                    size = self._size(packet) + packet.build_workspace
                     limit = self.capacity_bytes if self.reclaim_target is None else self.reclaim_target
                     if self.bytes + size > limit:
                         break
@@ -630,6 +641,7 @@ class CpuInputPrefetch:
                     if self.bytes + size > limit:
                         break
                     self.pending.popleft()
+                    self.pending_build_bytes -= size
                     self.bytes += size
                     packet.charged_bytes = size
                     packet.building = True  # Credit survives the submit/adoption window.

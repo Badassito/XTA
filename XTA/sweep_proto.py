@@ -1,4 +1,4 @@
-"""Disjoint candidate bins for XTA's one-class CUDA retina decoder."""
+"""One-pass sibling ranks and disjoint candidate bins for one-class CUDA Retina."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -27,6 +27,71 @@ def _candidate_bins(head, cutoffs):
     return head.index_select(1, accepted.index_select(0, order)), offsets
 
 
+def _native_rank_crop(ordered, warp, shape, width):
+    """Gather all cutoffs once and copy only the loosest nonzero rectangle."""
+    import numpy as np
+    from .sweep_rank_encoding import rank_bounds
+
+    empty = np.empty((0, 0), dtype=np.uint8 if width == 1 else np.uint16)
+    if ordered is None:
+        return empty, empty.ravel(), empty.ravel(), (0, 0)
+    import torch
+    from .inference import _torch_warp_planes_to_native
+
+    size, matrix = warp
+    # The existing sampler converts to float32 before its nearest gather,
+    # which represents every possible code (0..356) exactly.
+    native, = _torch_warp_planes_to_native([ordered], matrix, size, *shape)
+    maxima = torch.cat((native.amax(dim=1), native.amax(dim=0))).cpu().numpy()
+    rows, columns = maxima[:shape[0]], maxima[shape[0]:]
+    y0, y1, x0, x1 = rank_bounds(rows, columns, 1)
+    if y1 <= y0:
+        return empty, rows, columns, (0, 0)
+    crop = native[y0:y1, x0:x1].to(ordered.dtype).cpu().numpy()
+    return crop, rows, columns, (y0, x0)
+
+
+def consume_sibling_ranks(sink, result_index, head, proto, image):
+    """Try a single exact decode. A decline never commits a partial frame."""
+    cutoffs = tuple(sink.cutoffs)
+    warp = getattr(sink, 'rank_warp', None)
+    if (len(cutoffs) <= 4 or warp is None or not getattr(head, 'is_cuda', False)
+            or head.ndim != 2 or proto.ndim != 3 or head.shape[0] != 5 + proto.shape[0]
+            or head.device != proto.device):
+        return False
+    import torch
+    from . import inference
+    from .sweep_rank_encoding import rank_encoding
+
+    if (head.dtype not in (torch.float16, torch.float32)
+            or proto.dtype not in (torch.float16, torch.float32)
+            or (sink.has_scores and not inference.gpu_flatten_conf_tracking_enabled())):
+        return False
+    encoding = rank_encoding(cutoffs, sink.has_scores)
+    from .sweep_rank_cuda import decode_ranked_retina, rank_kernels, supports_wide_codes
+
+    image_hw = tuple(map(int, image.shape[-2:]))
+    crop = inference._scale_masks_crop_slices_np(tuple(proto.shape[-2:]), image_hw)
+    try:
+        if encoding.width == 2 and not supports_wide_codes(head.device):
+            return False
+        compiled = rank_kernels(head.device.index)
+        if compiled is None:
+            return False
+        gates = _gates(cutoffs, head.device, os.getpid())
+        result = decode_ranked_retina(head, proto, image_hw, crop, gates, encoding, compiled)
+        if result is None:
+            sink.record_rank_decline()
+            return False
+        histogram, ordered = result
+        packet = _native_rank_crop(ordered, warp, sink.shape, encoding.width)
+    except (ImportError, torch.OutOfMemoryError):
+        return False
+    # Never retry a frame after any cutoff has reached the journal.
+    sink.consume_ranked(result_index, encoding, histogram, *packet)
+    return True
+
+
 def consume_sibling_bins(sink, result_index, head, proto, image):
     """Consume exact sibling masks while this frame's raw prototypes are still resident.
 
@@ -42,6 +107,8 @@ def consume_sibling_bins(sink, result_index, head, proto, image):
     if (len(cutoffs) <= 4 or not getattr(head, 'is_cuda', False)
             or head.ndim != 2 or proto.ndim != 3 or head.shape[0] != 5 + proto.shape[0]):
         return False
+    if consume_sibling_ranks(sink, result_index, head, proto, image):
+        return True
     import torch
 
     try:

@@ -177,6 +177,49 @@ class WorkerCutoffPlanes:
                                 ("active_bins",active_bins)):
                 self.counters[key] = self.counters.get(key,0) + int(amount)
 
+    @property
+    def rank_warp(self):
+        return self._warp
+
+    def record_rank_decline(self):
+        with self._lock:
+            self.counters['rank_dense_declines'] = self.counters.get('rank_dense_declines', 0) + 1
+
+    def consume_ranked(self, index, encoding, histogram, plane, rows, columns, origin):
+        """Emit one owned crop per changed cutoff, in the original descending order."""
+        from .sweep_rank_encoding import expand_rank_crop, rank_bounds
+
+        with self._lock:
+            key = 'rank_u8_frames' if encoding.width == 1 else 'rank_u16_frames'
+            self.counters[key] = self.counters.get(key, 0) + 1
+            self.counters['rank_crop_d2h_bytes'] = (
+                self.counters.get('rank_crop_d2h_bytes', 0) + plane.nbytes)
+        total = sum(histogram)
+        self.record_proto_work(total, sum(k*n for k, n in enumerate(histogram, 1)),
+                               sum(n > 0 for n in histogram))
+        self.record_detector_work(mask_decodes=int(total > 0))
+        previous = None
+        count = 0
+        try:
+            for level in reversed(range(len(histogram))):
+                if self.reason is not None:
+                    break
+                cutoff = self._siblings[level]
+                count += histogram[level]
+                if (not histogram[level] and previous is not None
+                        and self.consume_same_result(index, cutoff, previous)):
+                    previous = cutoff
+                    continue
+                bbox = rank_bounds(rows, columns, encoding.thresholds[level])
+                if bbox[0] == bbox[1]:
+                    self.consume_empty(index, cutoff, count, frames=int(self.device_counts and count > 0))
+                else:
+                    mask, scores = expand_rank_crop(plane, bbox, origin, encoding, level)
+                    self._write(cutoff, index, mask, scores, bbox, count, 1, allow_alias=True)
+                previous = cutoff
+        except (OSError, MemoryError, ValueError, RuntimeError) as error:
+            self.handle_error(error)
+
     def _record_floor(self, index, count, frames):
         """The scalar owner publishes this mask; retain its real counts without copying pixels."""
         with self._lock:

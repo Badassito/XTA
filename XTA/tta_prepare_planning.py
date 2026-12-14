@@ -11,9 +11,47 @@ import os
 from typing import Dict
 
 from .config import GIB
+from .geometry import is_spherical_view
 from .interpolation import _view_uses_interpolation
 
 PARENT_CONFIDENCE_CAPTURE_WORKSPACE_BYTES = 256 * 1024**2
+
+
+def _spherical_detector_preparation_order(parent_tasks, *, startup_window):
+    """Spread a trailing burst of Spherical publications across the sweep producer."""
+    original = tuple(parent_tasks)
+    if len({task['model_name'] for task in parent_tasks.values()}) != 1 or any(
+            not task.get('sweep_fanout_eligible') or task.get('bounded_parent_admission')
+            or task.get('augmentation_pass_tasks') for task in parent_tasks.values()):
+        return original
+    first_spherical = next(
+        (index for index, task in enumerate(parent_tasks.values()) if is_spherical_view(task['view'])),
+        len(original),
+    )
+    if first_spherical <= startup_window or first_spherical == len(original):
+        return original
+    spherical = original[first_spherical:]
+    if any(not is_spherical_view(parent_tasks[parent_id]['view'])
+           or parent_tasks[parent_id]['result_mode'] == 'd1_owner' for parent_id in spherical):
+        return original
+
+    ordinary = original[startup_window:first_spherical]
+    ordinary_frames = [parent_tasks[parent_id]['view'].num_slices for parent_id in ordinary]
+    total_frames = sum(ordinary_frames)
+    if total_frames <= 0:
+        return original
+    ordered = list(original[:startup_window])
+    frames_seen = spherical_planned = 0
+    for parent_id, nframes in zip(ordinary, ordinary_frames):
+        ordered.append(parent_id)
+        frames_seen += nframes
+        # Bound each advance and preserve both families' original relative order.
+        target = frames_seen * len(spherical) // total_frames
+        stop = min(spherical_planned + 4, target)
+        ordered.extend(spherical[spherical_planned:stop])
+        spherical_planned = stop
+    ordered.extend(spherical[spherical_planned:])
+    return tuple(ordered)
 
 
 def _parent_confidence_capture_plan(shape, workers, *, enabled, source_projection=False):

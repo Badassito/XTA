@@ -266,7 +266,7 @@ _ADJACENCY_INITIAL_CAPACITY = 1024
 _ADJACENCY_MAX_CAPACITY = 262144
 
 
-def _numba_adjacency_scan_kernel(
+def _native_adjacency_scan_kernel(
     prev, curr, offsets, prev_offset, curr_offset, table, used, position, neighbor, last_code,
 ):
     return kernels.topology_adjacency_scan(
@@ -274,15 +274,15 @@ def _numba_adjacency_scan_kernel(
     )
 
 
-def _numba_adjacency_rehash_kernel(source, destination):
+def _native_adjacency_rehash_kernel(source, destination):
     return kernels.topology_adjacency_rehash(source, destination)
 
 
-def _numba_adjacency_extract_kernel(table, count):
+def _native_adjacency_extract_kernel(table, count):
     return kernels.topology_adjacency_extract(table, count)
 
 
-def _numba_merge_sorted_pair_codes_kernel(a, b):
+def _native_merge_sorted_pair_codes_kernel(a, b):
     return kernels.topology_adjacency_merge(a, b)
 
 
@@ -357,20 +357,20 @@ def _compiled_adjacent_gid_pair_codes(
     merged = np.empty(0, dtype=np.uint64)
     total = int(prev_gid.size)
     while position < total:
-        used, position, neighbor, last_code = _numba_adjacency_scan_kernel(
+        used, position, neighbor, last_code = _native_adjacency_scan_kernel(
             prev_gid, curr_gid, offsets,
             int(prev_offset), int(curr_offset),
             table, used, position, neighbor, last_code,
         )
         if position < total and len(table) < maximum:
             enlarged = np.zeros(min(maximum, len(table) * 2), dtype=np.uint64)
-            _numba_adjacency_rehash_kernel(table, enlarged)
+            _native_adjacency_rehash_kernel(table, enlarged)
             table = enlarged
             del enlarged
             continue
-        batch = _numba_adjacency_extract_kernel(table, used)
+        batch = _native_adjacency_extract_kernel(table, used)
         batch.sort(kind='quicksort')
-        merged = _numba_merge_sorted_pair_codes_kernel(merged, batch)
+        merged = _native_merge_sorted_pair_codes_kernel(merged, batch)
         del batch
         if position >= total:
             break
@@ -537,19 +537,19 @@ def fill_3d_voids_inplace_streaming(
         del bg_gid_store
 
 
-def _numba_compact_relabel_kernel(labels, lut_flat, lut_offsets, bboxes, counts):
+def _native_compact_relabel_kernel(labels, lut_flat, lut_offsets, bboxes, counts):
     workers = min(max(1, labels.shape[0]), _cpu_count())
     return kernels.topology_compact_relabel(labels, lut_flat, lut_offsets, bboxes, counts, workers)
 
 
-def _numba_keep_lut_apply_kernel(labels, keep_flat, lut_offsets, bboxes, apply_slice, mask_out):
+def _native_keep_lut_apply_kernel(labels, keep_flat, lut_offsets, bboxes, apply_slice, mask_out):
     workers = min(max(1, mask_out.shape[0]), _cpu_count())
     return kernels.topology_keep_lut_apply(
         labels, keep_flat, lut_offsets, bboxes, apply_slice, mask_out, workers,
     )
 
 
-def _numba_sparse_keep_lut_apply_kernel(
+def _native_sparse_keep_lut_apply_kernel(
     labels_flat, label_offsets, keep_flat, lut_offsets, bboxes, apply_slice, mask_out,
 ):
     """Keep-largest apply directly from the packed per-slice label arena."""
@@ -2402,7 +2402,7 @@ def _label_foreground_volume_streaming_impl(
 
     print('3D topology: compact relabel via native CPU kernel')
     try:
-        _numba_compact_relabel_kernel(
+        _native_compact_relabel_kernel(
             np.asarray(labels_store),
             lut_flat,
             lut_offsets,

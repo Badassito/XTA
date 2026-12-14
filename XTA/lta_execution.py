@@ -144,8 +144,8 @@ def _preflight_lta_storage(
         dynamic_side = min(int(1008 * float(plan.dynamic_crop_settings.get("max_scale", 3.0))),
                            int(view_plan.frame_height), int(view_plan.frame_width))
         largest_worker_union = min(int(view_plan.frame_count), LTA_SESSION_FRAMES) * dynamic_side ** 2
-    # Each completed dense union is reduced and removed before its worker slot is
-    # reused; only compact manifests wait for ordered logical commits.
+    # This funds the ordinary dispatch slots. An optional frontier refill can
+    # retain one additional measured result against surplus scratch below.
     worker_union_reserve = len(plan.device_ids) * plan.workers_per_gpu * largest_worker_union
     directional_reserve = directional_overlap_frames * view_plan.frame_height * ((view_plan.frame_width + 7) // 8)
     checkpoint_count = (
@@ -200,6 +200,10 @@ def _preflight_lta_storage(
         scratch_reservation = reservation("scratch", scratch_probe, scratch_free, scratch_estimated)
         output_reservation = reservation("output", output_probe, output_free, public_nrrd_reserve)
         reservations = [scratch_reservation, output_reservation]
+    frontier_credit = 0
+    if plan.crop_backend != "dynamic":
+        surplus = scratch_reservation["free_bytes_at_preflight"] - scratch_reservation["required_bytes_with_headroom"]
+        frontier_credit = min(64 * 1024 ** 2, surplus)
     return {
         "scratch_root": str(plan.temp_root),
         "output_root": str(plan.output_root),
@@ -222,7 +226,8 @@ def _preflight_lta_storage(
             "compressed_public_nrrd_upper_bound": int(public_nrrd_reserve),
             "headroom": scratch_reservation["headroom"],
         },
-        "maximum_uncommitted_worker_unions": len(plan.device_ids) * plan.workers_per_gpu,
+        "frontier_reduction_credit_bytes": frontier_credit,
+        "maximum_uncommitted_worker_unions": len(plan.device_ids) * plan.workers_per_gpu + int(frontier_credit > 0),
         "postprocessing_checkpoint_count": checkpoint_count,
         "output_nrrd_count_including_final": output_nrrd_count,
         "compressed_postprocessing_checkpoints_included": True,
@@ -1591,6 +1596,7 @@ def _continue_canonical_frontier(execution, settled):
         max_relay_generations=execution.scheduler.max_relay_generation,
         device_ids=execution.scheduler.device_ids,
         workers_per_device=execution.scheduler.workers_per_device,
+        reduction_credit_bytes=execution.frontier_reduction_credit_bytes,
         handoff=execution.handoff,
     )
     settled.admission_audit["policy"] = "canonical_temporal_frontier/1"
@@ -1609,6 +1615,7 @@ def _drive_workers_to_fixed_point(
     conf: float,
     empty_frame_limit: int | None,
     worker_task_timeout: float,
+    frontier_reduction_credit_bytes: int = 0,
     trace: object | None = None,
     enable_2D_hole_fill: bool = False,
     handoff=None,
@@ -1622,6 +1629,7 @@ def _drive_workers_to_fixed_point(
             view_union=view_union, temp_root=temp_root, conf=conf,
             empty_frame_limit=empty_frame_limit, worker_task_timeout=worker_task_timeout,
             trace=trace, enable_2D_hole_fill=enable_2D_hole_fill, handoff=handoff,
+            frontier_reduction_credit_bytes=frontier_reduction_credit_bytes,
         ),
         initial=initial, continue_relays=_continue_canonical_frontier,
         admission_policy="canonical_temporal_frontier/1",
@@ -1882,22 +1890,26 @@ def execute_lta_plan(
                     anchor_domains=domains,
                 )
             planning["chain_count"] = len(initial)
-            if not dynamic_crops:
-                initial = _plan_window_tasks(initial)
-                initial = tuple(_PlannedChain(task.work, {**task.payload, "worker_trace_root": str(trace_dir)}) for task in initial)
-            planning["window_count"] = len(initial)
         authoritative_seed_audit = _authoritative_seed_audit(seed_inventory)
         handoff.bind_seed_inventory(seed_inventory)
         del seed_inventory
+
+        def prepare_tiled_graph():
+            nonlocal initial, scheduler
+            with trace.phase("expand_seed_window_graph") as expansion:
+                windows = _plan_window_tasks(initial)
+                initial = tuple(_PlannedChain(task.work, {**task.payload, "worker_trace_root": str(trace_dir)})
+                                for task in windows)
+                scheduler = LtaViewAffinityScheduler(
+                    (chain.work for chain in initial), plan.device_ids, helper_queue_order="head",
+                    max_relay_generation=_relay_generation_bound(view_plan),
+                    workers_per_device=plan.workers_per_gpu)
+                expansion["window_count"] = len(initial)
+
         if dynamic_crops:
             scheduler = DynamicViewCompletion(initial[0].work.view, plan.device_ids)
             authoritative_seed_audit = {**authoritative_seed_audit,
                 "policy": "complete native masks in deterministic object-following crops"}
-        else:
-            scheduler = LtaViewAffinityScheduler(
-                (chain.work for chain in initial), plan.device_ids, helper_queue_order="head",
-                max_relay_generation=_relay_generation_bound(view_plan),
-                workers_per_device=plan.workers_per_gpu)
         with trace.phase("worker_pool_startup", devices=list(plan.device_ids)):
             pool = LtaWorkerPool(
                 plan.device_ids,
@@ -1913,6 +1925,7 @@ def execute_lta_plan(
                     },
                 ),
                 startup_timeout=float(worker_startup_timeout),
+                prepare_during_startup=None if dynamic_crops else prepare_tiled_graph,
                 **({"workers_per_device": plan.workers_per_gpu} if plan.workers_per_gpu > 1 else {}),
             )
         worker_error: BaseException | None = None
@@ -1926,6 +1939,7 @@ def execute_lta_plan(
                     handoff=handoff)
             else:
                 relay_generation, worker_pids, execution_schedule, worker_audit = _drive_workers_to_fixed_point(
+                    frontier_reduction_credit_bytes=storage_preflight["frontier_reduction_credit_bytes"],
                     enable_2D_hole_fill=plan.enable_2D_hole_fill,
                     scheduler=scheduler,
                     pool=pool,
@@ -2266,7 +2280,7 @@ def execute_lta_plan(
                         "status": "settled",
                         "policy": "sealed_predecessor_critical_path" if dynamic_crops else "physical_view_affinity_with_bounded_head_assist",
                         "helper_queue_order": scheduler.helper_queue_order,
-                        "maximum_uncommitted_worker_unions": len(plan.device_ids) * plan.workers_per_gpu,
+                        "maximum_uncommitted_worker_unions": storage_preflight["maximum_uncommitted_worker_unions"],
                         "workers_per_gpu": plan.workers_per_gpu,
                         "dense_union_reduction_order": "completion",
                         "logical_commit_order": "canonical_work_identity" if dynamic_crops else "plan",

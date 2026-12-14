@@ -97,8 +97,8 @@ struct DenseSource {
     const Buffer& source;
     Size first;
 
-    DenseRow row(Size z, Size y) const noexcept {
-        return {source.ptr(first + z, y, 0), source.stride(2)};
+    DenseRow row(Size z, Size y, Size x = 0) const noexcept {
+        return {source.ptr(first + z, y, x), source.stride(2)};
     }
 };
 
@@ -106,8 +106,8 @@ struct BitsetSource {
     const Buffer& words;
     Size height, width, first_bit;
 
-    BitsetRow row(Size z, Size y) const noexcept {
-        return {words.data(), first_bit + (z * height + y) * width};
+    BitsetRow row(Size z, Size y, Size x = 0) const noexcept {
+        return {words.data(), first_bit + (z * height + y) * width + x};
     }
 };
 
@@ -356,8 +356,13 @@ void pack_row(const Row& row, Size first, Size stop, std::uint8_t* out,
     }
 }
 
+struct Crop {
+    Size y0, y1, x0, x1;
+};
+
 template<bool FullFields, class Source>
-PyObject* scan(const Source& source, Size height, Size width, Size count, Size output_first = 0) {
+PyObject* scan(const Source& source, Size height, Size width, Size count, Size output_first = 0,
+               const std::vector<Crop>& support = {}) {
     if (output_first < 0) value_error("Negative packed destination slice");
     if (count) checked_add(output_first, count - 1);
     constexpr int box_column = FullFields ? 1 : 0;
@@ -368,15 +373,16 @@ PyObject* scan(const Source& source, Size height, Size width, Size count, Size o
     {
         GilRelease unlocked;
         for (Size z = 0; z < count; ++z) {
+            const Crop window = support.empty() ? Crop{0, height, 0, width} : support[z];
             Size top = height, bottom = 0, left = width, right = 0, foreground = 0;
-            for (Size y = 0; y < height; ++y) {
-                const auto row = scan_row(source.row(z, y), width, tier);
+            for (Size y = window.y0; y < window.y1; ++y) {
+                const auto row = scan_row(source.row(z, y, window.x0), window.x1 - window.x0, tier);
                 if (row.count) {
                     foreground += row.count;
                     top = std::min(top, y);
                     bottom = y + 1;
-                    left = std::min(left, row.first);
-                    right = std::max(right, row.stop);
+                    left = std::min(left, window.x0 + row.first);
+                    right = std::max(right, window.x0 + row.stop);
                 }
             }
             if (foreground) {
@@ -400,10 +406,6 @@ PyObject* scan(const Source& source, Size height, Size width, Size count, Size o
     if constexpr (FullFields) return Py_BuildValue("On", result.get(), payload_size);
     return result.release();
 }
-
-struct Crop {
-    Size y0, y1, x0, x1;
-};
 
 template<class Source>
 PyObject* encode(const Source& source, Size height, Size width, const Buffer& metadata,
@@ -454,15 +456,45 @@ template<bool FullFields>
 PyObject* dense_metadata(PyObject*, PyObject* args) {
     return protect([&]() -> PyObject* {
         PyObject* volume;
+        PyObject* support_arg = Py_None;
         Size first, count, output_first = 0;
         if constexpr (FullFields) {
-            if (!PyArg_ParseTuple(args, "Onnn", &volume, &first, &count, &output_first)) return nullptr;
+            if (!PyArg_ParseTuple(args, "Onnn|O", &volume, &first, &count, &output_first, &support_arg))
+                return nullptr;
         } else {
             if (!PyArg_ParseTuple(args, "Onn", &volume, &first, &count)) return nullptr;
         }
         Buffer source(volume, "source", 3);
         check_dense(source, first, count);
-        return scan<FullFields>(DenseSource{source, first}, source.shape(1), source.shape(2), count, output_first);
+        const Size height = source.shape(1), width = source.shape(2);
+        std::vector<Crop> support;
+        if (support_arg != Py_None) {
+            const Buffer table(support_arg, "certified terminal mask support", 2);
+            table.require<std::int64_t>();
+            if (table.shape(0) != count || table.shape(1) != 4)
+                value_error("Certified terminal mask support must have one box per source plane");
+            // Snapshot coordinates before releasing the GIL. The caller proves
+            // that no foreground exists outside these bounds. Unproved planes
+            // use four -1 values and retain full discovery.
+            support.reserve(count);
+            for (Size z = 0; z < count; ++z) {
+                const auto y0 = table.load<std::int64_t>(z, 0);
+                const auto y1 = table.load<std::int64_t>(z, 1);
+                const auto x0 = table.load<std::int64_t>(z, 2);
+                const auto x1 = table.load<std::int64_t>(z, 3);
+                if (y0 == -1 && y1 == -1 && x0 == -1 && x1 == -1) {
+                    support.push_back({0, height, 0, width});
+                } else if (y0 == 0 && y1 == 0 && x0 == 0 && x1 == 0) {
+                    support.push_back({0, 0, 0, 0});
+                } else {
+                    if (y0 < 0 || y0 >= y1 || y1 > height || x0 < 0 || x0 >= x1 || x1 > width)
+                        value_error("Certified terminal mask support is outside its source plane");
+                    support.push_back({static_cast<Size>(y0), static_cast<Size>(y1),
+                                       static_cast<Size>(x0), static_cast<Size>(x1)});
+                }
+            }
+        }
+        return scan<FullFields>(DenseSource{source, first}, height, width, count, output_first, support);
     });
 }
 

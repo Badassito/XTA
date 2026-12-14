@@ -37,6 +37,8 @@ def test_default_limits_bound_submissions_independently_of_large_ram_grant(reque
     owner, executor = prefetch(request, descriptors(160))
     state = owner.snapshot()
     assert state['max_builders'] == 4 and state['max_packets'] == 8
+    # Eight 12x12 payload slots and four concurrent transverse renderers.
+    assert state['maximum_bytes'] == 8 * 144 + 4 * (90 + 144 + 44 * 7)
     assert len(executor.jobs) == state['building_packets'] == state['charged_packets'] == 4
     assert state['pending_packets'] == 156
     assert [args[0].task['task_id'] for _, _, args in executor.jobs] == list(range(4))

@@ -21,6 +21,7 @@ from dataclasses import (
 )
 from pathlib import Path
 from typing import (
+    BinaryIO,
     Callable,
     Dict,
     Iterable,
@@ -4079,8 +4080,10 @@ class RawBBoxMaskStore:
                 # reference lets the mapping close when that final exported view disappears.
                 pass
 
-    def read_encoded_slice_crop(self, idx: int) -> Optional[Tuple[int, int, int, int, np.ndarray]]:
-        """Read a validated crop in its stored layout, borrowing the payload until close."""
+    def read_encoded_slice_crop(
+        self, idx: int, *, payload_stream: Optional[BinaryIO] = None,
+    ) -> Optional[Tuple[int, int, int, int, np.ndarray]]:
+        """Borrow the stored crop, or take an immutable snapshot from a caller-owned chunks.bin stream."""
         idx_i = int(idx)
         z_dim, h, w = self.shape
         if idx_i < 0 or idx_i >= int(z_dim):
@@ -4099,18 +4102,6 @@ class RawBBoxMaskStore:
         if payload_size <= 0 or payload_nbytes <= 0:
             raise ValueError(f'{self.root}: nonempty slice {idx_i} has empty payload metadata')
 
-        start = int(rec['offset'])
-        stop = start + int(payload_size)
-        if self._chunks_bytes is not None:
-            payload: object = memoryview(self._chunks_bytes)[start:stop]
-        elif self._chunks_mmap is not None:
-            payload = memoryview(self._chunks_mmap)[start:stop]
-        else:
-            with self.chunks_path.open('rb') as fh:
-                fh.seek(start)
-                payload = fh.read(int(payload_size))
-        if len(payload) != payload_size:  # type: ignore[arg-type]
-            raise IOError(f'{self.root}: short read for slice {idx_i}: {len(payload)} != {payload_size}')  # type: ignore[arg-type]
         crop_h = int(y1 - y0)
         crop_w = int(x1 - x0)
         expected = int(crop_h * crop_w)
@@ -4125,6 +4116,21 @@ class RawBBoxMaskStore:
             layout = 'packed' if self._packbits_payload else 'raw'
             raise ValueError(f'{self.root}: {layout} payload byte count mismatch at slice {idx_i}: '
                              f'{payload_size} != {encoded_expected}')
+        start = int(rec['offset'])
+        stop = start + payload_size
+        if payload_stream is not None:
+            payload_stream.seek(start)
+            payload = bytes(payload_stream.read(payload_size))
+        elif self._chunks_bytes is not None:
+            payload = memoryview(self._chunks_bytes)[start:stop]
+        elif self._chunks_mmap is not None:
+            payload = memoryview(self._chunks_mmap)[start:stop]
+        else:
+            with self.chunks_path.open('rb') as fh:
+                fh.seek(start)
+                payload = fh.read(payload_size)
+        if len(payload) != payload_size:
+            raise IOError(f'{self.root}: short read for slice {idx_i}: {len(payload)} != {payload_size}')
         return y0, x0, y1, x1, np.frombuffer(payload, dtype=np.uint8).reshape(crop_h, encoded_width)
 
     def decode_slice_crop(

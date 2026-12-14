@@ -6,12 +6,14 @@ from contextlib import nullcontext
 from dataclasses import replace
 import json
 import importlib.util
+import io
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -222,6 +224,105 @@ class PtaBinaryTests(unittest.TestCase):
             pta_binary.write_candidate_binary_videos(
                 self.root, [candidate()], split_active=False, fps=1.0, expected_count=1,
             )
+
+    def test_slow_writers_obey_mask_and_ffmpeg_thread_budgets_and_keep_manifest_order(self):
+        cands = [candidate(output_tag=tag) for tag in ("C", "B", "A")]
+        for cand in cands:
+            pta_binary.write_binary_mask(
+                pta_binary.candidate_binary_output_path(self.root, cand, split_active=False), self.mask)
+        for headroom, expected_peak in ((1, 1), (1 << 20, 2)):
+            lock = threading.Lock()
+            second_started = threading.Event()
+            active = 0
+            peak = 0
+            threads = []
+            def open_writer(stage, **kwargs):
+                nonlocal active, peak
+                with lock:
+                    threads.append(kwargs["encoder_threads"])
+                    active += 1
+                    peak = max(peak, active)
+                    if active == 2:
+                        second_started.set()
+                if expected_peak == 2 and "_A_Binary" in stage.name:
+                    self.assertTrue(second_started.wait(5), "second encoder did not overlap first")
+                return SimpleNamespace(path=stage, stdin=io.BytesIO())
+            def close_writer(writer):
+                nonlocal active
+                self.assertEqual(writer.stdin.getvalue(), (self.mask * 255).tobytes())
+                writer.path.write_bytes(writer.stdin.getvalue())
+                with lock:
+                    active -= 1
+            with self.subTest(headroom=headroom), mock.patch.dict(os.environ, {"YOLO_TTA_FFV1_THREADS": "5"}), \
+                    mock.patch("XTA.publication_memory.publication_ram_headroom", return_value=headroom), \
+                    mock.patch("XTA.media.ffmpeg_ffv1_gray_writer", open_writer), \
+                    mock.patch("XTA.media.close_ffmpeg_writer", close_writer):
+                records = pta_binary.write_candidate_binary_videos(
+                    self.root, cands, split_active=False, fps=1, expected_count=3, encoder_thread_budget=8,
+                )
+                self.assertEqual(peak, expected_peak)
+                self.assertLessEqual(peak * max(threads), 5)
+                self.assertEqual(active, 0)
+                self.assertEqual([Path(r["video"]).name for r in records],
+                                 [f"sample_{tag}_Binary.mkv" for tag in ("A", "B", "C")])
+
+    def test_late_sequence_failure_settles_writer_and_preserves_completed_pair_and_masks(self):
+        cands = [candidate(output_tag=tag) for tag in ("A", "B")]
+        masks = [pta_binary.candidate_binary_output_path(self.root, c, split_active=False) for c in cands]
+        for path in masks:
+            pta_binary.write_binary_mask(path, self.mask)
+        published = threading.Event()
+        closed = []
+        real_replace = os.replace
+        def record_publication(stage, path):
+            real_replace(stage, path)
+            if path.name == "sample_A_Binary.json":
+                published.set()
+        def close_writer(writer):
+            closed.append(writer.path)
+            if "_B_Binary" in writer.path.name:
+                self.assertTrue(published.wait(5))
+                raise RuntimeError("late encoder failure")
+            writer.path.write_bytes(writer.stdin.getvalue())
+        with mock.patch.object(pta_binary.os, "replace", record_publication), \
+                mock.patch("XTA.publication_memory.publication_ram_headroom", return_value=1 << 20), \
+                mock.patch("XTA.media.ffmpeg_ffv1_gray_writer",
+                           side_effect=lambda path, **_: SimpleNamespace(path=path, stdin=io.BytesIO())), \
+                mock.patch("XTA.media.close_ffmpeg_writer", close_writer), \
+                self.assertRaisesRegex(RuntimeError, "late encoder failure"):
+            pta_binary.write_candidate_binary_videos(
+                self.root, cands, split_active=False, fps=1, expected_count=2, encoder_thread_budget=2)
+        self.assertEqual(len(closed), 2)
+        self.assertEqual(sorted(p.name for p in (self.root / "binary_videos").iterdir()),
+                         ["sample_A_Binary.json", "sample_A_Binary.mkv"])
+        for path in masks:
+            self.assert_mask(path, self.mask)
+
+    def test_sequence_rename_failure_restores_prior_pair_or_removes_new_video(self):
+        cand = candidate()
+        mask_path = pta_binary.candidate_binary_output_path(self.root, cand, split_active=False)
+        pta_binary.write_binary_mask(mask_path, self.mask)
+        directory = self.root / "binary_videos"
+        directory.mkdir()
+        video = directory / "sample_Transverse_Binary.mkv"
+        sequence = video.with_suffix(".json")
+        for previous in (False, True):
+            if previous:
+                video.write_bytes(b"previous video")
+                sequence.write_text("previous sequence")
+            with self.subTest(previous=previous), \
+                    mock.patch("XTA.media.ffmpeg_ffv1_gray_writer",
+                               side_effect=lambda path, **_: SimpleNamespace(path=path, stdin=io.BytesIO())), \
+                    mock.patch("XTA.media.close_ffmpeg_writer", side_effect=lambda w: w.path.write_bytes(b"new video")), \
+                    mock.patch("XTA.json_publication._replace_published_json", side_effect=OSError("sequence rename")), \
+                    self.assertRaisesRegex(OSError, "sequence rename"):
+                pta_binary.write_candidate_binary_videos(self.root, [cand], split_active=False, fps=1,
+                                                         expected_count=1, encoder_thread_budget=1)
+            self.assertEqual(set(directory.iterdir()), {video, sequence} if previous else set())
+            if previous:
+                self.assertEqual(video.read_bytes(), b"previous video")
+                self.assertEqual(sequence.read_text(), "previous sequence")
+            self.assert_mask(mask_path, self.mask)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for end-to-end publication")
     def test_cpu_spawn_run_preserves_augmented_masks_across_split_tiles_and_filtering(self):

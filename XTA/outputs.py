@@ -3184,7 +3184,7 @@ class NrrdLayerSink:
         self._review_sources_dir: Optional[Path] = None
         self._review_temp = None
         self._published_paths: Dict[str, Dict[str, Path]] = {}
-        self._staged_archives: List[str] = []
+        self._review_seals: Dict[str, str] = {}
         self._review_source_record: Dict[str, object] = {'confidence_threshold_exact': self.cutoff}
         if source_path is not None:
             source_file = Path(source_path)
@@ -3281,7 +3281,10 @@ class NrrdLayerSink:
         return {grid: dict(paths) for grid, paths in self._published_paths.items()}
 
     def staged_review_grids(self):
-        return tuple(self._staged_archives)
+        return tuple(self._review_seals)
+
+    def staged_review_seals(self):
+        return dict(self._review_seals)
 
     def set_review_source(self, source_record, *, axial_crop=None):
         if source_record is not None:
@@ -3307,8 +3310,9 @@ class NrrdLayerSink:
     def _write_review_archives(self, native, mirrors):
         if not self.has_review_archives:
             return
-        from .review_archive import write_review_archive
-        from .review_layer_sources import review_layers
+        from .native_review_store import _DEFAULT_CHUNK
+        from .review_archive import _metadata, write_review_archive
+        from .review_layer_sources import review_layers, write_review_contribution
 
         grid_specs = []
         if 'xtareview' in self.full_quality_formats:
@@ -3320,16 +3324,20 @@ class NrrdLayerSink:
                                    tuple(spec.output_shape_t_y_x), mirrors.get(token, ())))
         try:
             for grid, public_dir, shape, entries in grid_specs:
-                if self._review_stage:
-                    path = Path(self._review_stage) / f'conf_{self.cutoff_cent:03d}' / f'{grid}.xtareview'
-                else:
-                    path = public_dir / f'{self.stem}.xtareview'
                 header = nrrd_slicer_header(shape)
                 geometry = dict(space=header['space'], directions_xyz=header['space directions'].tolist(),
                                 origin_xyz=header['space origin'].tolist())
                 review_id = self.run_id or self.stem
-                layers = review_layers(entries, [self._review_layer_path(grid, row['filename']) for row in entries],
-                                       shape, self.cutoff_cent, review_id, grid)
+                paths = [self._review_layer_path(grid, row['filename']) for row in entries]
+                if self._review_stage:
+                    path = Path(self._review_stage) / f'conf_{self.cutoff_cent:03d}' / f'{grid}.contribution.json'
+                    metadata = _metadata(review_id, grid, shape, self.output_shape, geometry, (self.cutoff_cent,),
+                                         None, _DEFAULT_CHUNK, self._review_source_record, self._review_axial_crop)
+                    self._review_seals[grid] = write_review_contribution(path, entries=entries, paths=paths,
+                                                                         metadata=metadata)
+                    continue
+                path = public_dir / f'{self.stem}.xtareview'
+                layers = review_layers(entries, paths, shape, self.cutoff_cent, review_id, grid)
                 try:
                     write_review_archive(path, review_id=review_id, grid_id=grid, shape_tyx=shape,
                                          native_shape_tyx=self.output_shape, geometry=geometry,
@@ -3337,10 +3345,7 @@ class NrrdLayerSink:
                                          source_record=self._review_source_record, axial_crop=self._review_axial_crop)
                 finally:
                     layers.close()
-                if self._review_stage:
-                    self._staged_archives.append(grid)
-                else:
-                    self._published_paths.setdefault(grid, {})['xtareview'] = path
+                self._published_paths.setdefault(grid, {})['xtareview'] = path
         finally:
             if self._review_temp is not None:
                 self._review_temp.cleanup()

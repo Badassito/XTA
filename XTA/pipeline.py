@@ -118,7 +118,6 @@ from .runtime import (
     gpu_worker_max_lease_slices,
     gpu_worker_min_lease_slices,
     hybrid_cpu_affinity_overlap_enabled,
-    hybrid_cpu_reserved_view_count,
     initialize_runtime_observability,
     interpolation_process_backend_enabled,
     interpolation_process_cv2_threads,
@@ -1874,6 +1873,22 @@ def _main_impl() -> None:
     azimuthal_texture_required = any(is_azimuthal_view(view) for view in physical_views)
     cartesian_views = orthogonal_views_only(physical_views)
     inference_views = list(views)
+    packed_sweep_union_ref = None
+    if sweep_view_publication is not None:
+        packed_handoff_eligible = False
+        if os.environ.get('XTA_YOLO_SWEEP_PACKED_HANDOFF') == '1':
+            from .sweep_packed_handoff import stock_additive_union
+            # Never separate an alternate-grid component from its original
+            # physical group's combine-before-restore boundary.
+            packed_handoff_eligible = (
+                len(model_paths) == 1
+                and not policy_settings.enabled
+                and all(int(view.augmentation_pass) == 0 for view in inference_views)
+                and len({physical_view_name(view) for view in inference_views}) == len(inference_views)
+                and stock_additive_union(reconciliation_settings, reconciliation_policy)
+            )
+        sweep_view_publication.configure_packed_handoff(packed_handoff_eligible)
+        packed_sweep_union_ref = sweep_view_publication.packed_union_ref
     fanout_artifacts = tta_artifact_identities
     if temporal_only_resize and fanout_artifacts is not None:
         fanout_artifacts = {**fanout_artifacts, 'gray8_t_resize_semantics': source_resize_semantics}
@@ -2463,6 +2478,7 @@ def _main_impl() -> None:
     # full-view canvases still need the same inference/postprocess lifetime cap.
     bounded_policy_parent_keys: set[Tuple[str, str]] = set()
     projected_parent_output_memory = {}
+    publication_grants = None
 
     _default_inference_view_limit = max(2, min(4, max(1, int(gpu_device_count))))
     direct_union_inference_view_limit = max(
@@ -2585,11 +2601,6 @@ def _main_impl() -> None:
     d1_view_shadow_path_by_parent = scheduler_state.d1_view_shadow_path_by_parent
     hybrid_view_mode_by_parent = scheduler_state.hybrid_view_mode_by_parent
     fullframe_task_ids_by_parent = scheduler_state.fullframe_task_ids_by_parent
-    hybrid_cpu_reserved_parents = scheduler_state.hybrid_cpu_reserved_parents
-    hybrid_cpu_reserved_parent_set = scheduler_state.hybrid_cpu_reserved_parent_set
-    hybrid_cpu_reservation_rank_by_parent = (
-        scheduler_state.hybrid_cpu_reservation_rank_by_parent
-    )
     gpu_worker_cpu_assist_completed_task_ids = (
         scheduler_state.gpu_worker_cpu_assist_completed_task_ids
     )
@@ -3184,18 +3195,19 @@ def _main_impl() -> None:
         hole_fill_done_on_device = bool(
             int(view_device_hole_filled_slices.get(key, 0)) >= int(view.num_slices)
         )
-        # hand the aggregated device-union slice metadata to the view prepare
-        # (None when any task lacked it — consumers fall back to scanning).
+        # Whole-view consumers require complete hints. The packed parent can
+        # still use proved individual slices and scan every unproved slice.
         slice_meta_holder = view_slice_meta.pop(key, None)
-        if slice_meta_holder is not None and not bool(slice_meta_holder.get('valid', False)):
+        if (slice_meta_holder is not None and not slice_meta_holder.get('valid', False)
+                and 'terminal_packing_support' not in slice_meta_holder):
             slice_meta_holder = None
         if (sam_parent_staging is not None and (interpolation_settings.extrapolation_enabled
                 or interpolation_settings.backend == 'sam'
                 and _view_uses_interpolation(view, int(args.interpolation_distance)))):
             # Valid detector metadata avoids loading predictors for an empty
             # run. Missing metadata stays conservative without scanning pixels.
-            active_slices = None if slice_meta_holder is None else np.asarray(
-                slice_meta_holder.get('slice_any', ()), dtype=bool)
+            active_slices = (np.asarray(slice_meta_holder.get('slice_any', ()), dtype=bool)
+                if slice_meta_holder is not None and slice_meta_holder.get('valid', False) else None)
             sam_cpu_futures['runtime_needed'] |= (active_slices is None
                 or active_slices.shape != (int(view.num_slices),) or bool(active_slices.any()))
         processing_bytes = int(array_nbytes(processing_shape, np.uint8))
@@ -3221,6 +3233,10 @@ def _main_impl() -> None:
             cleanup_is_simple=(angle_variant_streaming_cleanup_active or
                 float(args.min_conf) <= 0. and float(args.min_radius) <= 0.))
 
+        if packed_source_eligible and publication_grants is not None:
+            recovered = publication_grants.claim(key)
+            if recovered is not None:
+                projected_parent_output_memory[key] = recovered
         task = AdmittedViewPrepare(
             admission=parent_transient_admission,
             backing_lease=direct_union_backing_leases.get(key),
@@ -3431,10 +3447,15 @@ def _main_impl() -> None:
             for key, group in pending:
                 physical_view_union_submitted.remove(key)
                 _submit_physical_view_union_reduction(key, physical_volume=None, layer_refs=group)
+            _submit_packed_sweep_union()
             return
-        if not adopted_union_layers:
+        groups = tuple(adopted_union_layers.values())
+        if packed_sweep_union_ref is not None:
+            groups += ((packed_sweep_union_ref,),)
+            runtime_telemetry().gauge('sweep.packed_handoff.consumed', True)
+        if not groups:
             return
-        refs = tuple(ref for group in adopted_union_layers.values() for ref in group)
+        layer_count = sum(len(group) for group in groups)
         destination = _allocate_streaming_final_union()
         try:
             union_workers = preprojected_union_workers(
@@ -3444,10 +3465,10 @@ def _main_impl() -> None:
             runtime_telemetry().gauge('tta.preprojected_union.workers', union_workers)
             with runtime_telemetry().span('tta.preprojected_union.assemble'):
                 packed_final_union = try_assemble_preprojected_union_groups(
-                    tuple(adopted_union_layers.values()), destination, workers=union_workers,
+                    groups, destination, workers=union_workers,
                 )
                 if packed_final_union is None:
-                    for group in adopted_union_layers.values():
+                    for group in groups:
                         _union_projected_layer_refs_grouped_into_volume(
                             group, destination,
                             workers=int(streaming_view_finalization_slice_workers),
@@ -3464,8 +3485,14 @@ def _main_impl() -> None:
         streaming_final_union_holder[str(model_name)] = destination
         physical_view_union_completed.update(adopted_union_layers)
         print(f'Adopted projected view union committed {len(adopted_union_layers)} physical groups '
-              f'from {len(refs)} component layers.')
+              f'from {layer_count} packed or component inputs.')
         adopted_union_layers.clear()
+
+    def _submit_packed_sweep_union() -> None:
+        if packed_sweep_union_ref is not None:
+            _submit_physical_view_union_reduction(
+                (str(model_name), ''), physical_volume=None, layer_refs=(packed_sweep_union_ref,))
+            runtime_telemetry().gauge('sweep.packed_handoff.consumed', True)
 
     def _detach_terminal_physical_group_inputs(
         model_name: str,
@@ -3947,6 +3974,8 @@ def _main_impl() -> None:
                 continue
             del view_processing_futures[fut]
             completed_view_key = (str(result.model_name), str(result.view_name))
+            if publication_grants is not None and completed_view_key in projected_parent_output_memory:
+                publication_grants.seal(completed_view_key)
             retire_completed_non_tiled_view = int(tile_expected_by_parent.get(completed_view_key, 0)) <= 0
             if result.native_support_mm is not None and not retire_completed_non_tiled_view:
                 native_view_support_by_model[result.model_name][result.view_name] = result.native_support_mm
@@ -3984,10 +4013,6 @@ def _main_impl() -> None:
                     owner_refs=(getattr(result, '_dense_input_owner_ref', None),
                                 getattr(result, '_dense_confidence_owner_ref', None)),
                     reason='non-tiled terminal component refs are complete',
-                )
-            elif int(tile_expected_by_parent.get(completed_view_key, 0)) <= 0:
-                _mark_view_variant_terminal(
-                    str(result.model_name), str(result.view_name),
                 )
             if not retire_completed_non_tiled_view:
                 _maybe_finalize_tile_parent(*completed_view_key)
@@ -4645,9 +4670,7 @@ def _main_impl() -> None:
                 m_out = np.asarray(aug_job.aff.M_out_to_src, dtype=np.float32)
                 out_size = int(aug_job.aff.out_size)
                 job_id = str(aug_job.aug_id)
-                # construction keeps every profiled steady-state lease untouched.
-                # A still-central lease may split later, only when dispatch reaches the
-                # actual global inference tail; tiles are never split.
+                # Full-frame ranges are fixed before native scheduler admission.
                 initial_lease_candidates: List[int] = []
                 if gpu_worker_process_active:
                     initial_lease_candidates.append(
@@ -4659,9 +4682,7 @@ def _main_impl() -> None:
                     )
                 if not initial_lease_candidates:
                     raise RuntimeError(f'No inference backend is eligible for {view.name}')
-                # Seed each view with the LARGEST eligible backend's initial lease; seeding
-                # with the minimum permanently fragmented every GPU steal into 7/10-slice
-                # CPU leases. A backend may split an oversized seed only when it claims it.
+                # The configured chunk size caps the backend's batch-aligned estimate.
                 initial_chunk = min(int(slice_chunk), max(initial_lease_candidates))
                 ranges = gpu_worker_fullframe_task_ranges(
                     int(n_slices), int(initial_chunk),
@@ -5095,6 +5116,8 @@ def _main_impl() -> None:
             interpolate=int(args.interpolation_distance),
             interpolation_passes=int(args.interpolation_passes),
             extrapolate=interpolation_settings.extrapolation_distance)
+        journal_enabled = (sweep_fanout_plan.tile_task_enabled('produce')
+                           or sweep_fanout_plan.tile_task_enabled('consume'))
         native_publication_plan = plan_native_publication_memory(
             gpu_worker_tasks_by_id.values(),
             worker_count=int(gpu_device_count),
@@ -5107,10 +5130,16 @@ def _main_impl() -> None:
                 nrrd_layer_sink(), nrrd_member_gzip_window_bytes(), nrrd_gzip_chunk_bytes()) + confidence_stage_reserve,
             projected_parent_outputs=projected_parent_outputs,
             host_reserve_floor=int(policy_memory_plan['total_reserve_bytes']) if bounded_policy_parent_keys else 0,
+            # Tile journals are sized below from the same headroom. In that
+            # case reuse only pages returned by existing publication grants.
+            reserve_remainder=not journal_enabled,
         )
         if native_publication_plan is not None:
             projected_parent_output_memory.update({tuple(spec['key']): spec
                 for spec in native_publication_plan['parent_outputs']})
+            if native_publication_plan['ledger'].waiting:
+                publication_grants = native_publication_plan['ledger']
+                scheduler.publication_grants = publication_grants
         print('Execution provenance: ' + json.dumps(_execution_runtime_provenance(), sort_keys=True), flush=True)
         radial_owner_tasks = [task for task in gpu_worker_tasks_by_id.values()
                               if task.get('projection_contract') == RADIAL_OWNER_CONTRACT]
@@ -5124,76 +5153,6 @@ def _main_impl() -> None:
         # unioned, so override fullframe_remaining with the per-view sub-task count.
         for key_fv, cnt in fullframe_subtasks_per_view.items():
             fullframe_remaining[key_fv] = int(cnt)
-        # v17.0.3 reserves a small ordered parent sequence for OpenVINO instead of
-        # treating all CPU-compatible views as one global backlog. Orthogonal views are ordered
-        # transverse -> sagittal -> coronal within the user's TTA-angle order; Tilted views are
-        # fallback candidates only when fewer orthogonal parents exist. Every unreserved parent
-        # remains immediately available to CUDA D1.
-        if gpu_worker_process_active and cpu_worker_process_active:
-            angle_order = {
-                round(float(angle) % 360.0, 9): int(index)
-                for index, angle in enumerate(angles)
-            }
-            axis_order = {'transverse': 0, 'sagittal': 1, 'coronal': 2}
-            hybrid_candidates: List[Tuple[Tuple[object, ...], Tuple[str, str]]] = []
-            for parent_key, indexed_ids in fullframe_task_ids_by_parent.items():
-                if not indexed_ids:
-                    continue
-                first_task = gpu_worker_tasks_by_id[int(indexed_ids[0])]
-                if not bool(first_task.get('hybrid_cpu_eligible_origin', False)):
-                    continue
-                view_obj = first_task.get('view')
-                if not isinstance(view_obj, ViewInfo):
-                    continue
-                family_rank = 0 if str(view_obj.family) == 'orthogonal' else 1
-                base_axis = str(
-                    view_obj.tilt_base_view
-                    or physical_view_name(view_obj)
-                ).strip().lower()
-                angle_key = round(float(view_obj.tta_angle_deg) % 360.0, 9)
-                hybrid_candidates.append((
-                    (
-                        int(family_rank),
-                        int(angle_order.get(angle_key, len(angle_order))),
-                        int(axis_order.get(base_axis, 99)),
-                        abs(float(getattr(view_obj, 'tilt_angle_deg', 0.0))),
-                        str(getattr(view_obj, 'tilt_direction', '')),
-                        str(view_obj.name),
-                    ),
-                    parent_key,
-                ))
-            hybrid_candidates.sort(key=lambda item: item[0])
-            reserve_count = min(
-                int(hybrid_cpu_reserved_view_count()),
-                int(len(hybrid_candidates)),
-            )
-            hybrid_cpu_reserved_parents.extend(
-                parent for _sort_key, parent in hybrid_candidates[:reserve_count]
-            )
-            hybrid_cpu_reserved_parent_set.update(hybrid_cpu_reserved_parents)
-            hybrid_cpu_reservation_rank_by_parent.update({
-                parent: int(index)
-                for index, parent in enumerate(hybrid_cpu_reserved_parents)
-            })
-            for _sort_key, parent in hybrid_candidates:
-                reserved = bool(parent in hybrid_cpu_reserved_parent_set)
-                for indexed_task_id in fullframe_task_ids_by_parent.get(parent, ()):
-                    gpu_worker_tasks_by_id[int(indexed_task_id)]['hybrid_cpu_reserved'] = reserved
-            if hybrid_cpu_reserved_parents:
-                sequence = ' -> '.join(
-                    f'{parent[0]}/{parent[1]}' for parent in hybrid_cpu_reserved_parents
-                )
-                print(
-                    '[hybrid] OpenVINO full-frame reservation sequence '
-                    f'({len(hybrid_cpu_reserved_parents)}/{len(hybrid_candidates)} eligible view(s)): '
-                    f'{sequence}. Unreserved eligible views remain CUDA D1 work. '
-                    'YOLO_TTA_HYBRID_CPU_RESERVED_VIEW_COUNT adjusts the reservation count.'
-                )
-            elif hybrid_candidates:
-                print(
-                    '[hybrid] OpenVINO full-frame reservation is disabled '
-                    '(YOLO_TTA_HYBRID_CPU_RESERVED_VIEW_COUNT=0); all eligible views remain CUDA D1 work.'
-                )
 
         cpu_input_prefetch_requested = bool(
             gpu_worker_process_active and _env_flag('YOLO_TTA_CPU_INPUT_PREFETCH', True)
@@ -5201,6 +5160,39 @@ def _main_impl() -> None:
             and channel_format.kind == 'gray' and not cpu_worker_process_active)
         cpu_input_budget = (min(64 * GIB, int(direct_union_total_dense_byte_limit) // 4,
             max(0, int(available_anon_work_bytes())) // 8) if cpu_input_prefetch_requested else 0)
+        if cpu_input_prefetch_requested:
+            from .yolo_cpu_input import CpuInputPrefetch
+            cpu_input_policy = _cpu_input_prefetch_policy(len(gpu_task_queues), worker_budget)
+            # Give the largest requested parent room before the input producer
+            # starts allocating. Its borrowed windows stay inside this partition.
+            largest_dense = max((scheduler.direct_union_task_bytes(task)
+                for task in gpu_worker_tasks_by_id.values() if scheduler.direct_union_task_key(task) is not None),
+                default=0)
+            cpu_input_budget = min(cpu_input_budget, max(0, direct_union_total_dense_byte_limit-largest_dense))
+            scheduler.cpu_input_prefetch = CpuInputPrefetch(gpu_worker_tasks_by_id.values(),
+                input_volume_rgb if native_resize_task_spec is not None else volume_rgb,
+                prediction_render_executor,
+                max_bytes=cpu_input_budget, headroom=available_anon_work_bytes,
+                on_capacity_change=scheduler.notify_gpu_stage_admission_change,
+                **cpu_input_policy)
+            cpu_input_prefetch = scheduler.cpu_input_prefetch
+            cpu_input_budget = cpu_input_prefetch.max_bytes
+            runtime_telemetry().gauge('yolo.cpu_input.policy', cpu_input_policy)
+            # Cached ring slots keep two pinned gray canvases per worker until
+            # detector asset retirement; retain their conservative startup debt.
+            cpu_input_pinned_reserve_bytes = 2 * int(args.imgsz) ** 2 * max(
+                int(gpu_device_count), len(gpu_task_queues))
+            _run_resources().track_executor(scheduler.cpu_input_prefetch)
+            input_families = ('Cartesian/Tilted' if _env_flag('YOLO_TTA_CPU_INPUT_TILTED', False)
+                              else 'Cartesian')
+            print(f'YOLO CPU input prefetch: curved GPU projections first; gray {input_families} '
+                f'canvases prepared from decoded native t in bounded shared RAM '
+                f'({cpu_input_prefetch.max_bytes / GIB:.2f} GiB charged to the detector workspace budget; '
+                f'{cpu_input_policy["max_builders"]} builder(s), '
+                f'{cpu_input_policy["max_packets"]} retained packet(s)). '
+                'Tilted views use resident GPU rendering unless YOLO_TTA_CPU_INPUT_TILTED=1. '
+                'Unavailable CPU inputs retain GPU rendering. YOLO_TTA_CPU_INPUT_PREFETCH=0 disables this route.', flush=True)
+
         if (interpolation_settings.sam_enabled and sam_parent_staging is not None
                 and gpu_worker_process_active and not cpu_worker_process_active
                 and not policy_settings.enabled and not bounded_policy_parent_keys
@@ -5245,37 +5237,6 @@ def _main_impl() -> None:
                         print(f'SAM default parent budgets: dense={direct_union_total_dense_byte_limit/GIB:.2f} GiB, '
                             f'transient={parent_transient_admission.capacity/GIB:.2f} GiB; '
                             f'combined ceiling remains {(previous_dense+previous_transient)/GIB:.2f} GiB.', flush=True)
-        if cpu_input_prefetch_requested:
-            from .yolo_cpu_input import CpuInputPrefetch
-            cpu_input_policy = _cpu_input_prefetch_policy(len(gpu_task_queues), worker_budget)
-            # Give the largest requested parent room before the input producer
-            # starts allocating. Its borrowed windows stay inside this partition.
-            largest_dense = max((scheduler.direct_union_task_bytes(task)
-                for task in gpu_worker_tasks_by_id.values() if scheduler.direct_union_task_key(task) is not None),
-                default=0)
-            cpu_input_budget = min(cpu_input_budget, max(0, direct_union_total_dense_byte_limit-largest_dense))
-            scheduler.cpu_input_prefetch = CpuInputPrefetch(gpu_worker_tasks_by_id.values(),
-                input_volume_rgb if native_resize_task_spec is not None else volume_rgb,
-                prediction_render_executor,
-                max_bytes=cpu_input_budget, headroom=available_anon_work_bytes,
-                on_capacity_change=scheduler.notify_gpu_stage_admission_change,
-                **cpu_input_policy)
-            cpu_input_prefetch = scheduler.cpu_input_prefetch
-            runtime_telemetry().gauge('yolo.cpu_input.policy', cpu_input_policy)
-            # Cached ring slots keep two pinned gray canvases per worker until
-            # detector asset retirement; retain their conservative startup debt.
-            cpu_input_pinned_reserve_bytes = 2 * int(args.imgsz) ** 2 * max(
-                int(gpu_device_count), len(gpu_task_queues))
-            _run_resources().track_executor(scheduler.cpu_input_prefetch)
-            input_families = ('Cartesian/Tilted' if _env_flag('YOLO_TTA_CPU_INPUT_TILTED', False)
-                              else 'Cartesian')
-            print(f'YOLO CPU input prefetch: curved GPU projections first; gray {input_families} '
-                f'canvases prepared from decoded native t in bounded shared RAM '
-                f'({cpu_input_budget / GIB:.2f} GiB charged to the detector workspace budget; '
-                f'{cpu_input_policy["max_builders"]} builder(s), '
-                f'{cpu_input_policy["max_packets"]} retained packet(s)). '
-                'Tilted views use resident GPU rendering unless YOLO_TTA_CPU_INPUT_TILTED=1. '
-                'Unavailable CPU inputs retain GPU rendering. YOLO_TTA_CPU_INPUT_PREFETCH=0 disables this route.', flush=True)
 
         tile_result_sizes = [
             int(_tile_result_task_bytes(task_obj))
@@ -5285,8 +5246,6 @@ def _main_impl() -> None:
         if tile_result_sizes:
             largest_tile_result = int(max(tile_result_sizes))
             memory_backed_tiles = scratch_dir_is_memory_backed()
-            journal_enabled = (sweep_fanout_plan.tile_task_enabled('produce')
-                               or sweep_fanout_plan.tile_task_enabled('consume'))
             if memory_backed_tiles or journal_enabled:
                 # Parent and tile native lanes can run simultaneously. Persistent
                 # CTILEs and delayed config results already have real disk backing.
@@ -5478,6 +5437,11 @@ def _main_impl() -> None:
         _ensure_baseline_workspaces(str(model_name_s), view)
         dst_mask = baseline_union_by_model_view[parent_key]
         dst_conf = baseline_confmap_by_model_view.get(parent_key)
+        holder = view_slice_meta.get(parent_key)
+        support = None
+        if holder is not None:
+            holder['valid'] = False  # Per-task metadata preceded the wrapped union.
+            support = holder.get('terminal_packing_support')
         for task_obj, stats_obj in pending:
             pad_count = int(stats_obj.get('azimuthal_padding_count', 0) or 0)
             mask_path_raw = str(stats_obj.get('azimuthal_padding_mask_path', '') or '')
@@ -5524,6 +5488,8 @@ def _main_impl() -> None:
                             f'{model_name_s}/{view.name}: azimuthal padding destination '
                             f'{destination} is outside {int(view.num_slices)} slices'
                         )
+                    if support is not None:
+                        support.invalidate_slice(destination)
                     union_conf_volume_into_volume_inplace(
                         dst_mask[int(destination):int(destination) + 1],
                         (
@@ -5582,6 +5548,27 @@ def _main_impl() -> None:
             }
             view_slice_meta[meta_key] = holder
         task_meta = stats.get('slice_meta')
+        if (task.get('kind') == 'fullframe' and (is_tilted_view(view) or is_azimuthal_view(view))
+                and not view.augmentation_base_view and not task.get('augmentation_pass_tasks')):
+            support = holder.get('terminal_packing_support')
+            mask = baseline_union_by_model_view.get(meta_key)
+            if support is None:
+                lease = direct_union_backing_leases.get(meta_key)
+                # A registered baseline memfd starts zero. Pathname or reused
+                # destinations do not prove that a worker's pre-OR box covers
+                # everything in its destination window.
+                if (mask is not None and lease is not None
+                        and any(proof[0] == 'mask' for proof in lease.memfd_owner_proofs)):
+                    from .packed_tilted_projection import TerminalMaskPackingSupport
+                    support = holder['terminal_packing_support'] = TerminalMaskPackingSupport(mask)
+            if support is not None:
+                proved = (task.get('result_mode') == 'direct_union'
+                          and not stats.get('render_recovered_on_cpu')
+                          and not stats.get('azimuthal_padding_processed')
+                          and mask is not None and task.get('processing_shape') == mask.shape)
+                support.record(mask, int(task.get('slice_start', 0)),
+                               int(task.get('slice_count', view.num_slices)),
+                               task_meta if proved else None)
         if not isinstance(task_meta, dict):
             holder['valid'] = False
             return
@@ -5713,6 +5700,8 @@ def _main_impl() -> None:
                     raise RuntimeError(f'D1 result {meta_key} returned a layer without a completion acknowledgement')
                 if meta_key in d1_layer_ref_by_parent:
                     raise RuntimeError(f'D1 layer {meta_key} was published more than once')
+                if publication_grants is not None:
+                    publication_grants.seal(meta_key, path=layer_ref.path)
                 d1_layer_ref_by_parent[meta_key] = layer_ref
                 nrrd_layer_refs.append(layer_ref)
                 sink = nrrd_layer_sink()
@@ -6028,26 +6017,17 @@ def _main_impl() -> None:
                 int(scheduler_state.hybrid_cpu_frames_completed_total),
             )
             print('Hybrid CPU-eligible frame split by view:')
-            ordered_hybrid_parents = list(hybrid_cpu_reserved_parents) + sorted(
-                parent for parent in hybrid_parents
-                if parent not in hybrid_cpu_reserved_parent_set
-            )
-            for parent in ordered_hybrid_parents:
+            for parent in sorted(hybrid_parents):
                 counts = hybrid_view_frames_by_backend.get(parent, Counter())
                 task_counts = hybrid_view_tasks_by_backend.get(parent, Counter())
                 contract = str(hybrid_view_mode_by_parent.get(parent, 'unresolved'))
-                reservation = (
-                    f'reserved#{hybrid_cpu_reservation_rank_by_parent[parent] + 1}'
-                    if parent in hybrid_cpu_reservation_rank_by_parent else
-                    'unreserved'
-                )
                 print(
                     f'  {parent[0]}/{parent[1]}: '
                     f'CPU={int(counts.get("cpu", 0))} frame(s)/'
                     f'{int(task_counts.get("cpu", 0))} task(s), '
                     f'GPU={int(counts.get("gpu", 0))} frame(s)/'
                     f'{int(task_counts.get("gpu", 0))} task(s), '
-                    f'contract={contract}, {reservation}'
+                    f'contract={contract}'
                 )
         if cpu_worker_process_active:
             final_idle_reason = (
@@ -6117,6 +6097,8 @@ def _main_impl() -> None:
         detector_workspace_preparation.request(key, (dict(plan, lease=lease, hydrate_sweep=hydrate_owned_workspace),))
 
     try:
+        if not collect_adopted_union:
+            _submit_packed_sweep_union()
         if fanout_consumers and not scheduled_inference_views:
             # All detector products are already published. SAM can independently
             # claim its assigned devices without waiting on nonexistent workers.
@@ -6692,6 +6674,8 @@ def _main_impl() -> None:
             else:
                 layer_sink.wait()
         original_union = final_union_mm
+        packed_components = (() if sweep_view_publication is None
+                             else sweep_view_publication.packed_components)
         with runtime_telemetry().span('tta.final.reconciliation'):
             final_union_mm, reconciliation_report = reconcile_tta_layers(
                 nrrd_layer_refs, views=inference_views,
@@ -6700,7 +6684,8 @@ def _main_impl() -> None:
                 output_dir=out_dir if sweep_reconciliation_policy_stage is not None else out_dir / 'reconciliation',
                 workspace=temp_dir / 'reconciliation', assembled_union=original_union,
                 packed_union=packed_final_union,
-                publish_report=sweep_reconciliation_policy_stage is None)
+                publish_report=sweep_reconciliation_policy_stage is None,
+                packed_components=packed_components)
         packed_union_empty = (
             packed_union_empty
             and final_union_mm is original_union
@@ -6971,6 +6956,7 @@ def _main_impl() -> None:
                 sweep_branch['nrrd_storage'] = 'grouped'
             if save_request.has('xtareview'):
                 sweep_branch['xtareview_grids'] = list(layer_sink.staged_review_grids())
+                sweep_branch['xtareview_seals'] = layer_sink.staged_review_seals()
         else:
             for grid_id, products in layer_sink.published_paths().items():
                 prefix = '' if grid_id == 'native' else grid_id.replace('/', '_') + '_'

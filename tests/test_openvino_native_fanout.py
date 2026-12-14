@@ -46,7 +46,7 @@ def _runner(*, semantic=False, batch=2):
     runner.output_ports = (object(),) if semantic else (object(), object())
     runner.expected_class_count, runner.resolved_precision = 1, 'fp32'
     runner.model_int8_quantized, runner.forward_replay = False, None
-    runner.infer_queue = _ForwardQueue(semantic)
+    runner._configure_infer_queue(_ForwardQueue(semantic))
     return runner
 
 

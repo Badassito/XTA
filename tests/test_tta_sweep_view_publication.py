@@ -6,14 +6,15 @@ import hashlib
 import json
 from pathlib import Path
 from unittest.mock import Mock
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 import pytest
 
 from XTA import outputs
+from XTA import json_publication
 from XTA.geometry import ViewInfo
-from XTA.tta_sweep_view_publication import ViewMajorPublication, branch_run_id
+from XTA.tta_sweep_view_publication import ViewMajorPublication, _write_view_receipts, branch_run_id
 
 
 CUTS = (50, 70, 100)
@@ -178,43 +179,96 @@ def test_real_sibling_outputs_visible_during_first_view_and_adopted_by_later_sca
     assert storage["live_bytes"]==0 and storage["retired_bytes"]==storage["published_bytes"]
 
 
-@pytest.mark.parametrize("partial_bundle", [False, True])
-def test_legacy_receipt_adoption_and_partial_bundle_rejection(tmp_path, view, partial_bundle):
+@pytest.mark.parametrize("invalid_bundle, diagnostic", [
+    ("partial", "cutoff inventory"),
+    ("compressed", "stored uncompressed"),
+    ("corrupt", "Invalid projected view receipt bundle"),
+])
+def test_invalid_zip_rejected_before_sink_adoption(tmp_path, view, invalid_bundle, diagnostic):
     producer, floor = make_owner(tmp_path, 50)
     try:
-        ref = publish(producer, view)[70]
+        publish(producer, view)
         (bundle_path,) = (producer.work / "published" / "by_view").glob("*.zip")
         with ZipFile(bundle_path) as bundle:
-            assert bundle.namelist() == ["conf_070.json", "conf_100.json"]
-            row = bundle.read("conf_070.json")
+            rows = [(name, bundle.read(name)) for name in bundle.namelist()]
+        assert [name for name, _ in rows] == ["conf_070.json", "conf_100.json"]
         with pytest.raises(RuntimeError, match="already exist"):
             publish(producer, view)
     finally:
         producer.close()
         floor.shutdown()
 
-    legacy_path = producer.work / "published" / "conf_070" / f"{bundle_path.stem}.json"
-    legacy_path.parent.mkdir()
-    legacy_path.write_bytes(row)
-    if partial_bundle:
+    if invalid_bundle == "partial":
         # A well-formed ZIP with the requested row cannot authorize a partial view.
         with ZipFile(bundle_path, "w") as bundle:
-            bundle.writestr("conf_070.json", row)
+            bundle.writestr(*rows[0])
+    elif invalid_bundle == "compressed":
+        with ZipFile(bundle_path, "w", compression=ZIP_DEFLATED) as bundle:
+            for row in rows:
+                bundle.writestr(*row)
     else:
-        bundle_path.unlink()
+        bundle_path.write_bytes(b"not a ZIP file")
 
     consumer, sink = make_owner(tmp_path, 70)
     try:
         assert consumer.has_published_view(view)
-        if partial_bundle:
-            with pytest.raises(ValueError, match="cutoff inventory"):
-                consumer.adopt_view(view)
-            assert sink.layer_count() == 0
-        else:
-            assert consumer.adopt_view(view) == (ref, 6)
+        with pytest.raises(ValueError, match=diagnostic):
+            consumer.adopt_view(view)
+        assert sink.layer_count() == 0
     finally:
         sink.shutdown()
         consumer.close()
+
+
+def test_legacy_sidecar_cannot_block_zip_publication_or_authorize_adoption(tmp_path, view):
+    producer, floor = make_owner(tmp_path, 50)
+    try:
+        key = producer._key(view)
+        legacy_path = producer.work / "published" / "conf_070" / f"{key}.json"
+        legacy_path.parent.mkdir()
+        legacy_path.touch()
+        publish(producer, view)
+        bundle_path = producer._receipt_path(key)
+        with ZipFile(bundle_path) as bundle:
+            legacy_path.write_bytes(bundle.read("conf_070.json"))
+        bundle_path.unlink()
+    finally:
+        producer.close()
+        floor.shutdown()
+
+    consumer, sink = make_owner(tmp_path, 70)
+    try:
+        assert not consumer.has_published_view(view)
+        with pytest.raises(FileNotFoundError):
+            consumer.adopt_view(view)
+        assert sink.layer_count() == 0
+    finally:
+        sink.shutdown()
+        consumer.close()
+
+
+def test_private_bundle_is_complete_at_atomic_replace_without_sync(tmp_path, monkeypatch):
+    destination = tmp_path / "receipt.zip"
+    records = {70: {"count": 6}, 100: {"count": 0}}
+    real_replace = json_publication.os.replace
+
+    def replace_complete_stage(stage, target):
+        assert stage.parent == target.parent
+        assert not target.exists()
+        with ZipFile(stage) as bundle:
+            assert bundle.namelist() == ["conf_070.json", "conf_100.json"]
+            assert json.loads(bundle.read("conf_070.json")) == records[70]
+        real_replace(stage, target)
+
+    file_sync = Mock(side_effect=AssertionError("Private receipt must not sync its file"))
+    dir_sync = Mock(side_effect=AssertionError("Private receipt must not sync its directory"))
+    monkeypatch.setattr(json_publication.os, "fsync", file_sync)
+    monkeypatch.setattr(json_publication, "_fsync_parent_directory", dir_sync)
+    monkeypatch.setattr(json_publication.os, "replace", replace_complete_stage)
+    _write_view_receipts(destination, records)
+    assert list(tmp_path.iterdir()) == [destination]
+    file_sync.assert_not_called()
+    dir_sync.assert_not_called()
 
 
 def test_changed_view_geometry_rejected_before_sink_adoption(tmp_path,view):

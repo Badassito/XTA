@@ -839,21 +839,21 @@ def _d1_finalize_bitset_layer(
     target_bytes = int(d1_unpack_target_mib()) * 1024 * 1024
     block_z = max(1, min(int(output_shape[0]), int(target_bytes // plane_bytes)))
     encoded_block_index = 0
+
+    def admit_payload(growth):
+        if growth and writer._ram_payload and (
+                writer._next_offset + growth > int(memory_payload_limit)
+                or publication_ram_headroom() < int(memory_payload_reserve) + growth):
+            writer.spill_payload_to_disk()
+
     try:
         for z0 in range(0, int(output_shape[0]), int(block_z)):
             z1 = min(int(output_shape[0]), int(z0) + int(block_z))
-            if writer._ram_payload:
-                growth = (z1 - z0) * int(output_shape[1]) * ((int(output_shape[2]) + 7) // 8)
-                if (writer._next_offset + growth > int(memory_payload_limit)
-                        or publication_ram_headroom() < int(memory_payload_reserve) + growth):
-                    writer.spill_payload_to_disk()
             if proven_empty:
                 writer.consume_empty_range(int(z0), int(z1 - z0))
                 continue
             if encoded_blocks is not None:
-                # Keep the established Z-band admission/spill boundaries even when
-                # device blocks have a different depth. Rebase record offsets into
-                # each owned block's contiguous host payload view.
+                # Rebase record offsets into each owned block's host payload.
                 z = int(z0)
                 while z < int(z1):
                     block = encoded_blocks[encoded_block_index]
@@ -865,6 +865,7 @@ def _d1_finalize_bitset_layer(
                     if all(int(record.foreground) == 0 for record in selected):
                         writer.consume_empty_range(int(z), int(take))
                     else:
+                        admit_payload(last_byte - first_byte)
                         rebased = tuple(RadialEncodedSlice(
                             record.z, record.y0, record.y1, record.x0, record.x1,
                             record.foreground, int(record.offset) - first_byte, record.size,
@@ -885,6 +886,7 @@ def _d1_finalize_bitset_layer(
                 continue
             if packed:
                 fields, payload = encode_owner_packed_fields(words, output_shape, z0, z1 - z0)
+                admit_payload(payload.nbytes)
                 writer.consume_encoded_fields(z0, fields, payload, packed=True)
                 del fields, payload
                 continue

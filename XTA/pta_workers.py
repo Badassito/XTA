@@ -15,6 +15,7 @@ import multiprocessing
 import os
 import pickle
 import queue
+import sys
 import threading
 import time
 import traceback
@@ -22,6 +23,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from functools import wraps
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple
 
@@ -49,6 +51,8 @@ from .pta_augmentation import (
     load_gpu_augmentation_definition,
 )
 from .pta_dataset import OutputCandidate
+from .pta_phase_transport import RenderCompletion, RenderResultQueue, RenderWindow, index_render_tasks
+from .pta_worker_retirement import WorkerMappingFence
 from .pta_binary import candidate_binary_output_path, publish_binary_mask_payloads
 from .pta_publication import (
     NvjpegCudaFenceError,
@@ -233,9 +237,13 @@ def _attach_shm_untracked(name: str):
     try:
         return _shared_memory.SharedMemory(name=str(name), track=False)  # type: ignore[call-arg]
     except TypeError:
-        # Python < 3.13 has no track parameter; unregister manually so the
-        # per-process resource tracker does not unlink parent-owned blocks.
         shm = _shared_memory.SharedMemory(name=str(name))
+        # Windows mappings have kernel handle lifetime. Pool children on
+        # older POSIX Python share the parent's tracker; unregistering here
+        # would remove the parent's own registration for this shared name.
+        if os.name == "nt" or _WORKER_MAPPING_FENCE is not None:
+            return shm
+        # An independently launched interpreter has a separate tracker.
         try:
             from multiprocessing import resource_tracker
             resource_tracker.unregister(getattr(shm, "_name", "/" + str(name).lstrip("/")), "shared_memory")
@@ -310,7 +318,9 @@ def _render_worker_initializer(
     gpu_device_ids: Sequence[int] = (),
     gpu_cpu_sets: Sequence[Sequence[int]] = (),
     worker_static_payload: Optional[Mapping[str, object]] = None,
+    mapping_fence: Optional[WorkerMappingFence] = None,
 ) -> None:
+    global _WORKER_MAPPING_FENCE, _WORKER_MAPPING_RANK
     global _WORKER_GPU_DEVICE_ID, _WORKER_GPU_RUNTIME, _WORKER_GPU_RUNTIME_ERROR
     global _WORKER_GPU_CODEC_WARNING_EMITTED, _WORKER_GPU_BATCH_CAP_WARNING_EMITTED
     global _WORKER_INITIALIZER_ERROR, _WORKER_OBSERVABILITY_FINALIZER
@@ -372,6 +382,14 @@ def _render_worker_initializer(
             except Exception:
                 pass
     _WORKER_GEN_CACHE.clear()
+    _WORKER_MAPPING_FENCE = mapping_fence
+    if mapping_fence is not None:
+        try:
+            _WORKER_MAPPING_RANK = mapping_fence.register(os.getpid())
+            mapping_fence.listen(_WORKER_MAPPING_RANK, _WORKER_TASK_LOCK, _retire_worker_generations)
+        except Exception:
+            _WORKER_INITIALIZER_ERROR = traceback.format_exc()
+            return
     try:
         cv2.setNumThreads(1)
     except Exception:
@@ -660,60 +678,10 @@ def batch_gpu_frame_tasks(
 
 
 def build_phase_render_tasks(
-    plans: Sequence[RenderPlan],
-    candidates: Sequence[OutputCandidate],
-    *,
-    gpu_batch_size: int = 0,
-) -> List[object]:
-    """Group all work by source frame so a reslice/canvas is produced once."""
-    plan_index_by_tag = {plan.tag: int(i) for i, plan in enumerate(plans)}
-    grouped: Dict[Tuple[int, int], Dict[str, List[OutputCandidate]]] = defaultdict(lambda: defaultdict(list))
-    for cand in candidates:
-        plan_idx = plan_index_by_tag[cand.parent_view_tag]
-        grouped[(plan_idx, int(cand.frame_idx))][str(cand.item_key)].append(cand)
-    tasks: List[FrameRenderTask] = []
-    for frame_key in sorted(grouped.keys()):
-        items = tuple(
-            (str(item_key), tuple(sorted(cands, key=lambda c: (int(c.augmentation_index), int(c.order)))))
-            for item_key, cands in sorted(grouped[frame_key].items())
-        )
-        tasks.append(FrameRenderTask(int(frame_key[0]), int(frame_key[1]), items))
-    # Longest-processing-time-first submission without changing candidate IDs.
-    ordered = sorted(
-        tasks,
-        key=lambda task: (
-            -sum(1 for _, cands in task.items for cand in cands if int(cand.augmentation_index) > 0),
-            -sum(len(cands) for _, cands in task.items),
-            int(task.plan_idx),
-            int(task.frame_idx),
-        ),
-    )
-    if int(gpu_batch_size) > 0:
-        cpr_tasks = [task for task in ordered if plans[task.plan_idx].view.family == "cpr"]
-        ordinary_tasks = [task for task in ordered if plans[task.plan_idx].view.family != "cpr"]
-        if cpr_tasks and any(plans[task.plan_idx].view.shared_view is not None for task in ordinary_tasks):
-            # Centerlines are already prepared after native-mask preprocessing.
-            # Spread CPR through ordinary projection work so a bounded CPU
-            # fallback can overlap admitted CUDA work if residency is declined.
-            # Keep
-            # source frames atomic and each group's longest-first order intact;
-            # publication identities and dataset policy have already been set.
-            ordered = []
-            cpr_index = 0
-            for index, task in enumerate(ordinary_tasks):
-                ordered.append(task)
-                target = ((index + 1) * len(cpr_tasks) + len(ordinary_tasks) - 1) // len(ordinary_tasks)
-                ordered.extend(cpr_tasks[cpr_index:target])
-                cpr_index = target
-        return list(
-            batch_gpu_frame_tasks(
-                ordered,
-                # Keep two device batches of source frames available so
-                # rendering can run ahead of policy execution and publication.
-                candidate_limit=max(1, int(gpu_batch_size)) * 2,
-            )
-        )
-    return list(ordered)
+    plans: Sequence[RenderPlan], candidates: Sequence[OutputCandidate], *, gpu_batch_size: int = 0,
+) -> Sequence[object]:
+    """Index the deterministic frame order and materialize only requested envelopes."""
+    return index_render_tasks(plans, candidates, gpu_batch_size, FrameRenderTask, GpuFrameBatchTask)
 
 
 def projection_phase_summary(
@@ -2535,6 +2503,7 @@ def _publish_gpu_policy_batch(
     publication: Optional[object] = None,
     semantic_coverage_masks: Optional[object] = None,
     source_mask_nonempty: object,
+    private_identity_zeros: bool = False,
 ) -> Tuple[int, Dict[str, int]]:
     """Validate and publish one flat CUDA policy result batch."""
 
@@ -2583,7 +2552,7 @@ def _publish_gpu_policy_batch(
             bool(candidate.label_enabled) or not bool(candidate.foreground)
             for candidate in candidates
         )
-        if mask_semantics_required:
+        if mask_semantics_required and not private_identity_zeros:
             decision_masks = batch_masks
             if semantic_coverage_masks is not None:
                 coverage_for_decision = semantic_coverage_masks
@@ -2929,11 +2898,16 @@ def execute_gpu_frame_batch_task(
                     )
                     for item in batch
                 )
-                batch_bytes = (2 * len(flat_candidates) * int(batch[0].output_size[0])
-                    * int(batch[0].output_size[1]) * (int(batch[0].channel_count) + 1))
-                if any(getattr(item, "semantic_coverage", None) is not None for item in batch):
-                    batch_bytes += (2 * len(flat_candidates) * int(batch[0].output_size[0])
-                                    * int(batch[0].output_size[1]))
+                identity = _gpu_identity_fast_path_eligible(batch, seeds)
+                private_identity_zeros = identity and not any(
+                    bool(candidate.label_enabled) for candidate in flat_candidates)
+                pixels = len(flat_candidates) * int(batch[0].output_size[0]) * int(batch[0].output_size[1])
+                mask_bytes = 1 if private_identity_zeros else 2 * pixels
+                batch_bytes = 2 * pixels * int(batch[0].channel_count) + mask_bytes
+                if not private_identity_zeros and any(
+                    getattr(item, "semantic_coverage", None) is not None for item in batch
+                ):
+                    batch_bytes += mask_bytes
                 admission = publication.reserve(batch_bytes) if publication is not None else nullcontext()
                 with admission as reservation:
                     result = semantic_coverage_masks = _coverage_images = coverage_batch = None
@@ -2941,11 +2915,14 @@ def execute_gpu_frame_batch_task(
                     try:
                         with (resources.measure('policy_call_wall') if resources is not None else nullcontext()):
                             _wait_for_gpu_work_ready(runtime, batch)
-                            source_mask_nonempty = _gpu_source_mask_nonempty(
-                                runtime, batch, include_coverage=bool(_WORKER_STATIC.get("save_semantic", False)),
-                                known_support=source_occupancy,
-                            )
-                            if bool(_WORKER_STATIC.get("save_semantic", False)) and any(
+                            if private_identity_zeros:
+                                source_mask_nonempty = (False,) * len(flat_candidates)
+                            else:
+                                source_mask_nonempty = _gpu_source_mask_nonempty(
+                                    runtime, batch, include_coverage=bool(_WORKER_STATIC.get("save_semantic", False)),
+                                    known_support=source_occupancy,
+                                )
+                            if not private_identity_zeros and bool(_WORKER_STATIC.get("save_semantic", False)) and any(
                                 item.semantic_coverage is not None for item in batch
                             ):
                                 coverage_batch = tuple(replace(
@@ -2957,7 +2934,7 @@ def execute_gpu_frame_batch_task(
                                               else np.ones_like(item.mask, dtype=np.uint8)
                                           )),
                                 ) for item in batch)
-                            if _gpu_identity_fast_path_eligible(batch, seeds):
+                            if identity:
                                 result = _apply_gpu_identity_batch_many(runtime, batch)
                                 if coverage_batch is not None:
                                     _, semantic_coverage_masks = _apply_gpu_identity_batch_many(
@@ -3057,7 +3034,12 @@ def execute_gpu_frame_batch_task(
                         publish_kwargs['batch_masks'] = _validate_gpu_policy_batch(
                             **{key: value for key, value in publish_kwargs.items()
                                if key not in {'local_warnings', 'semantic_coverage_masks', 'source_mask_nonempty'}})
-                        publication.submit(reservation, publish_kwargs)
+                        if private_identity_zeros:
+                            # Neither these private one-byte backings nor their broadcast
+                            # views are exposed to the next external policy invocation.
+                            publication.submit(reservation, publish_kwargs, private_identity_zeros=True)
+                        else:
+                            publication.submit(reservation, publish_kwargs)
                     # Do not retain a previous policy result while allocating the
                     # next one. Asynchronous publication owns its snapshots/inputs.
                     del result
@@ -3579,6 +3561,37 @@ _WORKER_PAYLOAD_CACHE: Dict[str, Dict[str, object]] = {}
 _WORKER_GEN_CACHE: Dict[int, Dict[str, object]] = {}
 _WORKER_VOLUME_IDENTITY_BY_POINTER: Dict[int, str] = {}
 _WORKER_NATIVE_INTENSITY_BY_POINTER: Dict[int, Tuple[np.ndarray, int]] = {}
+_WORKER_MAPPING_FENCE: Optional[WorkerMappingFence] = None
+_WORKER_MAPPING_RANK = -1
+_WORKER_TASK_LOCK = threading.Lock()
+
+
+def _retire_worker_generations(cutoff: int) -> int:
+    """Release the source only after all CPU and device readers have settled."""
+    runtime = _WORKER_GPU_RUNTIME
+    device_source = runtime.get("gpu_volume_task_key") if runtime is not None else None
+    if device_source is not None and 0 <= device_source[0] <= cutoff:
+        _prepare_gpu_volume_task(runtime, identity=None, generation=-1)
+    for gen in [gen for gen in _WORKER_GEN_CACHE if gen <= cutoff]:
+        state = _WORKER_GEN_CACHE.pop(gen)
+        pointer = int(state["volume"].__array_interface__["data"][0])
+        _WORKER_NATIVE_INTENSITY_BY_POINTER.pop(pointer, None)
+        _WORKER_VOLUME_IDENTITY_BY_POINTER.pop(pointer, None)
+        mappings = state.pop("shms")
+        state.clear()
+        for mapping in mappings:
+            mapping.close()
+    for name in [name for name, payload in _WORKER_PAYLOAD_CACHE.items() if payload["gen"] <= cutoff]:
+        del _WORKER_PAYLOAD_CACHE[name]
+    return min(_WORKER_GEN_CACHE, default=-1)
+
+
+def _process_mapping_reader(task):
+    @wraps(task)
+    def guarded(*args, **kwargs):
+        with _WORKER_TASK_LOCK:
+            return task(*args, **kwargs)
+    return guarded
 
 
 def _native_intensity_payload(prep: PreparedRenderVolume) -> Dict[str, object]:
@@ -3601,19 +3614,20 @@ def _worker_load_payload(payload_name: str, payload_nbytes: int) -> Dict[str, ob
     cached = _WORKER_PAYLOAD_CACHE.get(payload_name)
     if cached is not None:
         return cached
+    # Serialized process tasks are the only readers. One installed plan per
+    # rank suffices even when classification and rendering share a generation.
+    _WORKER_PAYLOAD_CACHE.clear()
     shm = _attach_shm_untracked(payload_name)
     try:
         with runtime_telemetry().span('pta.worker.phase_payload_unpickle'):
-            payload: Dict[str, object] = pickle.loads(bytes(shm.buf[:int(payload_nbytes)]))
+            with shm.buf[:int(payload_nbytes)] as serialized:
+                payload: Dict[str, object] = pickle.loads(serialized)
     finally:
         try:
             shm.close()
         except Exception:
             pass
     _WORKER_PAYLOAD_CACHE[payload_name] = payload
-    gen = int(payload["gen"])  # type: ignore[arg-type]
-    for stale_name in [name for name, p in _WORKER_PAYLOAD_CACHE.items() if int(p["gen"]) < gen - 1]:  # type: ignore[arg-type]
-        _WORKER_PAYLOAD_CACHE.pop(stale_name, None)
     return payload
 
 
@@ -3650,25 +3664,12 @@ def _worker_volume_arrays(payload: Mapping[str, object]) -> Tuple[np.ndarray, np
             int(volume.__array_interface__["data"][0])
         ] = f"shm:{payload['volume_shm']}"
         _WORKER_GEN_CACHE[gen] = state
-        for stale_gen in [g for g in _WORKER_GEN_CACHE if int(g) < gen - 1]:
-            stale = _WORKER_GEN_CACHE.pop(stale_gen)
-            stale_volume = stale.get("volume")
-            if isinstance(stale_volume, np.ndarray):
-                _WORKER_NATIVE_INTENSITY_BY_POINTER.pop(
-                    int(stale_volume.__array_interface__['data'][0]), None)
-                _WORKER_VOLUME_IDENTITY_BY_POINTER.pop(
-                    int(stale_volume.__array_interface__["data"][0]),
-                    None,
-                )
-            stale["volume"] = None
-            stale["mask"] = None
-            stale["semantic_coverage"] = None
-            stale['native_intensity'] = None
-            for stale_shm in stale["shms"]:  # type: ignore[union-attr]
-                try:
-                    stale_shm.close()
-                except Exception:
-                    pass
+        # Production process tasks already fenced the previous CUDA source on
+        # entry. Direct array-only callers retain the historical two-entry cache.
+        cutoff = gen - (1 if _WORKER_MAPPING_FENCE is not None else 2)
+        oldest = _retire_worker_generations(cutoff)
+        if _WORKER_MAPPING_FENCE is not None:
+            _WORKER_MAPPING_FENCE.mapped(_WORKER_MAPPING_RANK, oldest)
     return state["volume"], state["mask"], state["semantic_coverage"]  # type: ignore[return-value]
 
 
@@ -3692,6 +3693,7 @@ def _raise_if_worker_initializer_failed() -> None:
         )
 
 
+@_process_mapping_reader
 def _render_task_entry(job: Tuple[str, int, object]) -> Tuple[int, Dict[str, int], Dict[str, int], Dict[str, List[str]], DeferredForegroundCounts]:
     """Process-pool entry: resolve shared-memory payload + volume, run the task."""
     _raise_if_worker_initializer_failed()
@@ -3702,6 +3704,7 @@ def _render_task_entry(job: Tuple[str, int, object]) -> Tuple[int, Dict[str, int
     return _execute_traced_render_task(payload, task, volume, mask, semantic_coverage)
 
 
+@_process_mapping_reader
 def _classification_task_entry(job: Tuple[str, int, object]):
     from .pta_gpu_classification import classify_task
 
@@ -3725,7 +3728,7 @@ def _classification_task_entry(job: Tuple[str, int, object]):
 
 def _render_task_entry_thread(payload: Mapping[str, object], task_idx: int) -> Tuple[int, Dict[str, int], Dict[str, int], Dict[str, List[str]], DeferredForegroundCounts]:
     """Thread-backend entry: the payload holds direct array references."""
-    tasks: List[object] = payload["tasks"]  # type: ignore[assignment]
+    tasks: Sequence[object] = payload["tasks"]  # type: ignore[assignment]
     return _execute_traced_render_task(payload, tasks[int(task_idx)], payload["volume"], payload["mask"], payload.get("semantic_coverage"))
 
 
@@ -3775,8 +3778,23 @@ class RenderPhaseHandle:
     payload_name: str
     payload_nbytes: int
     payload_block: Optional[SharedBlock]
-    tasks: List[object]
+    tasks: Sequence[object]
     payload: Optional[Dict[str, object]]  # thread backend: direct reference
+
+
+class _PhasePayloadWriter:
+    """Count protocol-5 bytes or write the same stream into an admitted block."""
+
+    def __init__(self, destination=None):
+        self.destination = destination
+        self.size = 0
+
+    def write(self, data):
+        with memoryview(data).cast("B") as view:
+            end = self.size + len(view)
+            if self.destination is not None:
+                self.destination[self.size:end] = view
+            self.size = end
 
 
 @dataclass
@@ -3819,7 +3837,7 @@ class PersistentRenderPool:
         self.backend = str(backend)
         self.workers = max(1, int(workers))
         self.gpu_device_ids = tuple(int(device) for device in gpu_device_ids)
-        self.results: "queue.Queue[Tuple[Tuple[object, ...], Optional[tuple], Optional[BaseException]]]" = queue.Queue()
+        self.results = RenderResultQueue(self)
         self._pool = None
         self._executor: Optional[ThreadPoolExecutor] = None
         affinity_order = tuple(int(x) for x in worker_cpu_order)
@@ -3834,6 +3852,12 @@ class PersistentRenderPool:
                 process_ctx = multiprocessing.get_context("spawn")
                 worker_static_payload = _spawn_worker_static_payload()
                 self.start_method = "spawn"
+            self._mapping_fence = WorkerMappingFence(process_ctx, self.workers)
+            if os.name == "posix" and sys.version_info < (3, 13):
+                # A forked worker must inherit the same tracker even when the
+                # first source allocation happens after pool startup.
+                from multiprocessing import resource_tracker
+                resource_tracker.ensure_running()
             self._pool = process_ctx.Pool(
                 processes=self.workers,
                 initializer=_render_worker_initializer,
@@ -3842,6 +3866,7 @@ class PersistentRenderPool:
                     gpu_ids,
                     gpu_sets,
                     worker_static_payload,
+                    self._mapping_fence,
                 ),
             )
         else:
@@ -3853,18 +3878,23 @@ class PersistentRenderPool:
                 initargs=(affinity_order,),
             )
 
+    def retire_generation(self, generation: int) -> None:
+        if self._pool is not None:
+            self._mapping_fence.retire_through(generation, lambda: {
+                worker.pid for worker in self._pool._pool if worker.is_alive()})
+
     def install_phase(self, *, gen: int, prep: PreparedRenderVolume, tasks: Sequence[object]) -> RenderPhaseHandle:
         if self.backend != "process":
             payload: Dict[str, object] = {
                 "gen": int(gen),
                 "stem": str(prep.src.stem),
                 "plans": list(prep.plans),
-                "tasks": list(tasks),
+                "tasks": tasks,
                 "volume": prep.volume_for_render,
                 "mask": prep.mask_for_render,
                 "semantic_coverage": prep.semantic_coverage_for_render,
             }
-            return RenderPhaseHandle("", 0, None, list(tasks), payload)
+            return RenderPhaseHandle("", 0, None, tasks, payload)
         if prep.volume_render_block is None or (prep.mask_render_block is None and getattr(prep, "label_enabled", True)):
             raise RuntimeError(f"{prep.src.stem}: process render backend requires shared-memory volume/mask blocks")
         payload = {
@@ -3886,40 +3916,78 @@ class PersistentRenderPool:
         }
         payload.update(_native_intensity_payload(prep))
         with runtime_telemetry().span('pta.phase_payload.install'):
-            blob = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
-            block = SharedBlock(len(blob))
-            block.shm.buf[: len(blob)] = blob
-        runtime_telemetry().gauge('pta.phase_payload', {
-            'bytes': len(blob), 'tasks': len(tasks), 'generation': int(gen),
-        })
-        return RenderPhaseHandle(block.name, len(blob), block, list(tasks), None)
+            counter = _PhasePayloadWriter()
+            array_bytes = 0
 
-    @runtime_telemetry_phase('pta.phase.submit')
-    def submit_phase(self, handle: RenderPhaseHandle, *, meta: Tuple[object, ...]) -> int:
-        """Submit every task of a phase; completion lands on self.results."""
+            def include_buffer(buffer):
+                nonlocal array_bytes
+                with buffer.raw() as raw:
+                    array_bytes += raw.nbytes
+                return True  # Keep array bytes in band in both passes.
+
+            pickle.Pickler(counter, protocol=pickle.HIGHEST_PROTOCOL,
+                           buffer_callback=include_buffer).dump(payload)
+            nbytes = counter.size
+            admit_payload = getattr(self, "admit_phase_payload", None)
+            if admit_payload is not None:
+                # Arrays carry their dense storage. Compact scalar opcodes,
+                # strings and containers expand into private Python objects.
+                private_estimate = array_bytes + 16 * (nbytes - array_bytes) + 4096
+                admit_payload(gen, nbytes, private_estimate)
+            block = SharedBlock(nbytes)
+            try:
+                writer = _PhasePayloadWriter(block.shm.buf)
+                pickle.Pickler(writer, protocol=pickle.HIGHEST_PROTOCOL).dump(payload)
+                if writer.size != nbytes:
+                    raise RuntimeError("PTA phase metadata changed during installation")
+            except BaseException:
+                block.release()
+                raise
+        runtime_telemetry().gauge('pta.phase_payload', {
+            'bytes': nbytes, 'tasks': len(tasks), 'generation': int(gen),
+        })
+        return RenderPhaseHandle(block.name, nbytes, block, tasks, None)
+
+    def _dispatch_render(self, handle, meta, argument, byte_count):
         results = self.results
+
+        def success(result):
+            results.put(RenderCompletion(meta, result, None, byte_count))
+
+        def failed(error):
+            results.put(RenderCompletion(meta, None, error, byte_count))
+
         if self._pool is not None:
-            for task in handle.tasks:
-                self._pool.apply_async(
-                    _render_task_entry,
-                    ((handle.payload_name, int(handle.payload_nbytes), task),),
-                    callback=(lambda result, _meta=meta: results.put((_meta, result, None))),
-                    error_callback=(lambda exc, _meta=meta: results.put((_meta, None, exc))),
-                )
+            self._pool.apply_async(_render_task_entry,
+                ((handle.payload_name, int(handle.payload_nbytes), argument),),
+                callback=success, error_callback=failed)
         else:
             assert handle.payload is not None and self._executor is not None
 
-            def _on_done(fut: Future, _meta: Tuple[object, ...] = meta) -> None:
+            def _on_done(fut: Future) -> None:
                 if fut.cancelled():
                     return
                 exc = fut.exception()
                 if exc is not None:
-                    results.put((_meta, None, exc))
+                    failed(exc)
                 else:
-                    results.put((_meta, fut.result(), None))
+                    success(fut.result())
 
-            for task_idx in range(len(handle.tasks)):
-                self._executor.submit(_render_task_entry_thread, handle.payload, int(task_idx)).add_done_callback(_on_done)
+            self._executor.submit(_render_task_entry_thread, handle.payload, argument).add_done_callback(_on_done)
+
+    @runtime_telemetry_phase('pta.phase.submit')
+    def submit_phase(self, handle: RenderPhaseHandle, *, meta: Tuple[object, ...], progress=None) -> int:
+        """Register this phase and fill available credits without waiting for the collector."""
+        if not hasattr(self, '_render_window'):
+            self._render_window = RenderWindow(getattr(self, 'workers', 1))
+        if progress is None and len(handle.tasks):
+            # An older caller may supply its progress map only when it drains.
+            # Keep one accumulator for work folded by an intervening classifier.
+            progress = VolumeRenderProgress(stem=str(meta[0]), warnings=WarningLog(),
+                                            pending_a=len(handle.tasks))
+            self._render_window.unclaimed[int(meta[0])] = (len(handle.tasks), progress)
+        self._render_window.add(handle, meta, progress)
+        self._render_window.fill(self._dispatch_render, pack=self._pool is not None)
         return len(handle.tasks)
 
     def classify_foregrounds(self, prep, *, gen: int, jobs, selected_items=None):
@@ -3928,36 +3996,54 @@ class PersistentRenderPool:
         Tasks queue FIFO behind any render tasks already submitted, so an owner
         switches volumes only at a drained task boundary.
         """
-        from .pta_gpu_classification import build_classification_tasks, classification_stats
+        from .pta_gpu_classification import iter_classification_tasks, classification_stats
 
-        jobs = list(jobs)
+        if not isinstance(jobs, Sequence):
+            jobs = list(jobs)
         stats = classification_stats()
         if self._pool is None or not self.gpu_device_ids:
             stats['cpu_jobs'] = len(jobs)
-            return {}, jobs, stats
-        tasks = build_classification_tasks(prep.plans, jobs, selected_items=selected_items,
-                                           semantic=bool(prep.semantic_foreground))
-        if not tasks:
+            return {}, jobs if isinstance(jobs, list) else list(jobs), stats
+        if not jobs:
             return {}, [], stats
-        handle = self.install_phase(gen=gen, prep=prep, tasks=tasks)
+        window = getattr(self, '_render_window', None)
+        if window is not None and window.phases:
+            # Queue the earlier generation first. Its remaining worker tail can
+            # overlap classification on a free owner without returning to an old volume.
+            drain_render_results(self, window.progress, until=lambda: not window.phases)
+        tasks = iter_classification_tasks(prep.plans, jobs, selected_items=selected_items,
+                                          semantic=bool(prep.semantic_foreground))
+        handle = self.install_phase(gen=gen, prep=prep, tasks=())
         truth, remaining, error, settled = {}, [], None, False
         with tqdm(total=len(jobs), desc=f'Classifying original frames/tiles {prep.src.stem} [CUDA]') as progress:
             try:
-                # imap has its own result channel, separate from render callbacks.
-                results = self._pool.imap_unordered(_classification_task_entry,
-                    ((handle.payload_name, handle.payload_nbytes, task) for task in tasks),
-                    chunksize=1)
-                for index in range(len(tasks)):
-                    try:
-                        # Behind a rendering volume the first wait includes its FIFO queue tail.
-                        with (runtime_telemetry().span('pta.classify.gpu.first_result')
-                              if index == 0 else nullcontext()):
-                            foregrounds, declined, measured = next(results)
-                    except Exception as exc:
-                        # Settle every submitted task before releasing its shared payload.
+                results = queue.SimpleQueue()
+                pending, exhausted, first = 0, False, True
+                while pending or not exhausted:
+                    while not exhausted and pending < 2 * getattr(self, 'workers', 1):
+                        task = next(tasks, None)
+                        if task is None:
+                            exhausted = True
+                            break
+                        self._pool.apply_async(_classification_task_entry,
+                            ((handle.payload_name, handle.payload_nbytes, task),),
+                            callback=lambda result: results.put((result, None)),
+                            error_callback=lambda exc: results.put((None, exc)))
+                        pending += 1
+                    if not pending:
+                        break
+                    with (runtime_telemetry().span('pta.classify.gpu.first_result')
+                          if first else nullcontext()):
+                        result, failure = results.get()
+                    first = False
+                    pending -= 1
+                    if failure is not None:
+                        # Stop producing and join every admitted reader before unlinking.
+                        exhausted = True
                         if error is None:
-                            error = exc
+                            error = failure
                         continue
+                    foregrounds, declined, measured = result
                     truth.update(foregrounds)
                     remaining.extend(declined)
                     for name in stats:
@@ -3984,10 +4070,23 @@ class PersistentRenderPool:
         return truth, remaining, stats
 
     def close(self, *, terminate: bool = False) -> None:
+        window = getattr(self, '_render_window', None)
+        if not terminate and window is not None and window.phases:
+            try:
+                drain_render_results(self, window.progress, until=lambda: window.count == 0)
+            except BaseException:
+                self.close(terminate=True)
+                raise
+        if window is not None:
+            window.phases.clear()
+            window.staged = None
+            window.progress.clear()
+            window.unclaimed.clear()
         if self._pool is not None:
             if terminate:
                 self._pool.terminate()
             else:
+                self._mapping_fence.stop()
                 self._pool.close()
             self._pool.join()
             self._pool = None
@@ -3999,11 +4098,33 @@ class PersistentRenderPool:
 @runtime_telemetry_phase('pta.render.wait')
 def drain_render_results(pool: PersistentRenderPool, progress_by_gen: Mapping[int, VolumeRenderProgress], *, until: Callable[[], bool]) -> None:
     """Consume pool results (from any in-flight volume) until `until` holds."""
+    if until():
+        return
+    window = getattr(pool, '_render_window', None)
+    if window is not None and progress_by_gen is not window.progress:
+        for gen in tuple(window.unclaimed.keys() & progress_by_gen.keys()):
+            total, previous = window.unclaimed.pop(gen)
+            current = progress_by_gen[gen]
+            consumed = total - previous.pending_a
+            if consumed:
+                current.pending_a -= consumed
+                current.written += previous.written
+                current.foreground_counts.merge(previous.foreground_counts)
+                for subset, count in previous.flips_by_subset.items():
+                    current.flips_by_subset[subset] = current.flips_by_subset.get(subset, 0) + count
+                _merge_worker_warning_payload(current.warnings, previous.warnings.counts, previous.warnings.examples)
+                if current.pbar is not None:
+                    current.pbar.update(previous.written + sum(previous.flips_by_subset.values()))
+            if current.pending_a:
+                window.progress[gen] = current
+    take_result = (pool.results.get_for_reduction if isinstance(pool.results, RenderResultQueue)
+                   else pool.results.get)
     while not until():
         try:
-            meta, result, exc = pool.results.get(timeout=0.05)
+            completion = take_result(timeout=0.05)
         except queue.Empty:
             continue
+        meta, result, exc = completion
         gen, phase = int(meta[0]), str(meta[1])
         progress = progress_by_gen[gen]
         if exc is not None:
@@ -4020,6 +4141,12 @@ def drain_render_results(pool: PersistentRenderPool, progress_by_gen: Mapping[in
         progress.pending_a -= 1
         if progress.pbar is not None:
             progress.pbar.update(int(written) + task_flips)
+        if isinstance(completion, RenderCompletion):
+            window = pool._render_window
+            window.consumed(completion)
+            if progress.pending_a == 0:
+                window.progress.pop(gen, None)
+            window.fill(pool._dispatch_render, pack=pool._pool is not None)
 
 __all__ = [
     "ArrayAllocator",

@@ -15,7 +15,7 @@ from typing import Callable
 
 import numpy as np
 
-from .native_review_overview import NativeOverviewAccumulator, native_ijk_to_ras, overview_layout
+from .native_review_overview import NativeOverviewAccumulator, _read_overview, native_ijk_to_ras, overview_layout
 from .native_review_store import (
     _DEFAULT_CHUNK,
     _DIRECT_SCHEMA,
@@ -45,6 +45,98 @@ class ReviewLayer:
     bounds_tyx: tuple[tuple[int, int], ...] | None = None
 
 
+@dataclass(frozen=True)
+class PackedReviewLayer:
+    """Indexed, borrowed X-little-endian crop rows, valid until the layer iterator advances."""
+
+    metadata: dict
+    positions: np.ndarray
+    read_crop: Callable
+    extent_xyz: tuple
+    foreground_voxels: int
+
+
+_POPCOUNT = np.array([value.bit_count() for value in range(256)], np.uint8)
+
+
+def _crop_stats(rows):
+    by_byte = np.bitwise_or.reduce(rows, axis=0)
+    occupied = by_byte != 0
+    if not occupied.any():
+        return None
+    population = np.bitwise_count(rows) if hasattr(np, "bitwise_count") else _POPCOUNT[rows]
+    first, last = int(occupied.argmax()), len(occupied) - 1 - int(occupied[::-1].argmax())
+    low_bits, high_bits = int(by_byte[first]), int(by_byte[last])
+    ys = rows.any(axis=1)
+    return (int(population.sum(dtype=np.uint64)), int(ys.argmax()), len(ys) - 1 - int(ys[::-1].argmax()),
+            8 * first + (low_bits & -low_bits).bit_length() - 1, 8 * last + high_bits.bit_length() - 1)
+
+
+def _write_packed_layer(db, layer, row, shape, chunks, overview):
+    from .native_cpu import kernels
+
+    count = 0
+    lower, upper = list(shape), [-1, -1, -1]
+    band = None
+    band_z = None
+    bz, _, bx = chunks
+    if len(layer.positions):
+        left, right, top, bottom, front, back = layer.extent_xyz
+        lo, hi = _bounds(((front, back + 1), (top, bottom + 1), (left, right + 1)), shape)
+        aligned_x = left // bx * bx
+        band_width = (right - aligned_x + 8) // 8
+        height = bottom + 1 - top
+        band_bytes = min(bz, shape[0]) * height * band_width
+        overview_bytes = overview.data.nbytes if overview is not None else 0
+        # One packed band plus row-wise byte statistics, shifts, and the bounded
+        # navigation scratch. Source crops can be borrowed directly from an mmap.
+        # A streamed family reader owns one immutable cropped plane.
+        # _write_band also owns one codec block while zlib consumes it.
+        codec_bytes = 3 * math.prod(chunks) // 8 + 128
+        available = _PREPARATION_BYTES - band_bytes - height * band_width - overview_bytes - codec_bytes
+        if available < 32 + 16 * band_width:
+            raise ValueError("Review packed band exceeds its preparation memory bound")
+        for position in layer.positions:
+            z = int(position)
+            y, x, y_end, x_end, crop = layer.read_crop(z)
+            if not (lo[0] <= z < hi[0] and top <= y < y_end <= hi[1] and left <= x < x_end <= hi[2]):
+                raise ValueError("Review layer crop falls outside its settled extent")
+            next_z = z // bz * bz
+            if next_z != band_z:
+                if band is not None:
+                    _write_band(db, band, band_z, top, aligned_x, shape, chunks, row["logical_id"], row["cutoff_cent"])
+                    del band
+                band_z = next_z
+                band = np.zeros((min(bz, shape[0] - band_z), height, band_width), np.uint8)
+            width = int(x_end - x)
+            kernels.or_packed_crop_into_plane(band[z - band_z], crop, y - top, x - aligned_x, width)
+            # Limit packed statistics and pooled overview workspace. A single
+            # unusually wide row still makes progress.
+            row_step = max(1, min(1024 * 1024, available) // (32 + 16 * crop.shape[1]))
+            for start in range(0, len(crop), row_step):
+                rows = crop[start:start + row_step]
+                if width % 8:
+                    rows = rows.copy()
+                    rows[:, -1] &= (1 << (width % 8)) - 1
+                stats = _crop_stats(rows)
+                if stats is None:
+                    continue
+                occupied, min_y, max_y, min_x, max_x = stats
+                count += occupied
+                lower[0], upper[0] = min(lower[0], z), max(upper[0], z)
+                lower[1], upper[1] = min(lower[1], y + start + min_y), max(upper[1], y + start + max_y)
+                lower[2], upper[2] = min(lower[2], x + min_x), max(upper[2], x + max_x)
+                if overview is not None:
+                    overview.add_packed_plane(z, y + start, x, rows, width)
+            del crop, rows
+        _write_band(db, band, band_z, top, aligned_x, shape, chunks, row["logical_id"], row["cutoff_cent"])
+    _set_layer_stats(row, count, lower, upper)
+    if count != layer.foreground_voxels:
+        raise ValueError("Review packed layer count differs from its settled metadata")
+    if overview is not None:
+        row["_overview_sha256"] = overview.save(db, row["cutoff_cent"])
+
+
 def _bounds(bounds_tyx, shape):
     if bounds_tyx is None:
         return (0, 0, 0), shape
@@ -59,6 +151,10 @@ def _bounds(bounds_tyx, shape):
 
 
 def _write_layer(db, layer, row, shape, chunks, *, native_overview=False):
+    overview = NativeOverviewAccumulator(shape) if native_overview else None
+    if isinstance(layer, PackedReviewLayer):
+        _write_packed_layer(db, layer, row, shape, chunks, overview)
+        return
     lo, hi = _bounds(layer.bounds_tyx, shape)
     z0, y0, x0 = lo
     z1, y1, x1 = hi
@@ -66,7 +162,6 @@ def _write_layer(db, layer, row, shape, chunks, *, native_overview=False):
     count = 0
     lower = list(shape)
     upper = [-1, -1, -1]
-    overview = NativeOverviewAccumulator(shape) if native_overview else None
     if all(a < b for a, b in zip(lo, hi)):
         x_aligned = (x0 // bx) * bx
         x_shift = x0 - x_aligned
@@ -105,14 +200,18 @@ def _write_layer(db, layer, row, shape, chunks, *, native_overview=False):
                     slab = padded
                 band[first - band_z:last - band_z] = np.packbits(slab, axis=-1, bitorder="little")
             _write_band(db, band, band_z, y0, x_aligned, shape, chunks, row["logical_id"], row["cutoff_cent"])
+    _set_layer_stats(row, count, lower, upper)
+    if overview is not None:
+        row["_overview_sha256"] = overview.save(db, row["cutoff_cent"])
+
+
+def _set_layer_stats(row, count, lower, upper):
     row["foreground_voxels"] = count
     row["empty_segment"] = count == 0
     row["extent_xyz"] = (
         [value for pair in zip(reversed(lower), reversed(upper)) for value in pair]
         if count else [0, -1, 0, -1, 0, -1]
     )
-    if overview is not None:
-        overview.save(db, row["cutoff_cent"])
 
 
 def _cutoffs(values, default):
@@ -153,6 +252,56 @@ def _metadata(review_id, grid_id, shape_tyx, native_shape_tyx, geometry, cutoffs
                 axial_crop=axial_crop)
 
 
+def _initialize_archive(db):
+    # Only the private, rebuildable staging database is unsynchronized.
+    db.execute("PRAGMA page_size=16384")
+    db.execute("PRAGMA journal_mode=OFF")
+    db.execute("PRAGMA synchronous=OFF")
+    db.execute("CREATE TABLE review(document TEXT NOT NULL)")
+    db.execute(
+        "CREATE TABLE blocks(lid TEXT NOT NULL, cutoff INTEGER NOT NULL, z INTEGER NOT NULL,"
+        "y INTEGER NOT NULL,x INTEGER NOT NULL,packed BLOB NOT NULL,digest BLOB NOT NULL,"
+        "PRIMARY KEY(lid,cutoff,z,y,x)) WITHOUT ROWID"
+    )
+
+
+def _seal_archive(db, metadata, rows, expected_layer_keys=None):
+    groups, keys = defaultdict(list), set()
+    for row in rows:
+        key = row["logical_id"], row["cutoff_cent"]
+        if key in keys or key[1] not in metadata["cutoffs"]:
+            raise ValueError(f"Review contains a duplicate or unexpected layer: {key}")
+        keys.add(key)
+        groups[key[1]].append(row)
+    if expected_layer_keys is not None and keys != set(expected_layer_keys):
+        raise ValueError("Review layer inventory is incomplete or differs from the requested outputs")
+    layers = _layer_catalogue(
+        ({"cutoff_cent": cutoff, "segments": rows} for cutoff, rows in groups.items()),
+        metadata["cutoffs"],
+    )
+    globals_ = [layer for layer in layers.values() if layer["role"] == "global"]
+    if len(globals_) != 1 or tuple(globals_[0]["cutoffs"]) != metadata["cutoffs"]:
+        raise ValueError("A complete review needs one logical Global at every cutoff")
+    if metadata["grid_role"] == "native":
+        shape = overview_layout(metadata["shape"])[1]
+        commitments = {}
+        for cutoff, records in groups.items():
+            expected = next(row["_overview_sha256"] for row in records if row["role"] == "global")
+            _, packed = _read_overview(db, cutoff, shape)
+            if hashlib.sha256(packed).hexdigest() != expected:
+                raise ValueError("Native navigation overview differs from its sealed digest")
+            commitments[cutoff] = expected
+        metadata["overview_sha256"] = commitments
+    metadata["layers"] = layers
+    metadata["block_inventory"] = _block_inventory(db)
+    # Normalize integer catalogue keys before hashing as JSON object keys.
+    metadata = json.loads(json.dumps(metadata, allow_nan=False))
+    metadata["identity"] = metadata["manifest_sha256"] = _archive_digest(metadata)
+    db.execute("INSERT INTO review VALUES (?)", (json.dumps(metadata, allow_nan=False),))
+    db.execute("CREATE INDEX blocks_region ON blocks(z,y,x,cutoff,lid)")
+    db.commit()
+
+
 def _write_archive(destination, metadata, emit, expected_layer_keys):
     from .json_publication import _fsync_parent_directory
     from .run_transport import _publish_fresh
@@ -164,45 +313,28 @@ def _write_archive(destination, metadata, emit, expected_layer_keys):
     with tempfile.TemporaryDirectory(prefix=".xta-review-build-", dir=destination.parent) as work:
         stage = Path(work) / "review.sqlite"
         with closing(sqlite3.connect(stage)) as db:
-            # Only the private, rebuildable staging database is unsynchronized.
-            db.execute("PRAGMA page_size=16384")
-            db.execute("PRAGMA journal_mode=OFF")
-            db.execute("PRAGMA synchronous=OFF")
-            db.execute("CREATE TABLE review(document TEXT NOT NULL)")
-            db.execute(
-                "CREATE TABLE blocks(lid TEXT NOT NULL, cutoff INTEGER NOT NULL, z INTEGER NOT NULL,"
-                "y INTEGER NOT NULL,x INTEGER NOT NULL,packed BLOB NOT NULL,digest BLOB NOT NULL,"
-                "PRIMARY KEY(lid,cutoff,z,y,x)) WITHOUT ROWID"
-            )
-            groups, keys = defaultdict(list), set()
-            for row in emit(db):
-                key = row["logical_id"], row["cutoff_cent"]
-                if key in keys or key[1] not in metadata["cutoffs"]:
-                    raise ValueError(f"Review contains a duplicate or unexpected layer: {key}")
-                keys.add(key)
-                groups[key[1]].append(row)
-            if expected_layer_keys is not None and keys != set(expected_layer_keys):
-                raise ValueError("Review layer inventory is incomplete or differs from the requested outputs")
-            layers = _layer_catalogue(
-                ({"cutoff_cent": cutoff, "segments": rows} for cutoff, rows in groups.items()),
-                metadata["cutoffs"],
-            )
-            globals_ = [layer for layer in layers.values() if layer["role"] == "global"]
-            if len(globals_) != 1 or tuple(globals_[0]["cutoffs"]) != metadata["cutoffs"]:
-                raise ValueError("A complete review needs one logical Global at every cutoff")
-            metadata["layers"] = layers
-            metadata["block_inventory"] = _block_inventory(db)
-            # Normalize integer catalogue keys before hashing as JSON object keys.
-            metadata = json.loads(json.dumps(metadata, allow_nan=False))
-            metadata["identity"] = metadata["manifest_sha256"] = _archive_digest(metadata)
-            db.execute("INSERT INTO review VALUES (?)", (json.dumps(metadata, allow_nan=False),))
-            db.execute("CREATE INDEX blocks_region ON blocks(z,y,x,cutoff,lid)")
-            db.commit()
+            _initialize_archive(db)
+            _seal_archive(db, metadata, emit(db), expected_layer_keys)
         with stage.open("rb+") as stream:
             os.fsync(stream.fileno())
         _publish_fresh(stage, destination)
         _fsync_parent_directory(destination.parent)
     return destination
+
+
+def _emit_layers(db, metadata, layers):
+    seen = set()
+    for layer in layers:
+        row = dict(layer.metadata)
+        lid, cutoff = row["logical_id"], row["cutoff_cent"]
+        if (not isinstance(lid, str) or not lid or type(cutoff) is not int
+                or cutoff not in metadata["cutoffs"] or (lid, cutoff) in seen):
+            raise ValueError("Invalid or duplicate review layer")
+        seen.add((lid, cutoff))
+        row.setdefault("segment_id", _archive_digest([metadata["sweep_id"], metadata["grid_id"], lid, cutoff]))
+        _write_layer(db, layer, row, metadata["shape"], metadata["chunk_shape"],
+                     native_overview=metadata["grid_role"] == "native" and row.get("role") == "global")
+        yield row
 
 
 def write_review_archive(destination, *, review_id, grid_id, shape_tyx, native_shape_tyx, geometry,
@@ -217,21 +349,7 @@ def write_review_archive(destination, *, review_id, grid_id, shape_tyx, native_s
     metadata = _metadata(review_id, grid_id, shape_tyx, native_shape_tyx, geometry, cutoffs_cent,
                          default_cutoff_cent, chunk_shape, source_record, axial_crop)
 
-    def emit(db):
-        seen = set()
-        for layer in layers:
-            row = dict(layer.metadata)
-            lid, cutoff = row["logical_id"], row["cutoff_cent"]
-            if (not isinstance(lid, str) or not lid or type(cutoff) is not int
-                    or cutoff not in metadata["cutoffs"] or (lid, cutoff) in seen):
-                raise ValueError("Invalid or duplicate review layer")
-            seen.add((lid, cutoff))
-            row.setdefault("segment_id", _archive_digest([review_id, grid_id, lid, cutoff]))
-            _write_layer(db, layer, row, metadata["shape"], metadata["chunk_shape"],
-                         native_overview=metadata["grid_role"] == "native" and row.get("role") == "global")
-            yield row
-
-    return _write_archive(destination, metadata, emit, expected_layer_keys)
+    return _write_archive(destination, metadata, lambda db: _emit_layers(db, metadata, layers), expected_layer_keys)
 
 
 def _source_without_scalar_cutoff(source):
@@ -278,6 +396,9 @@ def merge_review_archives(destination, branches, *, review_id, source_record=Non
             limit = math.prod(first.chunk_shape) // 8
             limit += limit // 100 + 128
             for cutoff, store in stores.items():
+                commitment = store.overview_digests.get(str(cutoff))
+                legacy_overview = (NativeOverviewAccumulator(store.shape)
+                                   if store.grid_role == "native" and commitment is None else None)
                 with store.read_connection() as source:
                     for lid, cent, z, y, x, size, payload, sha in source.execute(
                         "SELECT lid,cutoff,z,y,x,length(packed),substr(packed,1,?),digest "
@@ -286,27 +407,32 @@ def merge_review_archives(destination, branches, *, review_id, source_record=Non
                         if (lid not in store.layers or cent != cutoff or size > limit
                                 or hashlib.sha256(payload).digest() != sha):
                             raise ValueError("Review branch has an invalid compressed block")
-                        store.block_bounds((z, y, x))
+                        bounds = store.block_bounds((z, y, x))
+                        if legacy_overview is not None and lid == store.global_layer_id:
+                            depth, height, width = (b - a for a, b in bounds)
+                            packed = store._decode_packed_row(lid, cutoff, (z, y, x), (size, payload, sha),
+                                                              (depth, height, (width + 7) // 8), width)
+                            legacy_overview.add(tuple(a for a, _ in bounds), np.unpackbits(
+                                packed, axis=-1, count=width, bitorder="little"))
                         db.execute("INSERT INTO blocks VALUES (?, ?, ?, ?, ?, ?, ?)",
                                    (lid, cent, z, y, x, payload, sha))
                     if store.grid_role == "native":
-                        packed_size = (math.prod(overview_layout(first.shape)[1]) + 7) // 8
-                        maximum = packed_size + packed_size // 100 + 128
-                        row = source.execute(
-                            "SELECT length(packed),substr(packed,1,?) FROM native_overviews WHERE cutoff=?",
-                            (maximum, cutoff),
-                        ).fetchone()
-                        if row is None or row[0] != len(row[1]):
-                            raise ValueError("Review branch has no complete native overview")
+                        if legacy_overview is not None:
+                            commitment = hashlib.sha256(np.packbits(legacy_overview.data, bitorder="little")).hexdigest()
+                        compressed, packed = _read_overview(source, cutoff, overview_layout(first.shape)[1])
+                        if hashlib.sha256(packed).hexdigest() != commitment:
+                            raise ValueError("Native navigation overview differs from its sealed digest")
                         db.execute("CREATE TABLE IF NOT EXISTS native_overviews "
                                    "(cutoff INTEGER PRIMARY KEY, packed BLOB NOT NULL)")
-                        db.execute("INSERT INTO native_overviews VALUES (?, ?)", (cutoff, row[1]))
+                        db.execute("INSERT INTO native_overviews VALUES (?, ?)", (cutoff, compressed))
                 for lid, layer in store.layers.items():
                     row = dict(layer["segments_by_cutoff"][str(cutoff)])
                     row.update(logical_id=lid, cutoff_cent=cutoff, role=layer["role"],
                                segment_name=layer["name"], color_rgb=layer["color"],
                                empty_segment=row["foreground_voxels"] == 0,
                                extent_xyz=layer["extent_by_cutoff"][cutoff])
+                    if store.grid_role == "native" and layer["role"] == "global":
+                        row["_overview_sha256"] = commitment
                     yield row
 
         return _write_archive(destination, metadata, emit, None)

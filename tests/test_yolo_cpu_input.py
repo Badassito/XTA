@@ -454,7 +454,7 @@ class YoloCpuInputTests(unittest.TestCase):
                 owner.retire(descriptor)
                 self.assertTrue(entered.wait(3))
                 self.assertEqual(owner.bytes,432)
-                self.assertEqual(owner.reserved_bytes,100000)
+                self.assertEqual(owner.reserved_bytes,432)
                 self.assertFalse(owner.ready(descriptor))
                 self.assertEqual(owner.snapshot()['retiring_packets'],1)
             finally:

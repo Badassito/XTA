@@ -53,6 +53,31 @@ class PtaPipelineDepth:
     worst_pair_bytes: int | None = None
 
 
+class PtaHostAdmission:
+    """Reserve the host volume backing and workspace for each live generation.
+
+    The budget is a starting headroom sample, so replacing a reservation does
+    not subtract the same allocated bytes from a later headroom sample. A lone
+    generation gets one ordinary attempt even when its size or budget is
+    unknown, or its estimate exceeds the overlap allowance.
+    """
+
+    def __init__(self, available_bytes: int | None):
+        self.limit = None if available_bytes is None else max(0, available_bytes) * 7 // 10
+        self.live: dict[int, tuple[str, int | None]] = {}
+
+    def admit(self, generation: int, phase: str, size: int | None) -> bool:
+        others = [amount for gen, (_, amount) in self.live.items() if gen != generation]
+        if others and (size is None or self.limit is None or None in others
+                       or size + sum(others) > self.limit):
+            return False
+        self.live[generation] = (phase, size)
+        return True
+
+    def retire(self, generation: int) -> None:
+        del self.live[generation]
+
+
 def resolve_pta_pipeline_depth(*, requested_depth: int, volume_count: int,
                                resident_estimates: Sequence[int | None] = (),
                                available_bytes: int | None = None) -> PtaPipelineDepth:

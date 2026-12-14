@@ -45,6 +45,17 @@ def evidence_root(path: Path) -> Path:
     return path
 
 
+def workspace_scratch() -> Path:
+    """Use the main checkout's sibling Scratch even from a linked worktree."""
+    if (ROOT / ".git").is_file():
+        common = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            encoding="utf-8",
+        ).strip()
+        return Path(common).parent.parent / "Scratch"
+    return ROOT.parent / "Scratch"
+
+
 def windows_command(args, evidence: Path) -> list[str]:
     prefix = ["wsl.exe", "--distribution", args.wsl_distro, "--exec"]
 
@@ -55,7 +66,7 @@ def windows_command(args, evidence: Path) -> list[str]:
         result = subprocess.check_output([*prefix, "wslpath", "-a", "-u", windows_path], encoding="utf-8")
         return result.removesuffix("\n").removesuffix("\r")
 
-    scratch = Path.home() / "Documents/ChatGPT/Scratch"
+    scratch = workspace_scratch() if not (args.linux_python and args.toolchain) else None
     python = linux_path(args.linux_python or scratch / LINUX_PYTHON)
     kit = linux_path(args.toolchain or scratch / TOOLCHAIN)
     script = linux_path(Path(__file__))

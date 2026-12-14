@@ -47,7 +47,7 @@ def test_prepared_pixels_offsets_and_last_borrower_survive_native_handoff(tmp_pa
             run.start_transport()
             run.declare(dict(original, slice_count=1), dict(original, task_id=2, slice_start=1, slice_count=2))
             run.drain_until(lambda: run.native.snapshot()['dispatched'] >= 1)
-            assert run.native.snapshot()['byte_capacity'] + owner.max_bytes == 100000
+            assert run.native.snapshot()['byte_capacity'] + owner.bytes == 100000
             first = run.take(0)
             assert first['cpu_input_offset'] == 0
             mapping = np.memmap(first['cpu_input_path'], mode='r', dtype=np.uint8,
@@ -197,8 +197,8 @@ def test_unused_cpu_input_grant_can_be_partitioned_without_refunding_live_pixels
             run.worker(0)
             run.declare(dict(descriptor, result_mode='direct_union', processing_shape=(1, 1, 10001)))
             assert owner.bytes == before
-            assert owner.reserved_bytes == 19999
-            assert run.native.snapshot()['byte_capacity'] == 10001
+            assert owner.reserved_bytes == before
+            assert run.native.snapshot()['byte_capacity'] == 30000 - before
             assert owner.reserved_bytes + run.native.snapshot()['byte_capacity'] == 30000
     finally:
         owner.shutdown()

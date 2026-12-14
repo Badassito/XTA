@@ -257,10 +257,16 @@ from .pta_workers import (
     set_worker_static_context,
 )
 from .pta_scheduler import (
+    PtaHostAdmission,
     plan_pta_cpu_budget,
     resolve_gpu_worker_layout,
     resolve_pta_pipeline_depth,
 )
+from .pta_phase_memory import (
+    preparation_bytes, prepared_backing_bytes, raw_load_bytes, render_workspace_bytes,
+    sequence_frames_fit_decode_plane, spherical_workspace_bytes,
+)
+from .pta_phase_transport import RetainedRenderCandidates
 from .unification.channels import channel_layout_from_format, expand_channel_variants as expand_v18_channel_variants
 from .workspace import _cgroup_memory_headroom_bytes, _read_meminfo_bytes
 from .unification.runtime import compile_physical_views
@@ -604,25 +610,32 @@ def available_memory_budget_bytes() -> Optional[int]:
     return budget
 
 
-def estimate_spec_resident_bytes(spec: object) -> Optional[int]:
-    """Conservative source+cube image/mask resident estimate for depth-2 guard."""
+def _probe_spec_shape(spec: object, *, metadata_only: bool = True) -> Optional[Tuple[int, int, int]]:
     try:
-        t_dim = int(getattr(spec, "frame_count_hint"))
         if str(getattr(spec, "kind")) == "sequence":
             image_map = getattr(spec, "image_paths_by_index")
-            first_path = image_map[sorted(image_map)[0]]
-            h, w = probe_image_dimensions(first_path)
+            t_dim = len(image_map)
+            first_path = image_map[min(image_map)]
+            h, w = probe_image_dimensions(first_path, metadata_only=metadata_only)
         else:
             video_path = getattr(spec, "video_path")
             info = getattr(spec, "video_info_hint", None) or ffprobe_info(video_path)
+            t_dim = int(info["num_frames"])
             h, w = int(info["height"]), int(info["width"])
-        target = cubic_target_shape((t_dim, h, w))
-        source_pair = 2 * int(t_dim) * int(h) * int(w)
-        processed_pair = 2 * int(target[0]) * int(target[1]) * int(target[2])
-        # Allow for resize/filter scratch and worker-local frame buffers.
-        return int(math.ceil(1.35 * float(source_pair + processed_pair)))
+        return (t_dim, h, w) if min(t_dim, h, w) > 0 else None
     except Exception:
         return None
+
+
+def _baseline_resident_bytes(shape: Optional[Tuple[int, int, int]]) -> Optional[int]:
+    if shape is None:
+        return None
+    return math.ceil(1.35 * (2 * math.prod(shape) + 2 * math.prod(cubic_target_shape(shape))))
+
+
+def estimate_spec_resident_bytes(spec: object) -> Optional[int]:
+    """Historical depth estimate used to preserve the numerical preprocessing route."""
+    return _baseline_resident_bytes(_probe_spec_shape(spec))
 
 
 # ---------------------------------------------------------------------------
@@ -4665,25 +4678,36 @@ def main(
             "--augmentation_ratio=1.0 retains only originals; use a value >1.0 to emit augmented copies",
         )
     specs = discover_volume_specs(args.input, force=bool(args.force), warnings=warnings)
-    available_bytes = available_memory_budget_bytes() if int(args.pipeline_depth) >= 2 and len(specs) > 1 else None
-    estimates = [estimate_spec_resident_bytes(spec) for spec in specs] if available_bytes is not None else []
+    available_bytes = available_memory_budget_bytes() if len(specs) > 1 else None
+    source_shapes = [_probe_spec_shape(spec) for spec in specs] if len(specs) > 1 else [None] * len(specs)
+    estimates = [_baseline_resident_bytes(shape) for shape in source_shapes]
+    if (int(args.pipeline_depth) == 2 and available_bytes is not None and topology.cuda_device_ids
+            and (args.enable_3d_void_fill or args.gaussian_smoothing > 0)):
+        # A codec unsupported by the header reader can still be readable by
+        # OpenCV. The historical numerical route used that probe. Run it alone
+        # before the pool or any speculative volume exists, retaining the
+        # unknown size for live phase admission until the real source loads.
+        for index, shape in enumerate(source_shapes):
+            if shape is None:
+                estimates[index] = _baseline_resident_bytes(
+                    _probe_spec_shape(specs[index], metadata_only=False))
     depth_plan = resolve_pta_pipeline_depth(requested_depth=int(args.pipeline_depth),
         volume_count=len(specs), resident_estimates=estimates, available_bytes=available_bytes)
     effective_pipeline_depth = depth_plan.effective_depth
-    if depth_plan.memory_limited:
-        message = (
-            f"requested depth=2 estimated adjacent resident/scratch={depth_plan.worst_pair_bytes / GIB:.1f} GiB "
-            f"exceeds 70% of currently available/cgroup memory={available_bytes / GIB:.1f} GiB "
-            "(clean inactive file cache counted as available); using depth=1"
-        )
-        warnings.add("pipeline_depth_reduced_for_memory", message)
-        print(f"WARNING: {message}", file=sys.stderr)
+    # Depth used to select preprocessing devices. Keep that numerical policy
+    # independent of current admissions, including the original unknown-budget case.
+    host_headroom = available_bytes
+    if host_headroom is None and len(specs) > 1 and os.name == "nt":
+        from .publication_memory import publication_ram_headroom
+        host_headroom = publication_ram_headroom()
+    admission = PtaHostAdmission(host_headroom)
+    pipeline_cap = min(int(args.pipeline_depth), max(1, len(specs)))
     cpu_budget = plan_pta_cpu_budget(worker_budget=workers,
         requested_frame_workers=int(args.frame_workers), allowed_cpus=topology.allowed_cpus,
         worker_cpu_order=topology.worker_cpu_order,
         gpu_count=len(topology.cuda_device_ids) if gpu_offline_active else 0,
         gpu_cpu_sets=topology.gpu_cpu_sets if gpu_offline_active else (),
-        topology_aware=bool(args.topology_aware), overlapping=depth_plan.overlapping)
+        topology_aware=bool(args.topology_aware), overlapping=pipeline_cap > 1)
     workers = cpu_budget.worker_budget
     frame_workers, gpu_render_threads = cpu_budget.frame_workers, cpu_budget.gpu_render_threads
     render_cpu_order = cpu_budget.render_cpu_order
@@ -4721,6 +4745,8 @@ def main(
     default_output = Path.cwd() / input_dirs[0].name
     out_dir = Path(args.output).expanduser().resolve() if args.output else default_output
     v18_input_identities = capture_v18_pta_input_identities(specs)
+    largest_image_files = [max((image["size_bytes"] for image in record["image_paths"]), default=0)
+                           for record in v18_input_identities]
     validate_fresh_output_safety(
         out_dir,
         input_dir=input_dirs,
@@ -4851,8 +4877,7 @@ def main(
         )
         use_shared_volumes = render_backend == "process"
         volume_allocator: Optional[ArrayAllocator] = make_volume_allocator(True) if use_shared_volumes else None
-        pipeline_enabled = int(effective_pipeline_depth) >= 2 and len(pending_specs) > 1
-        if pipeline_enabled and bool(args.topology_aware) and planning_cpu_order:
+        if pipeline_cap > 1 and bool(args.topology_aware) and planning_cpu_order:
             print(f"Topology plan: loading and preparation share allocated CPUs {list(planning_cpu_order)} with rendering")
         print(
             f"Persistent render pool: backend={render_backend}, "
@@ -4860,7 +4885,7 @@ def main(
             f"ranks={frame_workers}{' (one CUDA owner per selected GPU)' if gpu_offline_active else ''}, "
             f"gpu_cpu_render_threads={int(gpu_render_threads) if gpu_offline_active else 'N/A'}, "
             f"shared_memory_volumes={'on' if use_shared_volumes else 'off'}, source_frame_grouping=on, "
-            f"pipeline_depth={int(effective_pipeline_depth)}, "
+            f"pipeline_depth_cap={pipeline_cap}, "
             f"jpeg_output_backend={str(args.jpeg_encode_backend)}, "
             f"tiff_output_backend={str(getattr(args, 'tiff_encode_backend', 'auto'))}, "
             f"gpu_batch_size={int(args.gpu_batch_size)}"
@@ -4875,6 +4900,9 @@ def main(
         pending_loads: Dict[int, Tuple[Future, WarningLog]] = {}
         states: Dict[int, Dict[str, object]] = {}
         progress_by_gen: Dict[int, VolumeRenderProgress] = {}
+        phase_backing: Dict[int, Optional[int]] = {}
+        phase_metadata: Dict[int, int] = {}
+        verified_decode_planes: Dict[int, bool] = {}
 
         def _release_source_volume(src: SourceVolume) -> None:
             """Release a prefetched source that never reached a render state."""
@@ -4967,7 +4995,6 @@ def main(
             with runtime_telemetry().span('pta.input.wait'):
                 current_src = future.result()
             states[spec_index] = {"gen": int(spec_index), "source": current_src, "prep": None, "handles": []}
-            _submit_load(spec_index + 1)  # depth-1 prefetch, no fork constraint (G2)
             spec = pending_specs[spec_index]
             # pta_input_options.json overrides; the CLI values are the defaults.
             volume_fraction, volume_cpr, volume_args = resolve_volume_options(spec, args, fraction=fraction)
@@ -5254,6 +5281,12 @@ def main(
             progress = VolumeRenderProgress(stem=prep.src.stem, warnings=state["warnings"])  # type: ignore[arg-type]
             state["progress"] = progress
             progress_by_gen[gen] = progress
+            workspace = render_workspace_bytes(prep, workers=frame_workers,
+                batch_size=max(2 * int(args.gpu_batch_size), gpu_render_threads) if gpu_offline_active else 1,
+                overlay_workers=int(args.overlay_workers), overlay_pending_frames=int(args.overlay_pending_frames),
+                overlay_tile_writer_limit=int(args.overlay_tile_writer_limit))
+            render_bytes = prepared_backing_bytes(prep) + workspace
+            _admit_after_drain(gen, "render", render_bytes)
             volume_publication_selected = bool(
                 bool(getattr(args, "save_images", True))
                 or (
@@ -5268,7 +5301,7 @@ def main(
                     "images nor available labels/binary masks was selected"
                 )
                 return
-            retained = [c for c in physical if c.keep]
+            retained = RetainedRenderCandidates(physical)
             if not retained:
                 print(f"{prep.src.stem}: no surviving candidates to render")
                 return
@@ -5322,7 +5355,7 @@ def main(
             if tasks:
                 handle = render_pool.install_phase(gen=gen, prep=prep, tasks=tasks)
                 state["handles"].append(handle)  # type: ignore[union-attr]
-                progress.pending_a = render_pool.submit_phase(handle, meta=(gen, "A"))
+                progress.pending_a = render_pool.submit_phase(handle, meta=(gen, "A"), progress=progress)
                 runtime_trace_event('pta.render_submitted', stem=prep.src.stem,
                                     tasks=len(tasks), candidates=len(retained))
 
@@ -5388,6 +5421,7 @@ def main(
                 binary_publication.extend(write_candidate_binary_videos(
                     out_dir, physical, split_active=bool(split_active),
                     fps=float(prep.src.fps), expected_count=int(written_effective),
+                    encoder_thread_budget=int(workers),
                 ))
 
             if prep.save_overlay:
@@ -5453,28 +5487,92 @@ def main(
 
             # G2: workers have finished with this volume.  Drop parent-side
             # array views, close the mappings, and unlink their names.
+            render_pool.retire_generation(int(state["gen"]))
             _release_render_state(state)
             runtime_trace_event('pta.volume_complete', stem=spec.stem, written=written_effective)
 
+        def _settle_oldest() -> None:
+            oldest = next(iter(states))
+            state = states[oldest]
+            progress = state["progress"]
+            drain_render_results(render_pool, progress_by_gen, until=lambda: progress.pending_a == 0)
+            _finalize_volume(state)
+            del states[oldest]
+            admission.retire(oldest)
+            phase_backing.pop(oldest)
+            phase_metadata.pop(oldest, None)
+
+        def _reserve(index: int, phase: str, amount: Optional[int]) -> bool:
+            total = None if amount is None else amount + phase_metadata.get(index, 0)
+            accepted = admission.admit(index, phase, total)
+            if accepted:
+                phase_backing[index] = amount
+            runtime_trace_event('pta.host_phase_admission', generation=index, phase=phase,
+                estimated_bytes=total, budget_bytes=admission.limit, admitted=accepted)
+            return accepted
+
+        def _admit_after_drain(index: int, phase: str, amount: Optional[int]) -> None:
+            while not _reserve(index, phase, amount):
+                _settle_oldest()
+
+        def _admit_payload(index: int, serialized_bytes: int, private_bytes: int) -> None:
+            # The parent maps one payload. Each rank caches one decoded plan.
+            # Keep the largest reservation until even idle ranks acknowledge.
+            scratch = (spherical_workspace_bytes(states[index]["prep"].plans, owners=frame_workers)
+                       if gpu_offline_active else 0)
+            phase_metadata[index] = max(phase_metadata.get(index, 0),
+                serialized_bytes + frame_workers * private_bytes + scratch)
+            _admit_after_drain(index, admission.live[index][0], phase_backing[index])
+
+        render_pool.admit_phase_payload = _admit_payload
+
+        def _admit_load(index: int, *, required: bool) -> None:
+            if index >= len(pending_specs) or index in pending_loads:
+                return
+            amount = raw_load_bytes(pending_specs[index], source_shapes[index], workers=io_workers,
+                image_file_bytes=largest_image_files[index],
+                jpeg_batch_size=int(args.jpeg_batch_size), jpeg_device_count=(
+                    len(topology.cuda_device_ids) if str(args.jpeg_decode_backend) != "opencv" else 0))
+            if admission.live and amount is not None:
+                if index not in verified_decode_planes:
+                    verified_decode_planes[index] = sequence_frames_fit_decode_plane(
+                        pending_specs[index], source_shapes[index])
+                if not verified_decode_planes[index]:
+                    amount = None
+            if required:
+                _admit_after_drain(index, "raw", amount)
+            elif not _reserve(index, "raw", amount):
+                return
+            _submit_load(index)
+
         load_executor_stopped = False
         try:
-            _submit_load(0)
-            states[0] = _plan_volume(0)
-            _submit_phase_a(states[0])
             for spec_index in range(len(pending_specs)):
-                state = states[spec_index]
-                progress: VolumeRenderProgress = state["progress"]  # type: ignore[assignment]
-                if pipeline_enabled and spec_index + 1 < len(pending_specs):
-                    # G5: plan volume k+1 on the parent while volume k renders.
-                    states[spec_index + 1] = _plan_volume(spec_index + 1)
-                    # Free workers can start the next volume while this one drains.
-                    _submit_phase_a(states[spec_index + 1])
-                drain_render_results(render_pool, progress_by_gen, until=lambda p=progress: p.pending_a == 0)
-                _finalize_volume(state)
-                del states[spec_index]
-                if not pipeline_enabled and spec_index + 1 < len(pending_specs):
-                    states[spec_index + 1] = _plan_volume(spec_index + 1)
-                    _submit_phase_a(states[spec_index + 1])
+                if len(states) >= pipeline_cap:
+                    _settle_oldest()
+                _admit_load(spec_index, required=True)
+                loaded = pending_loads[spec_index][0].result()
+                _, cpr, volume_args = resolve_volume_options(pending_specs[spec_index], args, fraction=fraction)
+                native_only = (loaded.matched_frame_indices is not None
+                    or _sequence_has_index_gaps(loaded.kind, loaded.encoded_indices)
+                    or effective_class(loaded.volume_class, force=bool(volume_args.force)) == "partially_labeled")
+                target = loaded.volume.shape if native_only else cubic_target_shape(loaded.volume.shape)
+                amount = preparation_bytes(loaded, volume_args, native_only=native_only,
+                    target_shape=target, workers=planning_workers, cpr=cpr)
+                if (effective_pipeline_depth == 1 and gpu_offline_active and not native_only
+                        and loaded.label_source in ("yolo", "nrrd")
+                        and (volume_args.enable_3d_void_fill or volume_args.gaussian_smoothing > 0)):
+                    # This run's established preprocessing route can use CUDA.
+                    # Reserve exclusive preparation so device pressure cannot
+                    # turn that operation into a CPU fallback.
+                    amount = None
+                del loaded
+                _admit_after_drain(spec_index, "prepare", amount)
+                states[spec_index] = _plan_volume(spec_index)
+                _submit_phase_a(states[spec_index])
+                _admit_load(spec_index + 1, required=False)
+            while states:
+                _settle_oldest()
         except BaseException:
             # Stop workers before unlinking blocks they may still be reading.
             # Also join the one prefetch thread so a late allocation cannot

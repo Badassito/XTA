@@ -188,7 +188,7 @@ class SparseComponentRetirementTests(unittest.TestCase):
                 failures.append(True)
                 raise RuntimeError('JIT failed')
 
-            with mock.patch.object(assembly, '_numba_sparse_component_scatter_crop', new=fail_scatter):
+            with mock.patch.object(assembly, '_native_sparse_component_scatter_crop', new=fail_scatter):
                 with self.assertRaisesRegex(RuntimeError, 'JIT failed'):
                     assembly.materialize_interpolation_component_nrrd_view_layer(path, **_parameters(root, view, int(data.sum())))
             self.assertEqual(len(failures), 1)

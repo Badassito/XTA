@@ -258,7 +258,7 @@ capacity to the transient pool without increasing their combined ceiling. The
 dense floor retains the inference allowance, the original CPU-input cache budget
 and two allocations of the largest full parent in the actual task inventory, and is
 never below twice the inference allowance. Individual memory charges are unchanged.
-Policy groups, tiles, CPU/hybrid detectors, explicit dense/transient overrides
+Policy groups, tiles, CPU detectors, explicit dense/transient overrides
 and existing resource owners keep the previous split.
 `sam.parent_memory_partition` records the resolved split and its inputs. This can
 admit more parent preparation; it does not guarantee that every configured parent

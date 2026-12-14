@@ -138,6 +138,18 @@ class JsonPublicationTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), b"previous")
             self.assertEqual(list(Path(temp_dir).glob(".*")), [])
 
+    def test_transient_replace_failure_preserves_previous_record_and_cleans_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "handoff.json"
+            destination.write_bytes(b'{"previous": true}')
+            with mock.patch.object(
+                json_publication.os, "replace", side_effect=OSError(errno.EIO, "replace failed")
+            ):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    json_publication.write_json_atomic(destination, {"next": True}, durable=False)
+            self.assertEqual(json.loads(destination.read_bytes()), {"previous": True})
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
+
     def test_concurrent_writers_use_independent_stages(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir) / "manifest.json"

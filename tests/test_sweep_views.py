@@ -4,11 +4,12 @@ import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from XTA import sweep_views as views
+from XTA import json_publication, sweep_views as views
 
 
 @pytest.fixture
@@ -69,6 +70,33 @@ def test_exact_multi_range_hydration_and_stats_without_dense_bounds_scan(family)
         meta=json.loads((Path(receipt['path'])/'metadata.json').read_text())
         assert meta['metrics']['full_plane_bounds_scans']==0
         assert meta['metrics']['encoded_crop_pixels']<2*np.prod(shape)
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_private_range_and_view_receipts_publish_without_sync(family, monkeypatch, fallback):
+    shape = (1, 4, 5)
+    task = writer(shape)
+    file_sync = Mock(side_effect=AssertionError('Private range and view receipts must not sync files'))
+    dir_sync = Mock(side_effect=AssertionError('Private range and view receipts must not sync directories'))
+    monkeypatch.setattr(json_publication.os, 'fsync', file_sync)
+    monkeypatch.setattr(json_publication, '_fsync_parent_directory', dir_sync)
+
+    if fallback:
+        receipt = task.abort('explicit fallback')
+        assert seal(shape, [receipt])['status'] == 'fallback'
+        assert views.view_family_status('detector', 'transverse__tta_a0', 50) == 'fallback'
+    else:
+        for cutoff in task.cutoffs:
+            task.put(cutoff, 0, np.ones((1, 1), np.uint8), None, bbox=(0, 1, 0, 1))
+        receipt = task.finish()
+        assert seal(shape, [receipt])['status'] == 'ready'
+        mask = np.zeros(shape, np.uint8)
+        views.hydrate('detector', 'transverse__tta_a0', 80, mask)
+        assert mask.sum() == 1
+        assert views.retire_view_payloads('detector', 'transverse__tta_a0', (50, 80))['status'] == 'projected'
+
+    file_sync.assert_not_called()
+    dir_sync.assert_not_called()
 
 
 def test_padding_or_max_contributions_and_real_statistics(family):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GPT 6 Astra Ultra v26.2.3 launcher for the unified TTA/PTA/LTA pipeline."""
+"""GPT 6 Astra Ultra v26.2.4 launcher for the unified TTA/PTA/LTA pipeline."""
 
 from XTA.cli import run
 

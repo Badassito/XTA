@@ -126,7 +126,8 @@ class LtaFrontierExecutionTests(unittest.TestCase):
         return result
 
     def run_frontier(self, root, offerings, *, count=120, devices=(0,),
-                     workers_per_device=1, reverse=False, corrupt=None, transform=None):
+                     workers_per_device=1, reverse=False, corrupt=None, transform=None,
+                     reduction_credit_bytes=64 * 1024 ** 2):
         root.mkdir(parents=True)
         grid = LtaTileGridPlan(
             "s4_st2", 4, 2,
@@ -211,6 +212,7 @@ class LtaFrontierExecutionTests(unittest.TestCase):
                     empty_frame_limit=30, worker_task_timeout=30, trace=trace,
                     worker_audit=audit, dispatched=dispatched, first_plan_order=0,
                     max_relay_generations=12,
+                    reduction_credit_bytes=reduction_credit_bytes,
                 )
             coverage_stats = coverage.stats()
         return SimpleNamespace(union=union, pool=pool, trace=trace, audit=audit,
@@ -245,6 +247,85 @@ class LtaFrontierExecutionTests(unittest.TestCase):
         self.assertLessEqual(len(result.pool.submitted), 25)
         self.assertTrue(all(len(item["task"].payload["windows"]) == 1
                             for item in result.pool.submitted))
+
+    def test_sealed_work_refills_before_reduction_only_when_artifacts_fit(self):
+        offerings = [("same", frame, "forward", self.mask((1, 3))) for frame in (1, 2, 3)]
+        with tempfile.TemporaryDirectory() as folder:
+            for credit, expected_submissions in ((1, 1), (1 << 20, 2)):
+                submissions = []
+                consume = lta_execution._consume_chain_manifest
+                def reduce(*args, **kwargs):
+                    submissions.append(len(self.last_pool.submitted))
+                    return consume(*args, **kwargs)
+                with self.subTest(credit=credit), mock.patch.object(lta_execution, "_consume_chain_manifest", reduce):
+                    result = self.run_frontier(Path(folder) / str(credit), offerings, count=8,
+                                               reduction_credit_bytes=credit)
+                    self.assertEqual(submissions[0], expected_submissions)
+                    audit = result.audit["canonical_frontier"]
+                    self.assertLessEqual(audit["peak_overlap_artifact_bytes"], credit)
+                    self.assertEqual(audit["early_refills"], 0 if credit == 1 else 2)
+                    if audit["early_refills"]:
+                        refills = [fields for name, fields in result.trace.events if name == "frontier_refill"]
+                        first, second = refills
+                        self.assertGreater(first["held_until_barrier"], 0)
+                        self.assertGreater(second["held_until_barrier"], first["held_until_barrier"])
+                        self.assertGreater(second["charged_bytes"], first["charged_bytes"])
+                        partial_credit = (first["charged_bytes"] + second["charged_bytes"]) // 2
+            partial = self.run_frontier(Path(folder) / "partial", offerings, count=8,
+                                        reduction_credit_bytes=partial_credit)
+            self.assertEqual(partial.audit["canonical_frontier"]["early_refills"], 1)
+
+    def test_queued_receipt_survives_parent_reduction_longer_than_lease(self):
+        from XTA import lta_workers
+
+        pool_type = ArtifactWorkerPool
+        class ReadyPool(pool_type):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                self.ready = []
+                self.polled_after_expiry = []
+
+            def wait_result(self, timeout=None):
+                while self.pending:
+                    self.ready.append(super().wait_result(timeout))
+                if timeout == 0:
+                    self.polled_after_expiry.append(self.ready[0].work_id)
+                return self.ready.pop(0)
+
+        logical = SimpleNamespace(now=100.)
+        logical.monotonic = lambda: logical.now
+        ingest = lta_execution._ingest_lineage_coverage
+        def slow_ingest(*args, **kwargs):
+            ingest(*args, **kwargs)
+            logical.now += 31.
+
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch(f"{__name__}.ArtifactWorkerPool", ReadyPool), \
+                mock.patch.object(lta_execution, "time", logical), \
+                mock.patch.object(lta_workers, "time", logical), \
+                mock.patch.object(lta_execution, "_ingest_lineage_coverage", slow_ingest):
+            offers = [("same", frame, "forward", self.mask((1, 3))) for frame in (1, 2, 3)]
+            result = self.run_frontier(Path(folder) / "queued", offers, count=8, devices=(0, 1))
+        self.assertTrue(result.pool.polled_after_expiry)
+        self.assertEqual(len(result.pool.completed), 3)
+        self.assertFalse(result.pool.ready)
+
+    def test_empty_expired_lease_still_fails(self):
+        from XTA.lta_workers import poll_leased_result
+
+        pool = mock.Mock()
+        pool.wait_result.side_effect = TimeoutError
+        with self.assertRaisesRegex(TimeoutError, "expired test lease"):
+            poll_leased_result(pool, deadline=0., lease_description="expired test lease")
+        pool.wait_result.assert_called_once_with(timeout=0.)
+        pool.check_liveness.assert_called_once()
+
+    def test_corrupt_result_can_refill_only_an_already_sealed_task(self):
+        offerings = [("same", frame, "forward", self.mask((1, 3))) for frame in (1, 2, 3)]
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex((RuntimeError, ValueError), "coverage"):
+            self.run_frontier(Path(folder) / "bad", offerings, count=65, corrupt="coverage")
+        self.assertEqual(len(self.last_pool.submitted), 2)
+        self.assertEqual({row["task"].payload["frontier_wave"] for row in self.last_pool.submitted}, {1})
 
     def test_unmatched_lineage_and_novel_support_survive_boundary_fanin(self):
         base, novel, other = self.mask((0, 3)), self.mask((1, 3)), self.mask((0, 3), (3, 3))

@@ -89,12 +89,12 @@ __device__ void mark_cells(
     }
 }
 
-template <typename H, typename P>
+template <bool Ordered = false, typename Code = unsigned char, typename H, typename P>
 __device__ void decode_cells(
     const H* head, const P* proto, int anchors, int channels, int coeff_first,
     int proto_h, int proto_w, int ph, int pw, int py, int px, int ih, int iw,
     const int* indices, const int* count, const int4* boxes, const int* owners,
-    float* mask, float* scores) {
+    float* mask, float* scores, Code* ordered = nullptr, const int* codes = nullptr) {
     int cell = blockIdx.x * blockDim.x + threadIdx.x;
     if (cell >= ph * pw) return;
     const int owner = owners[cell];
@@ -161,8 +161,13 @@ __device__ void decode_cells(
                 }
                 if (logit > 0.f) {
                     const int pixel = oy * iw + ox;
-                    mask[pixel] = 1.f;
-                    if (scores != nullptr) scores[pixel] = fmaxf(scores[pixel], score);
+                    // Each output pixel belongs to just this cell's thread.
+                    if (Ordered) {
+                        ordered[pixel] = (Code)max((int)ordered[pixel], codes[d]);
+                    } else {
+                        mask[pixel] = 1.f;
+                        if (scores != nullptr) scores[pixel] = fmaxf(scores[pixel], score);
+                    }
                 }
             }
         }
@@ -319,7 +324,7 @@ def _batch_kernels(device_id):
         return cupy, {name: module.get_function(name) for name in names}
 
 
-def decode_retina_batch(head, proto, image_hw, proto_crop, threshold, *, track_confidence):
+def decode_retina_batch(head, proto, image_hw, proto_crop, threshold, *, track_confidence, own_inputs=True):
     """Enqueue the scalar Retina algorithm once per stage for a whole detector batch."""
     import torch
     from .cuda_backend import _cupy_external_stream
@@ -342,10 +347,13 @@ def decode_retina_batch(head, proto, image_hw, proto_crop, threshold, *, track_c
     htag = 'f16' if head.dtype == torch.float16 else 'f32'
     ptag = 'f16' if proto.dtype == torch.float16 else 'f32'
     cp, kernels = _batch_kernels(device.index)
-    # AutoBackend can overwrite or resize bindings at the next forward. The copies and all
-    # temporary tensors below are produced and consumed on this same Torch CUDA stream.
-    head = head.clone(memory_format=torch.contiguous_format)
-    proto = proto.clone(memory_format=torch.contiguous_format)
+    # Generic AutoBackend bindings can be overwritten or resized. A private
+    # slot waits for this decode stream before its next enqueue or release.
+    if own_inputs:
+        head = head.clone(memory_format=torch.contiguous_format)
+        proto = proto.clone(memory_format=torch.contiguous_format)
+    else:
+        head, proto = head.contiguous(), proto.contiguous()
     indices = torch.empty((batch, anchors), dtype=torch.int32, device=device)
     counts = torch.zeros((batch,), dtype=torch.int32, device=device)
     boxes = torch.empty((batch, anchors, 4), dtype=torch.int32, device=device)

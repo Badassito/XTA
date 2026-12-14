@@ -61,6 +61,15 @@ def test_static_and_minimum_profile_execute_only_as_much_padding_as_required():
     assert static.execution_rows(1) == 8
 
 
+@pytest.mark.parametrize(('shape', 'expected'), [
+    ((4, 1, 4, 4), 4), ((-1, 1, 4, 4), None), ((4, 1, -1, -1), None), ((4, 4), None)])
+def test_mapped_prefix_requires_a_fixed_engine_raster(shape, expected):
+    engine = BindingEngine()
+    engine.shapes = {**engine.shapes, 'images': shape}
+    backend = SimpleNamespace(output_names=['head', 'proto'])
+    assert inference._fixed_trt_batch_size(backend, engine) == expected
+
+
 class Source:
     def __init__(self, count, batch, azimuthal):
         self.nf = count
@@ -163,9 +172,11 @@ def test_hybrid_fixed_slots_drain_readers_before_ordinary_tail(count, azimuthal,
     executor = MockExecutor(8, graphs=2, minimum=minimum)
     predictor = SimpleNamespace(preprocess=lambda rows: np.asarray(rows, np.int64))
     results = []
-    for input_rows, (output_rows,), rendered_rows in bridge.batched_resident_trt_outputs(
+    for input_rows, outputs, rendered_rows in bridge.batched_resident_trt_outputs(
         executor, predictor, source
     ):
+        assert isinstance(outputs, bridge.PrivateSlotOutputs) == (executor.tail_stream is None)
+        output_rows, = outputs
         assert tuple(input_rows) == tuple(output_rows)
         assert rendered_rows == 8
         results.extend(output_rows)
@@ -219,7 +230,7 @@ def test_full_batch_capture_replays_two_stable_bindings_and_capture_failure_reco
             zeros=lambda shape, **kwargs: (shape, object()),
             cuda=SimpleNamespace(stream=lambda _: contextlib.nullcontext(), CUDAGraph=Graph),
         )
-        executor.slots = [SimpleNamespace(slot_index=index, read_pending=False, graph_input=None,
+        executor.slots = [SimpleNamespace(slot_index=index, read_pending=False, unfenced_reader=None, graph_input=None,
                                          infer_graph=None, stream=SimpleNamespace(
                                              synchronize=lambda index=index: log.append(('sync', index))))
                           for index in range(2)]
@@ -267,6 +278,90 @@ def test_early_decode_close_signals_reader_before_discard(monkeypatch):
     assert discarded == [(executor, executor.log)]
     assert executor.log[-1] == ('read', 0)
     assert not executor.active
+
+
+def test_failed_reader_event_retains_the_actual_stream_until_drained(monkeypatch):
+    executor = MockExecutor(2)
+    source = Source(5, 2, False)
+    slot = executor.slots[0]
+    def fail_record(stream):
+        raise RuntimeError('reader event failed')
+
+    slot.read_done.record = fail_record
+    monkeypatch.setattr(bridge, '_discard', lambda item: None)
+    batches = bridge.batched_resident_trt_outputs(executor, SimpleNamespace(preprocess=np.asarray), source)
+    _, outputs, _ = next(batches)
+    with pytest.raises(RuntimeError, match='reader event failed|batch failed'):
+        batches.close()
+    assert slot.unfenced_reader is outputs.reader_stream
+    slot.stream = SimpleNamespace(synchronize=lambda: None)
+    # Exercise the production teardown after recording a CUDA event failed.
+    executor.slots = [slot]
+    executor.drain_tail = lambda: None
+    bridge._BatchedForwardExecutor.drain(executor)
+    assert executor.log[-1] == ('tail_reader_drained',)
+    assert slot.unfenced_reader is None
+
+
+@pytest.mark.parametrize(('count', 'azimuthal', 'fanout', 'hole', 'fail_prefix', 'batches', 'scalars'), [
+    (6, False, True, False, False, [[0, 1, 2, 3], [4, 5]], []),
+    (6, False, False, False, False, [[0, 1, 2, 3], [4, 5]], []),
+    (6, True, True, False, False, [[0, 1, 2, 3], [4, 5, 6, 7]], []),
+    (5, False, True, False, False, [[0, 1, 2, 3]], [4]),
+    (7, False, True, True, False, [[0, 1, 2, 3]], [4, 6]),
+    (6, False, True, False, True, [[0, 1, 2, 3], [4, 5]], [4, 5]),
+])
+def test_fixed_generic_decodes_only_a_contiguous_mapped_prefix(
+    monkeypatch, count, azimuthal, fanout, hole, fail_prefix, batches, scalars,
+):
+    source = Source(count, 4, azimuthal)
+    resolve = source.result_frame_spec
+    if hole:
+        source.result_frame_spec = lambda index: None if index == 5 else resolve(index)
+    if fanout:
+        source._xta_native_fanout = SimpleNamespace(
+            cutoffs=(), record_padding_floor=lambda spec: None, record_detector_work=lambda **counts: None)
+    engine = BindingEngine()
+    engine.shapes = {**engine.shapes, 'images': (4, 1, 4, 4)}
+    forwards, batch_decodes, scalar_decodes = [], [], []
+
+    class Backend:
+        names = ['foreground']
+
+        def __call__(self, image):
+            forwards.append(len(image))
+            row = image[:, 0, 0, 0]
+            return row.reshape(4, 1, 1).expand(4, 6, 1), row.reshape(4, 1, 1, 1)
+
+    def payload(row):
+        return inference.GpuFlattenedRetinaPayload(None, None, int(row) + 1)
+
+    def batch_decode(head, proto, image, threshold, *, own_inputs, min_conf_applied):
+        assert own_inputs and threshold == .5 and not min_conf_applied
+        assert len(image) == 4
+        rows = head[:, 0, 0].tolist()
+        assert rows == proto.flatten().tolist()
+        batch_decodes.append(rows)
+        if fail_prefix and len(rows) < 4:
+            raise ValueError('prefix decoder unavailable')
+        return [payload(row) for row in rows]
+
+    def scalar_decode(head, proto, image, threshold, *, own_inputs, min_conf_applied):
+        assert own_inputs and threshold == .5
+        scalar_decodes.append(int(head[0, 0]))
+        return payload(head[0, 0])
+
+    from XTA import backprojection
+    monkeypatch.setattr(backprojection, '_trt_engine_from_autobackend', lambda _: engine)
+    monkeypatch.setattr(inference, 'angle_variant_gpu_fastpath', lambda: None)
+    monkeypatch.setattr(inference, '_build_batched_retina_payloads', batch_decode)
+    monkeypatch.setattr(inference, '_build_direct_device_compacted_payload', scalar_decode)
+    predictor = SimpleNamespace(model=Backend(), preprocess=lambda rows: torch.tensor(rows).reshape(4, 1, 1, 1))
+    config = SimpleNamespace(batch=4, task='segment', conf=.5)
+    results = list(inference._direct_predict_stream(predictor, source, config, 'fixed generic'))
+    assert forwards == [4, 4] and batch_decodes == batches and scalar_decodes == scalars
+    assert [r._tta_gpu_flattened_payload.instance_count for r in results] == [
+        i + 1 if source.result_frame_spec(i) is not None else 0 for i in range(8)]
 
 
 @pytest.mark.parametrize(('azimuthal', 'observations'), [(False, 3), (True, 8)])

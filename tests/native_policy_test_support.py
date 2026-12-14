@@ -26,7 +26,7 @@ def policy_task(group, *, ratio=4, size=100, task_id=0, slice_start=0, mode='fil
 
 
 class PolicyWorkspaces:
-    def __init__(self, root, *, confidence=False, capacity=4096, views=2):
+    def __init__(self, root, *, confidence=False, capacity=4096, views=2, file_result_capacity=0):
         self.root = root
         self.state = detector_state()
         self.confidence = confidence
@@ -38,6 +38,7 @@ class PolicyWorkspaces:
             direct_union_inference_byte_limit=capacity,
             direct_union_total_dense_byte_limit=capacity,
             direct_union_inference_view_limit=views,
+            policy_file_result_byte_limit=file_result_capacity,
             request_baseline_workspaces=self.request)
 
     def request(self, task):

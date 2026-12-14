@@ -64,7 +64,11 @@ def test_registered_reader_shim_is_private_and_install_is_idempotent(tmp_path, m
     monkeypatch.setattr(startup.tempfile, "tempdir", str(tmp_path))
 
     def register(path):
-        assert path.parent.parent == tmp_path
+        staging_root = path.parents[3]
+        assert staging_root.parent == tmp_path
+        assert staging_root.name.startswith("xta-slicer-io-")
+        assert path.relative_to(staging_root) == Path(
+            "lib/Slicer-5.12/qt-scripted-modules/XTANativeReviewIO.py")
         assert "class XTANativeReviewIO" in path.read_text()
         namespace.pop("os")
         register_calls.append(path)
@@ -81,6 +85,7 @@ def test_registered_reader_shim_is_private_and_install_is_idempotent(tmp_path, m
     )
     monkeypatch.setitem(sys.modules, "qt", SimpleNamespace(QFileInfo=Path))
     monkeypatch.setitem(sys.modules, "slicer", SimpleNamespace(app=SimpleNamespace(
+        majorVersion=5, minorVersion=12,
         coreIOManager=lambda: manager, moduleManager=lambda: SimpleNamespace(factoryManager=lambda: factory),
     )))
     startup._register_file_reader(namespace)
@@ -92,3 +97,4 @@ def test_registered_reader_shim_is_private_and_install_is_idempotent(tmp_path, m
     assert namespace["callback"] == "new"
     assert register_calls[0].is_file()
     namespace["_xta_native_reader_module_dir"].cleanup()
+    assert not register_calls[0].exists()

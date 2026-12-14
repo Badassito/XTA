@@ -154,6 +154,39 @@ def _task(root, *, external_alias=False, fail_once=False):
     return task, expected, owner_ref, alias, retired
 
 
+def test_terminal_pack_counts_final_hole_filled_mask_with_certified_support(tmp_path, monkeypatch):
+    from XTA import workspace
+
+    task, expected, owner_ref, _, _ = _task(tmp_path)
+    assert min(expected.shape[-2:]) >= 5
+    task.union_mm[:] = 0
+    task.union_mm[:, 1:4, 1:4] = 1
+    task.union_mm[:, 2, 2] = 0
+    expected[:] = 0
+    expected[:, 1:4, 1:4] = 1
+    support = encoded.TerminalMaskPackingSupport(task.union_mm)
+    support.record(task.union_mm, 0, len(expected),
+        dict(slice_any=np.ones(len(expected), bool),
+             slice_bboxes=np.tile(np.array([1, 4, 1, 4], np.int64), (len(expected), 1))))
+    task.slice_meta = dict(valid=False, terminal_packing_support=support)
+    task.hole_fill_done_on_device = False
+    monkeypatch.setattr(workspace, '_YOLO_HOLE_FILL_ACTIVE', True)
+    original = encoded.pack_terminal_native_source
+    receipts = []
+
+    def pack(*args, **kwargs):
+        result = original(*args, **kwargs)
+        np.testing.assert_array_equal(_decode(args[1]), expected)
+        receipts.append(result)
+        return result
+
+    monkeypatch.setattr(encoded, 'pack_terminal_native_source', pack)
+    result = task()
+    assert result._packed_native_source_retired and owner_ref() is None
+    assert receipts[0]['packing_cropped_scan_slices'] == len(expected)
+    assert receipts[0]['packing_scan_pixels'] == receipts[0]['foreground_voxels'] == len(expected) * 9
+
+
 @pytest.mark.parametrize('external_alias', [False, True])
 def test_dense_owner_dies_before_encoded_projection_or_waits_for_outside_alias(tmp_path, external_alias):
     task, expected, owner_ref, alias, retired = _task(tmp_path, external_alias=external_alias)
@@ -417,7 +450,8 @@ def test_source_pack_separates_probe_progress_setup_and_finalize_timing(tmp_path
             clock[0] += 5.
             return dict(index_bytes=192, raw_payload_bytes=96, payload_backing='planned_memfd')
     monkeypatch.setattr(interpolation, 'IncrementalRawBBoxMaskStoreWriter', Writer)
-    def encode(volume, first, count, *, payload_buffer):
+    def encode(volume, first, count, *, payload_buffer, certified_support):
+        assert certified_support is None
         clock[0] += 7.
         return (None,) * count, payload_buffer
     monkeypatch.setattr(packed_dense_source, 'encode_dense_fields', encode)
